@@ -137,6 +137,27 @@ history of `.claude/memory/`, which is no longer tracked.
 
 ### Speed
 
+- **Flash-Next-path decode ran its experts through the gather GEMM**
+  (2026-12-25): `Op::MoeBatchedPermuteFuse` used MLX's
+  `affine_gather_qmm_rhs` for every shape, and at decode (8 buckets of
+  one row) it took 3.8 ms of GPU per layer on Qwen4-35B-A3B, 157 of
+  286 ms per token. 4-bit buckets of one row now take the per-bucket
+  matvecs (0.84 ms per layer, `encode_moe_batched_permute_fuse`):
+  decode 3.1–3.3 → 4.9–6.6 tok/s at 6 GiB, 3.0–3.1 → 5.4–5.5 at
+  4 GiB, same greedy text on the three standard prompts.
+  `STREAMMOE_MOE_GATHER`: unset = this auto choice, `1` = the gather
+  GEMM for every shape (the old behavior), `0` = the matvecs for every
+  shape (`MetalBackend::set_moe_gather` in tests). Packed 3-bit still
+  runs the gather GEMM (no 3-bit matvec there), so packed vs nibble
+  3-bit is bit-identical at decode only with the GEMM forced
+  (`packed3_tests` force it; `q38_engine`'s ctx test checks the prompt
+  row bit-exact and decode rows within 1e-4). Qwen3.8-Flash-Next 4-bit
+  decode takes the same path; not measured on that model.
+  Stage timing: `STREAMMOE_Q38_STAGE_SPLIT=1` with
+  `STREAMMOE_GPU_TIMING=<path>` commits each decode stage as its own
+  labeled command buffer (slower; for proportions only);
+  `STREAMMOE_SERVE_IO_CSV=1` makes `streammoe-serve` log the
+  expert-I/O counters before and after each request.
 - **Prefetch read all K guesses** (`b9587b8`): 42% of decode reads were
   wasted on OLMoE at a 6 GiB cap. `prefetch_experts` = 4 under a cap.
 - **F16 KV decode was slower than F32** (`ff6619d`): the f16 → f32
