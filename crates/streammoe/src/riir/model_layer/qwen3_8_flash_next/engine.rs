@@ -781,6 +781,20 @@ enum LayerBufs {
     Qsa { k_cache: FBuf, v_cache: FBuf },
 }
 
+/// `STREAMMOE_Q38_STAGE_SPLIT=1`: decode commits each stage (experts,
+/// PLE, mix, attention, inject + mix, router, shared expert) as its own
+/// labeled command buffer, so `STREAMMOE_GPU_TIMING` shows GPU time per
+/// stage. Instrumentation only: the extra waits slow decode.
+fn stage_split() -> bool {
+    static S: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *S.get_or_init(|| std::env::var("STREAMMOE_Q38_STAGE_SPLIT").is_ok_and(|v| v == "1"))
+}
+
+/// Host mark on the `STREAMMOE_GPU_TIMING` timeline (no-op when off).
+fn tmark(label: &str) {
+    crate::riir::backend::gpu::gpu_timing::mark(label);
+}
+
 fn alloc<B: Q38Exec>(b: &mut B, floats: usize, label: &'static str) -> Result<FBuf> {
     b.pool_mut()
         .alloc::<crate::riir::backend::HiddenBuf>(floats.max(1) * 4, label, true)
@@ -1366,8 +1380,10 @@ impl<B: Q38Exec> Q38Engine<B> {
         let (_, layer, state) = self.ple.as_mut().expect("PLE layer");
         let gpu_state = self.ple_gpu.as_ref().filter(|_| !self.ple_host);
         if let Some(g) = gpu_state {
+            tmark("q38.ple_emb_start");
             let e = layer.embedding(state, tokens, Some(io_pool))?;
             upload(b, g.e, &e)?;
+            tmark("q38.ple_emb_done");
             let (ed, h) = (pc.embed_dim as u32, pc.hidden as u32);
             let tn = t_n as u32;
             steps.push(matvec_n("q38.ple.key_proj", g.key, g.e, g.k, ed, hh as u32, tn));
@@ -2152,6 +2168,10 @@ impl<B: Q38Exec> Q38Engine<B> {
                 n_tokens: 1,
             }));
         }
+        if stage_split() {
+            self.flush(b, steps, "q38.s.router")?;
+        }
+        let bu = &self.bufs;
         steps.push(matvec("q38.moe.shared_expert_gate", m.shared_gate, bu.mixed, bu.shared_gate, h, 1));
         steps.push(matvec("q38.moe.shared_gate_proj", m.gate, bu.mixed, bu.s_gate, h, si));
         steps.push(matvec("q38.moe.shared_up_proj", m.up, bu.mixed, bu.s_up, h, si));
@@ -2185,6 +2205,8 @@ impl<B: Q38Exec> Q38Engine<B> {
         let mut wts = vec![0.0f32; k];
         moe_router_cpu_with(&mut scores, k, c.norm_topk_prob, &mut idx, &mut wts)?;
         let buckets = build_expert_buckets(&idx, &wts, 1, k, c.num_experts);
+        tmark("q38.routed");
+        crate::riir::io::io_trace::mark('R', l);
 
         // Routed experts: bucket i's expert from the hot tier or disk
         // into staging slot i, or bound in place from the layer's
@@ -2242,6 +2264,8 @@ impl<B: Q38Exec> Q38Engine<B> {
             }
         }
         experts.counters().record_io_wait(io_t0.elapsed().as_nanos() as u64);
+        tmark("q38.io_end");
+        crate::riir::io::io_trace::mark('W', l);
         if let Some((cl, g)) = self.cross_scored.take() {
             if cl == l {
                 experts.counters().record_guess(Guesser::CrossLayer, k as u64, guess_overlap(&g[..k], &idx));
@@ -2366,11 +2390,19 @@ impl<B: Q38Exec> Q38Engine<B> {
         if n > 1 {
             self.pio_chunk = PrefillIoStats { chunks: 1, tokens: n as u64, ..Default::default() };
         }
+        let split = n == 1 && stage_split();
+        if n == 1 {
+            tmark("q38.tok_start");
+            crate::riir::io::io_trace::mark('T', 0);
+        }
         let mut emb = vec![0.0f32; n * c.hidden];
         for (&tok, row) in tokens.iter().zip(emb.chunks_mut(c.hidden)) {
             embed_lookup(wf, tok, row).map_err(|e| Q38EngineError::Other(format!("embedding: {e}")))?;
         }
         upload(b, self.bufs.emb, &emb)?;
+        if n == 1 {
+            tmark("q38.embed_done");
+        }
         let mut steps = Vec::new();
         steps.push(Step::F(FamOp::HcExpand {
             h: self.bufs.emb,
@@ -2385,17 +2417,36 @@ impl<B: Q38Exec> Q38Engine<B> {
                 // every expert it routes to anyway.
                 self.prefetch_dispatch(l, experts, io_pool);
             }
+            if n == 1 {
+                crate::riir::io::io_trace::mark('L', l);
+            }
+            if split {
+                self.flush(b, &mut steps, "q38.s.experts")?;
+            }
             if self.ple.as_ref().is_some_and(|p| p.0 == l) {
                 self.ple_layer(b, wf, io_pool, tokens, &mut steps)?;
+                if split {
+                    self.flush(b, &mut steps, "q38.s.ple")?;
+                }
             }
             let lr = self.w.layers[l].clone();
             self.hc_steps(&lr.attn_hc, nt, &mut steps);
+            if split {
+                self.flush(b, &mut steps, "q38.s.hc_attn")?;
+            }
             match &lr.attn {
                 AttnRefs::Gdn(g) => self.gdn_steps(g, &self.layers[l], nt, &mut steps),
                 AttnRefs::Qsa(_) => self.qsa_layer(b, l, n, &mut steps)?,
             }
+            if split {
+                let label = if matches!(lr.attn, AttnRefs::Gdn(_)) { "q38.s.gdn" } else { "q38.s.qsa" };
+                self.flush(b, &mut steps, label)?;
+            }
             steps.push(self.inject_step(nt));
             self.hc_steps(&lr.mlp_hc, nt, &mut steps);
+            if split {
+                self.flush(b, &mut steps, "q38.s.inject_hc_mlp")?;
+            }
             if n == 1 {
                 self.moe_layer(b, l, experts, io_pool, &mut steps)?;
             } else {
@@ -2405,6 +2456,9 @@ impl<B: Q38Exec> Q38Engine<B> {
         // Final mixer → LM head on the last row; no final norm in this
         // family. Without logits the mixer is skipped (it changes no
         // state).
+        if split {
+            self.flush(b, &mut steps, "q38.s.experts")?;
+        }
         if logits.is_some() {
             let mixer = self.w.mixer;
             self.hc_steps(&mixer, nt, &mut steps);
@@ -2426,6 +2480,10 @@ impl<B: Q38Exec> Q38Engine<B> {
         if let Some(out) = logits {
             let v = download(b, self.bufs.logits, c.vocab)?;
             out.copy_from_slice(&v);
+        }
+        if n == 1 {
+            tmark("q38.tok_end");
+            crate::riir::io::io_trace::mark('E', 0);
         }
         self.pos += n;
         if n > 1 {

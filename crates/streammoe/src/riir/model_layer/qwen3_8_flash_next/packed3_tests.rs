@@ -42,7 +42,12 @@ fn metal(dir: &Path) -> MetalBackend {
     let wf = open_wf(dir);
     let metal = MetalContext::new().expect("MetalContext::new");
     let buf = MtlWeightBuf::wrap(&wf, metal.device());
-    MetalBackend::new(metal, buf).expect("MetalBackend::new")
+    let mut b = MetalBackend::new(metal, buf).expect("MetalBackend::new");
+    // Packed 3-bit always runs the gather GEMM; nibble 3-bit (4-bit
+    // kernels) would take the matvecs at decode. One kernel family for
+    // both arms keeps the bit-identity check meaningful.
+    b.set_moe_gather(crate::riir::moe::expert_forward::MoeGather::Always);
+    b
 }
 
 fn run_tool(args: &[&Path]) {

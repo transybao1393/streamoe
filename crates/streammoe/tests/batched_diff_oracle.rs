@@ -32,7 +32,7 @@ use streammoe::riir::backend::gpu::gpu_norm::{
     encode_rms_norm_bf16_fused_n_tokens,
 };
 use streammoe::riir::backend::{Backend, BufferPool, CpuBackend, Graph, Op};
-use streammoe::riir::moe::expert_forward::{encode_moe_batched_permute_fuse, gpu_expert_forward};
+use streammoe::riir::moe::expert_forward::{encode_moe_batched_permute_fuse, gpu_expert_forward, MoeGather};
 use streammoe::riir::moe::gpu_moe_router::{MoeRouterPipelines, encode_moe_router};
 use streammoe::riir::moe::moe_router::{build_expert_buckets, moe_router_cpu};
 use streammoe::riir::sdpa_cpu;
@@ -1042,7 +1042,8 @@ fn moe_permute_fuse_n_tokens_matches_tokenwise() {
         .clone();
 
     // Exercise both encode paths: the MLX gather GEMM (`gather =
-    // true`) and the per-bucket matvec fallback (`gather = false`).
+    // true`, `MoeGather::Always`) and the per-bucket matvec fallback
+    // (`gather = false`, `MoeGather::Never`).
     // Both must match the tokenwise reference.
     for &gather in &[true, false] {
         write_buf(&out_sum_buf, &vec![0.0f32; n_tokens * h]);
@@ -1068,7 +1069,7 @@ fn moe_permute_fuse_n_tokens_matches_tokenwise() {
             &out_sum_buf,
             &buckets,
             v,
-            gather,
+            if gather { MoeGather::Always } else { MoeGather::Never },
         );
         cmdbuf.commit();
         cmdbuf.wait_until_completed();

@@ -580,11 +580,11 @@ pub struct MetalBackend {
     /// it inflates wall time; use it for proportion analysis, never
     /// for an absolute bench.
     profile_per_op: bool,
-    /// When false (env `STREAMMOE_MOE_GATHER=0`), `MoeBatchedPermuteFuse`
-    /// uses the per-bucket matvec fallback instead of the MLX
-    /// `affine_gather_qmm_rhs` GEMM path. Default on; the `=0` escape
-    /// hatch keeps the slower path reachable for A/B and bisecting.
-    moe_gather: bool,
+    /// `MoeBatchedPermuteFuse`'s 4-bit kernels: the MLX
+    /// `affine_gather_qmm_rhs` GEMM or the per-bucket matvecs
+    /// (`STREAMMOE_MOE_GATHER`, `expert_forward::MoeGather`; default
+    /// auto: the matvecs for one row per bucket, the GEMM otherwise).
+    moe_gather: crate::riir::moe::expert_forward::MoeGather,
     /// When true (default, env `STREAMMOE_MATVEC_M1_V3=0` to disable),
     /// 4-bit `Op::MatvecNTokens` at `n_tokens == 1` routes through
     /// `encode_matvec_n_tokens` (which dispatches the dedicated
@@ -663,7 +663,7 @@ impl MetalBackend {
             moe_bucket_accumulate_pso,
             embed_gather_4bit_pso,
             profile_per_op: std::env::var_os("STREAMMOE_PROFILE_PER_OP").is_some(),
-            moe_gather: std::env::var("STREAMMOE_MOE_GATHER").map_or(true, |v| v != "0"),
+            moe_gather: crate::riir::moe::expert_forward::MoeGather::from_env(),
             pending: std::sync::Mutex::new(std::collections::VecDeque::new()),
             matvec_m1_v3: std::env::var("STREAMMOE_MATVEC_M1_V3").map_or(true, |v| v != "0"),
         })
@@ -679,6 +679,13 @@ impl MetalBackend {
 
     pub fn weight_buf(&self) -> &MtlWeightBuf {
         &self.wf_buf
+    }
+
+    /// Override the `MoeBatchedPermuteFuse` kernel choice
+    /// (`expert_forward::MoeGather`), e.g. for a test whose arms must
+    /// run the same kernels.
+    pub fn set_moe_gather(&mut self, mode: crate::riir::moe::expert_forward::MoeGather) {
+        self.moe_gather = mode;
     }
 
     /// Disjoint mutable borrow of the three graph-mode fields.

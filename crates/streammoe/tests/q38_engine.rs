@@ -305,11 +305,17 @@ fn ctx_packed_3bit_matches_nibbles_under_cap() {
         rows
     };
     let (a3, p3) = (run(&nib), run(&packed));
-    let same = a3.iter().zip(&p3).all(|(x, y)| x.iter().zip(y).all(|(p, q)| p.to_bits() == q.to_bits()));
-    assert!(same, "packed 3-bit logits differ from nibble 3-bit");
+    // The prompt row: bit-identical (both run the gather GEMM). Decode
+    // rows: nibble 3-bit runs the 4-bit per-bucket matvecs there,
+    // packed 3-bit the gather GEMM, so f32 rounding only.
+    let same = a3[0].iter().zip(&p3[0]).all(|(p, q)| p.to_bits() == q.to_bits());
+    assert!(same, "packed 3-bit prompt logits differ from nibble 3-bit");
+    let dec = a3[1..].iter().zip(&p3[1..]).map(|(x, y)| rel_err(y, x)).fold(0.0f32, f32::max);
+    assert!(dec <= 1e-4, "packed 3-bit decode logits vs nibble 3-bit: rel err {dec}");
     let q4 = run(&m.join("root"));
     eprintln!(
-        "[q38_engine] packed 3-bit == nibble 3-bit over {} rows; vs 4-bit rel err {:.3e}",
+        "[q38_engine] packed 3-bit vs nibble 3-bit over {} rows: prompt bit-identical, decode rel err {dec:.3e}; \
+         vs 4-bit rel err {:.3e}",
         a3.len(),
         p3.iter().zip(&q4).map(|(x, y)| rel_err(x, y)).fold(0.0f32, f32::max)
     );

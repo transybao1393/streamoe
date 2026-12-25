@@ -1554,6 +1554,30 @@ fn encode_combine_flat(
 /// Empty buckets are skipped (they don't appear in
 /// [`ExpertBuckets::expert_ids`] by construction; the per-bucket loop
 /// also guards `b_size == 0` defensively).
+/// Which kernels [`encode_moe_batched_permute_fuse`] runs for 4-bit
+/// experts (packed 3-bit always runs the gather GEMM).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MoeGather {
+    /// The gather GEMM, except one row per bucket (a decode step):
+    /// the per-bucket matvecs. The default.
+    Auto,
+    /// The gather GEMM for every shape (`STREAMMOE_MOE_GATHER=1`).
+    Always,
+    /// The per-bucket matvecs for every shape (`STREAMMOE_MOE_GATHER=0`).
+    Never,
+}
+
+impl MoeGather {
+    /// From `STREAMMOE_MOE_GATHER`: `0` never, `1` always, else auto.
+    pub fn from_env() -> Self {
+        match std::env::var("STREAMMOE_MOE_GATHER").as_deref() {
+            Ok("0") => Self::Never,
+            Ok("1") => Self::Always,
+            _ => Self::Auto,
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn encode_moe_batched_permute_fuse(
     cmdbuf: &CommandBufferRef,
@@ -1576,7 +1600,7 @@ pub fn encode_moe_batched_permute_fuse(
     out_sum: &Buffer,
     buckets: &ExpertBuckets,
     v: Variant,
-    gather: bool,
+    gather: MoeGather,
 ) {
     debug_assert_eq!(expert_slots.len(), buckets.expert_ids.len());
     // `layout`'s blocks, packed or padded to a larger even stride (the
@@ -1589,8 +1613,17 @@ pub fn encode_moe_batched_permute_fuse(
         layout.bits
     );
     // The per-bucket matvec fallback has 4-bit kernels only; packed
-    // 3-bit always runs the gather GEMM.
-    if gather || layout.bits != 4 {
+    // 3-bit always runs the gather GEMM. One row per bucket (a decode
+    // step) runs the matvecs too: there the gather GEMM is ~4.5x slower
+    // (Qwen4-35B-A3B decode, 8 single-row buckets: 3.8 vs 0.84 ms of GPU
+    // per layer for the experts stage). See [`MoeGather`].
+    let one_row_buckets = buckets.offsets.windows(2).all(|w| w[1] - w[0] <= 1);
+    let use_gather = match gather {
+        MoeGather::Always => true,
+        MoeGather::Never => false,
+        MoeGather::Auto => !one_row_buckets,
+    };
+    if layout.bits != 4 || use_gather {
         encode_moe_gather(
             cmdbuf,
             kernels,
