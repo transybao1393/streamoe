@@ -17,7 +17,7 @@ cargo run --release -- --model ~/models/qwen3-6-35b-a3b --cap-gib 4
 Other models: `--no-default-features --features a17b` (Qwen3.5-397B-A17B),
 `q38` (Qwen3.8-Flash-Next) or `qnext` (Qwen3-Next-80B-A3B), the same
 feature names as `tools/chat`. Setting up a model's files is in the
-[README](../README.md#models).
+[README](../README.md#other-models).
 
 ## Flags
 

@@ -1,6 +1,6 @@
 # Architecture — AEGIS
 
-How streamoe runs a model several times larger than its memory cap. The short version is in the [README](../README.md#architecture--aegis); measurements are in [`benchmarks.md`](benchmarks.md).
+How streamoe runs a model several times larger than its memory cap. The short version is in the [technical details](technical.md#architecture--aegis); measurements are in [`benchmarks.md`](benchmarks.md).
 
 The engine's design is called **AEGIS**: **A**daptive · **E**xpert ·
 **G**uarded · **I**n-memory · **S**treaming. An aegis is a shield. The
