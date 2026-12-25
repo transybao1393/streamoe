@@ -5,7 +5,7 @@ optionally install the matching prebuilt `streammoe-serve`.
     python3 -I tools/get_model.py MODEL [--dir DIR] [--3bit] [--vision]
                                   [--keep-source] [--bin] [--dry-run]
 
-MODEL is the build feature: a3b, qcn, qnext, q4, q38, a17b
+MODEL is the build feature: a3b, qcn, qnext, q4, q38, nh, a17b
 (`--list` prints them). Steps:
 
 1. Check free disk against the plan (peak and final size) and stop if
@@ -13,8 +13,8 @@ MODEL is the build feature: a3b, qcn, qnext, q4, q38, a17b
 2. Download the MLX 4-bit build from Hugging Face file by file:
    resumable, each file's size checked and each weight file's SHA-256
    checked against Hugging Face's.
-3. Convert. The Qwen3-Next, Qwen4 and Flash-Next converters take one
-   shard at a time, so each shard is deleted once converted and peak
+3. Convert. The Qwen3-Next, Qwen4, Flash-Next and Nemotron-H
+   converters take one shard at a time, so each shard is deleted once converted and peak
    disk is the output plus one shard. Qwen3.6 / Qwen3.5 need every
    shard at once; the shards are deleted at the end.
 4. `--3bit`: packed 3-bit experts, one layer at a time.
@@ -63,6 +63,13 @@ MODELS = {
     "q38": dict(name="Qwen3.8-Flash-Next", hf="mlx-community/Qwen3.8-Flash-Next-4bit",
                 dir="qwen3-8-flash-next", convert="per_shard",
                 script="tools/model_layer/qwen3_8_flash_next/convert.py", layers=None, cap=7),
+    # No --3bit: the engine's per-expert matvec and the packed 3-bit
+    # gather kernel do not meet (3-bit packing exists only at group 32,
+    # this model is group 64, and the Nemotron-H expert path is 4-bit).
+    "nh": dict(name="NVIDIA-Nemotron-3-Nano-30B-A3B (experimental)",
+               hf="mlx-community/NVIDIA-Nemotron-3-Nano-30B-A3B-4bit",
+               dir="nemotron-h-30b-a3b", convert="per_shard",
+               script="tools/model_layer/nemotron_h/convert.py", layers=None, cap=6),
     "a17b": dict(name="Qwen3.5-397B-A17B", hf="mlx-community/Qwen3.5-397B-A17B-4bit",
                  dir="qwen3-5-397b-a17b", convert="a3b", layers=None, cap=9),
 }
