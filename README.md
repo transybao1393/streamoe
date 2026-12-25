@@ -197,6 +197,26 @@ section:
 Speeds are from an M3 Pro (18 GB) with the model on an external USB4
 SSD; a faster disk or a bigger cap is faster.
 
+### Serving (OpenAI-compatible API)
+
+`tools/serve` builds `streammoe-serve`, a local server in the spirit
+of llama.cpp's `llama-server`, so OpenAI clients (the `openai`
+package, Open WebUI, editors, agent tools) can use the model under the
+same cap:
+
+```bash
+cd tools/serve && cargo run --release -- --model $M --cap-gib 4
+# base URL http://127.0.0.1:8080/v1
+curl http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' \
+  -d '{"messages": [{"role": "user", "content": "Hi!"}], "max_tokens": 40}'
+```
+
+It serves `/v1/chat/completions` and `/v1/completions` (streaming or
+not), `/v1/models`, `/health`, `/tokenize`, `/slots` and Prometheus
+`/metrics`; `-np 2` (up to 4) decodes requests together, and a
+continued conversation prefills only its new turn. Flags, endpoints
+and what is not supported yet: [`docs/serve.md`](docs/serve.md).
+
 ## Models
 
 Each model opens with a click. Every fold has its own setup line, so

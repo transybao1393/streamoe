@@ -1,0 +1,224 @@
+# OpenAI-compatible server
+
+`tools/serve` builds `streammoe-serve`, a local inference server in
+the spirit of llama.cpp's `llama-server`: OpenAI clients (the `openai`
+Python and JS packages, Open WebUI, editors, agent tools) can use a
+streammoe model unchanged, under the same hard memory cap as the chat
+page. It has no web page; `GET /` answers with a short JSON pointer to
+the API. Like `tools/chat` it is a standalone crate (the engine gains
+no dependencies) built for one model at a time.
+
+```bash
+cd tools/serve
+cargo run --release -- --model ~/models/qwen3-6-35b-a3b --cap-gib 4
+# base URL: http://127.0.0.1:8080/v1
+```
+
+Other models: `--no-default-features --features a17b` (Qwen3.5-397B-A17B),
+`q38` (Qwen3.8-Flash-Next) or `qnext` (Qwen3-Next-80B-A3B), the same
+feature names as `tools/chat`. Setting up a model's files is in the
+[README](../README.md#models).
+
+## Flags
+
+Names follow `llama-server` where the meaning is the same.
+
+| Flag | Default | |
+| --- | --- | --- |
+| `--model DIR` (`-m`) | `~/models/qwen3-6-35b-a3b` | model folder: `artifacts/`, `root/` (and `root-3bit/`), `tokenizer.json` or `mlx-4bit/tokenizer.json` |
+| `--precision 4\|3` | 4 | 3 reads packed 3-bit experts from `DIR/root-3bit` |
+| `--cap-gib N` | none | hard memory cap, GiB |
+| `--cap auto` | | cap = reclaimable memory − 1.5 GiB, at most `--cap-max` (default 16), rounded down to 0.25 GiB; refuses to start under 2.5 GiB |
+| `-c`, `--ctx-size N` | 8192 | context **per slot** (llama-server divides `-c` among slots; here each slot gets all of it) |
+| `-np`, `--parallel N` | 1 | request slots decoded together, 1–4 |
+| `--host ADDR` | 127.0.0.1 | bind address; anything else prints a warning (and another if there is no `--api-key`) |
+| `--port N` | 8080 | |
+| `--api-key KEY` | none | require `Authorization: Bearer KEY` on every endpoint except `/`, `/health` |
+| `--alias NAME` (`-a`) | the model folder's name | the model id `/v1/models` and responses report; requests may name any model |
+| `--kv f32\|f16\|turbo4\|turbo3` | f32 | KV cache format, as in `tools/chat` |
+| `--prefetch N` | 6 (4 for q38, qnext) | experts read ahead per layer |
+| `--guess cross\|prev` | cross | how the prefetch guesses the next experts |
+| `--spec`, `--spec-min-match N` | off, 8 | prompt-lookup speculative decoding for greedy requests, `-np 1` only ([chat page notes](chat-page.md#speculative-decoding---spec)) |
+| `--fast-dir DIR` | none | a second, faster disk holding `DIR/root` (or `DIR/root-3bit`): whole layer files and/or a warm tier |
+| `--attn-threads N` | engine default | CPU attention threads |
+| `--no-prompt-checkpoint` | checkpoint on with `-np 1` | see [Prompt cache](#prompt-cache) |
+| `--think` | off | thinking on by default (Qwen3.x; Qwen3-Next-Instruct has none) |
+| `--temp`, `--top-k`, `--top-p`, `--min-p` | 0.7, 20, 0.8, 0 | sampling defaults for requests that leave them out (Qwen's non-thinking settings) |
+| `--no-banner` | banner on | skip the startup logo; on a color terminal the plates animate for ~0.7 s (`STREAMMOE_NO_ANIM=1` draws it still); piped output, `NO_COLOR` or `TERM=dumb` get one plain line |
+
+## Endpoints
+
+| Endpoint | |
+| --- | --- |
+| `POST /v1/chat/completions` | chat, streaming (SSE) or not |
+| `POST /v1/completions` | raw prompt (string, one-string array, or token ids), streaming or not |
+| `GET /v1/models` | one model, `id` = `--alias`, with the server's settings under `meta` |
+| `GET /health` | `{"status": "ok"}`; 503 while the model opens |
+| `POST /tokenize` | `{"content": "…", "with_pieces": false}` → `{"tokens": […]}` |
+| `POST /detokenize` | `{"tokens": […]}` → `{"content": "…"}` |
+| `GET /slots` | per slot: `busy`, `tokens_cached`, `checkpoint`, `tok_s` and `last` (the last request's timings) |
+| `GET /metrics` | Prometheus text, see below |
+| `GET /favicon.ico`, `/favicon.svg` | the logo (`docs/media/favicon.svg`), for clients that show one |
+
+The `/v1/` paths also answer without the prefix (`/chat/completions`).
+`/slots`, `/metrics`, `/health` and the tokenizer endpoints answer
+while requests decode.
+
+### Chat completions
+
+Request fields:
+
+- `messages`: `system` (or `developer`), `user` and `assistant`
+  roles; `content` a string or an array of `{"type": "text"}` parts.
+  A last `assistant` message is continued (the answer is appended to
+  it).
+- `stream`, `stream_options.include_usage` (a last chunk with `usage`
+  and no choices).
+- `max_tokens` / `max_completion_tokens`; without either, the answer
+  may use the rest of the slot's context.
+- `temperature` (0 = greedy), `top_p`, `top_k`, `min_p`, `seed` (per
+  request: the same seed and settings give the same answer),
+  `presence_penalty` / `frequency_penalty` (OpenAI's definition, over
+  the tokens generated so far), `logit_bias`.
+- `stop`: a string or up to 16 strings, matched on the decoded text
+  (also across token boundaries) and not included in the answer.
+- `n`: 1 only (anything else is a 400).
+- `chat_template_kwargs.enable_thinking` (as in vLLM and llama.cpp):
+  thinking on or off for this request. With thinking on, the answer's
+  think block comes back as `reasoning_content` (in the message, or in
+  stream deltas) and `content` holds the rest.
+
+The response is OpenAI's: `id`, `object` (`chat.completion` or
+`chat.completion.chunk`), `created`, `model`, `choices[0]` with
+`message` or `delta` and `finish_reason` (`stop`: end of answer or a
+stop string; `length`: `max_tokens` or the context), and `usage`
+(`prompt_tokens`, `completion_tokens`, `total_tokens`,
+`prompt_tokens_details.cached_tokens`). Like llama-server, the
+response (or the last stream chunk) also carries `timings`: prompt
+tokens prefilled and reused (`prompt_n`, `cache_n`), prefill and
+decode time and speed, the slot, and the expert MiB read from disk per
+token and hot-tier hit rate while the request ran. A stream is
+`data: {chunk}\n\n` events ending with `data: [DONE]`; the first
+chunk carries the role.
+
+Errors use OpenAI's shape, `{"error": {"message", "type", "param",
+"code"}}`, with 400 (a bad field: `param` names it; a prompt over
+the context: `code` `context_length_exceeded`), 401 (`--api-key`),
+404, 405, 413 (body over 16 MiB), 500 (the engine failed; the slot is
+reset) and 503 (the model is still opening). An error after a stream
+started arrives as a `data: {"error": …}` event.
+
+### Examples
+
+```bash
+curl http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' -d '{
+  "messages": [{"role": "user", "content": "Name three primary colors."}],
+  "max_tokens": 60, "temperature": 0}'
+
+curl -N http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' -d '{
+  "messages": [{"role": "user", "content": "Count to five."}], "stream": true}'
+
+curl http://127.0.0.1:8080/v1/completions -H 'Content-Type: application/json' -d '{
+  "prompt": "The capital of France is", "max_tokens": 8, "temperature": 0}'
+```
+
+Python, with the `openai` package:
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://127.0.0.1:8080/v1", api_key="none")  # or your --api-key
+r = client.chat.completions.create(
+    model="qwen3-6-35b-a3b",
+    messages=[{"role": "user", "content": "Name three primary colors."}],
+    max_tokens=60,
+)
+print(r.choices[0].message.content, r.usage)
+
+for chunk in client.chat.completions.create(
+        model="qwen3-6-35b-a3b", stream=True,
+        messages=[{"role": "user", "content": "Count to five."}]):
+    print(chunk.choices[0].delta.content or "", end="", flush=True)
+```
+
+Open WebUI: *Settings → Connections → OpenAI API*, base URL
+`http://127.0.0.1:8080/v1` (from a Docker container,
+`http://host.docker.internal:8080/v1` with `--host 0.0.0.0` and an
+`--api-key`), any key unless `--api-key` is set. The model list comes
+from `/v1/models`.
+
+## Slots, the queue and the cap
+
+`-np N` opens N request slots. Each has its own KV cache (`--ctx-size`
+positions) and linear-attention state, all planned under the cap when
+the model opens, so `-np` never pushes memory past `--cap-gib`; what
+the slots take comes out of the hot tier (on Qwen3.6-35B-A3B, F32 KV:
+`ctx-size` × 40 KiB of KV plus 0.12 GiB of recurrence state per slot,
+and 0.06–0.22 GiB of pass buffers). Up to N requests decode together:
+one engine thread owns the model and, between decode steps, prefills
+newly arrived requests (the running ones pause for it), then decodes
+one token of every running request in one `eval_requests` pass. Each
+answer is token for token what it would be alone. Requests beyond N
+wait in a FIFO queue (`/metrics` `requests_deferred`). A client that
+disconnects is dropped from the queue, or stops decoding and frees its
+slot within one step.
+
+Serving requests together is about fairness, not speed: at a fixed cap
+total tok/s stays near that of one request at a time, because
+concurrent requests need the union of their experts and the extra
+slots shrink the hot tier ([measurements](chat-page.md#several-chats-at-once)).
+A bigger cap, a smaller `--ctx-size` or `--kv f16` leave more hot tier.
+
+## Prompt cache
+
+A slot keeps its tokens when a request ends. A new request goes to the
+idle slot whose cached tokens are the longest prefix of its prompt,
+and only the rest is prefilled; with no match it takes an empty slot,
+else the one idle longest, and starts from 0. A client continuing a
+conversation sends the whole history again, and the server renders an
+earlier answer exactly as it sits in the cache (the template's empty
+think block, the text, `<|im_end|>`), so only the new user turn is
+prefilled. `usage.prompt_tokens_details.cached_tokens`, `timings.cache_n`,
+`/slots` and the log show what was reused.
+
+The KV cache could be cut back to a shorter prefix, but the
+linear-attention recurrence cannot ([known issues](known-issues.md)),
+so a slot is reused only when all of its tokens match. With `-np 1`
+the slot also keeps one checkpoint (`Ctx::checkpoint_pos`) at the end
+of its last prompt, with that prompt's last logits: a request that
+repeats the prompt (a regenerated answer, the same question at
+temperature 0) restores it and prefills nothing, and one that extends
+the prompt but not the answer (a reply to a thinking answer whose
+reasoning the client left out, an answer cut by a stop string)
+restores it and prefills the rest. The checkpoint buffer is planned
+under the cap, sized for a snapshot at the full `--ctx-size`, and its
+room comes out of the hot tier (0.22 GiB at 4096 positions, F32 KV);
+`--no-prompt-checkpoint` turns it off. With `-np` > 1 there is no
+checkpoint (the engine checkpoints the default request only).
+
+## `/metrics`
+
+Prometheus text, names prefixed `streammoe:` (llama-server's
+`llamacpp:` names where they exist): `requests_total`,
+`prompt_tokens_total`, `prompt_tokens_cached_total`,
+`tokens_predicted_total`, `prompt_tokens_seconds` and
+`predicted_tokens_seconds` (average prefill and per-request decode
+speed), `last_tokens_seconds`, `requests_processing`,
+`requests_deferred`, `decode_disk_mib_per_token` (expert MiB read
+from disk per decode token since open), `prefill_disk_bytes_total`,
+`fast_dir_bytes_total`, `hot_tier_hit_ratio`, `hot_tier_resident`,
+`hot_tier_capacity`, `memory_bytes` and `memory_peak_bytes` (process
+footprint), `memory_cap_bytes`, `memory_cap_ratio` and
+`host_reclaimable_bytes`.
+
+## Not supported yet
+
+- JSON mode, JSON schema and grammars (`response_format` other than
+  `text` is a 400).
+- Tool calls (`tools` is a 400 unless `tool_choice` is `none`) and
+  the `tool` role.
+- Images (`image_url` parts; the chat page has the vision encoder),
+  embeddings, `logprobs`, `n` > 1, `echo` and `suffix`.
+- Partial-prefix reuse between a slot's checkpoint and its end, and
+  checkpoints with `-np` > 1.
+- Switching the model, precision or cap without a restart.
