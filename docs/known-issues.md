@@ -588,7 +588,15 @@ history of `.claude/memory/`, which is no longer tracked.
   gate picks pread on an 18 GB host, so `engine_op_diff` needs
   `STREAMMOE_EXPERT_IO=mmap` (`mmap_matches_pread` sets the mode
   itself). `vision` needs `STREAMMOE_VISION_DIR` (the exported
-  `vision_weights`) and `STREAMMOE_VISION_REF` (reference embeddings).
+  `vision_weights`; for a3b that is `artifacts/`, not the model's top
+  folder) and `STREAMMOE_VISION_REF` (reference embeddings,
+  `vision-ref/`).
+- Two a3b tests set their own cap and ignore `STREAMMOE_TEST_CAP_GIB`:
+  `budget_cap`'s `a3b_under_10gib_cap_stays_under_cap` (10 GiB cap) and
+  `layer_range`'s `mode_b_range_holds_all_experts_under_cap` (holds 14
+  layers of experts, ~6–7 GiB). On a host with ~7 GiB free, `--skip`
+  both: on 2026-12-25 the first one grew swap by 1.2 GiB before the
+  guard killed it.
 - A cap counts the whole process, the caller's buffers included: a
   `state_save` buffer or logits rows the application holds come out
   of `runtime_overhead` unless passed as `host_buffers`.
@@ -598,6 +606,54 @@ history of `.claude/memory/`, which is no longer tracked.
   `kv_len_total` rows, which an `n_ctx`-sized cache never does. It now
   attends over the filled prefix, as the Metal kernel does (found by
   the QSA graph test, `model_layer/qwen3_8_flash_next/qsa`).
+- `kernel_fuzz.rs` fuzzes the decode matvec and expert kernels on
+  random shapes (no model files); `STREAMMOE_FUZZ_CASES=<n>` and
+  `STREAMMOE_FUZZ_SEED=<s>` widen or replay it.
+- The lock-free I/O limits (`IoGate`, `RateLimiter::reserve_at` in
+  `riir/io/io_limit.rs`) have loom model-checking tests:
+  `CARGO_TARGET_DIR=target/loom RUSTFLAGS="--cfg loom" cargo test -p
+  streammoe --features model-qwen3-6-35b-a3b --lib --release io_limit`.
+  The separate target dir keeps the RUSTFLAGS change from rebuilding
+  the shared `target/`. Under `cfg(loom)` only `io_limit` swaps to
+  loom atomics; its std tests are compiled out there. The hot tier has
+  no loom test: it is one `Mutex`, and its hazard (GPU still reading a
+  slot) is the epoch rule, which loom cannot model.
+- **Kani proofs** (`#[cfg(kani)] mod proofs` in `budget.rs`,
+  `io/expert_io.rs`, `io/io_limit.rs`) model-check the pure planning
+  functions. Install, once: rustup without touching PATH or the
+  default toolchain (`sh -s -- -y --no-modify-path --default-toolchain
+  none`), then `cargo install --locked kani-verifier` and
+  `~/.cargo/bin/cargo-kani setup`; setup sets a rustup default, so
+  `~/.cargo/bin/rustup default none` afterwards (Homebrew's `cargo`
+  stays first on PATH). About 1.7 GB in `~/.rustup` and `~/.kani`.
+  Run, one harness at a time, under the memory guard:
+  `PATH=~/.cargo/bin:$PATH cargo kani -Z stubbing -p streammoe
+  --features model-qwen3-6-35b-a3b --harness <name>`. The engine
+  crate compiles under Kani as is (objc warnings only).
+  - `hot_tier_fits_the_cap` — `fit_hot_tier` stays under the request,
+    the range and the cap; all u64 inputs. 14 s.
+  - `hot_tier_whole_experts` — whole experts only; bounded (bytes
+    < 2^16, expert size < 2^8): a 64-bit `%` of `/ *` got no result
+    in 10 min with CaDiCaL, nor in 3 with kissat or z3. 18 s.
+  - `total_saturates_and_check_agrees` — `BudgetPlan::total` saturates
+    and `check` passes iff the exact sum fits; 3 accounts, all u64.
+    Stubs `fmt_gib`, `breakdown` and `std::fmt::format`: f64
+    formatting blew the checker past 4 GiB. 1 s.
+  - `mixed_segments_cover_once` — runs up to 8, any warm set;
+    unwind 10. 34 s.
+  - `plan_staging_covers_once` — up to 2 ids (-1 or any id), any 2 hot
+    experts, `max_run` 1..=3; unwind 4. Stubs `sort_unstable` with an
+    insertion sort (std's sort on a symbolic-length vector does not
+    finish; std's sort is trusted, not proved). 3 ids need > 5 GiB;
+    `plan_staging_exhaustive` covers 4 ids in -1..6. 48 s, 3.1 GiB.
+  - `gcra_is_total` — `gcra` never overflows, waits only past the
+    burst, time never runs backwards; all u64. 0.5 s.
+
+  Last run 2026-12-25, Kani 0.69.0 / CBMC 6.11.0: all six pass. The
+  run found one bug: `BudgetPlan::check` compared the saturated total,
+  so a plan whose sum overflows u64 passed a `u64::MAX` cap. It now
+  compares the exact u128 sum (regression assert in
+  `fit_hot_tier_grid`).
 - `cargo fmt` is not a gate (the crate is ~600 hunks off rustfmt); match
   the surrounding style, don't bulk-reformat.
 - zsh does not word-split variables (`$G commit` fails): export

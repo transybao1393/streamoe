@@ -79,3 +79,44 @@ with 7 GiB free, release build):
 
 Fixed bugs, open issues and traps are listed in
 [`docs/known-issues.md`](known-issues.md).
+
+## Every fast path has an equivalence check
+
+Rule: a change that makes the engine faster by changing *where bytes
+come from* or *in what order work runs* lands only with a test that
+compares it with the plain path. Expert sources and scheduling must be
+**bit-identical**; a different kernel or summation order must match
+within a stated tolerance; a lossy format (3-bit experts, compact KV)
+needs a quality measurement, not equality.
+
+| Fast path | Compared with | Check | Bar |
+| --- | --- | --- | --- |
+| RAM hot tier, profile seeding | pread, no hot tier | `expert_source_equivalence` | bit-identical |
+| mmap expert reads | pread | `expert_source_equivalence::mmap_matches_pread` | bit-identical |
+| Bounded I/O, coalesced prefill reads, cross-layer guess, lookahead, per-layer fast dir | default streaming | `streaming` | bit-identical |
+| Warm tier (single experts on a faster disk) | layer files only | `warm_tier_equivalence` | bit-identical |
+| Bounded / overlapped prefill staging | full staging | `bounded_staging` | bit-identical |
+| Layer-major prefill | chunk by chunk | `layer_major` | bit-identical |
+| Streamed embedding | resident table | `embed_stream` | bit-identical |
+| Layer ranges (`eval_stage`) | whole model | `layer_range` | bit-identical (whole), tolerance (split) |
+| Several requests per pass | one at a time | `requests`, `checkpoint_restore` | bit-identical |
+| Metal kernels | CPU reference | `graph_diff_oracle`, `batched_diff_oracle`, `kernel_fuzz` | per-kernel tolerance |
+| Packed 3-bit layout | the same codes in 4-bit nibbles | `packed_3bit` | bit-identical |
+| 3-bit experts, F16 / Turbo KV | 4-bit, F32 | `tools/chat` `quality` (KL, top-1, tasks) | measured, not equal |
+
+## What is trusted and what is checked
+
+What streamoe's results rest on without checking them itself, and what
+it checks.
+
+| Part | Status | How |
+| --- | --- | --- |
+| Metal kernels | Checked | CPU references on fixed and random shapes (`graph_diff_oracle`, `batched_diff_oracle`, `kernel_fuzz`); whole model against MLX (`mlx_regression`) |
+| Cap planning, staging plans, mixed warm/primary reads, rate limiter | Checked | Exhaustive small-input tests in the unit tier; [Kani](https://model-checking.github.io/kani/) proofs for all inputs (`cargo kani`, see `docs/known-issues.md`, Tests and tooling) |
+| Read gate and rate limiter under threads | Checked | `loom` (every interleaving, `RUSTFLAGS="--cfg loom"`) |
+| Expert files on disk | Checked | Sizes against `layout.json` at open; `checksums.json` sizes at open; full SHA-256 with `tools/expert_checksums.py check`; warm copies byte for byte with `tools/warm_experts.py verify` |
+| Python converters (`extract_weights.py`, `repack_experts.py`, per-model `convert.py`) | Partly checked | Converters re-read what they wrote (Flash-Next, Qwen3-Next); the a3b output against MLX through `mlx_regression` |
+| MLX and transformers references | Trusted | The golden outputs the oracles compare against |
+| The downloaded weights | Trusted | Hugging Face's hashes; `hf` resumes, `curl -C -` with SHA-256 checks when it stalls |
+| Apple's Metal compiler, macOS (`F_NOCACHE`, pread), the SSD returning what was written | Trusted | — |
+| Qwen3-Next and Flash-Next at full size | Partly checked | Tiny random-weight models against PyTorch ports; full size only by greedy answers and the quality harness |
