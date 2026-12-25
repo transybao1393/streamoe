@@ -134,6 +134,11 @@ pub enum ExpertIoError {
     #[error("{0}")]
     Warm(#[from] super::warm_tier::WarmTierError),
     #[error(
+        "layer {layer} file is {have:?} bytes but packed_experts/checksums.json says {want} \
+         (truncated or partly copied? tools/expert_checksums.py check)"
+    )]
+    ChecksumSize { layer: usize, have: Option<u64>, want: u64 },
+    #[error(
         "layer {layer} holds {bits}-bit experts but layer {first_layer} holds \
          {first_bits}-bit ones (mixed experts directory?)"
     )]
@@ -163,6 +168,59 @@ pub enum ExpertIoError {
 // forces a choice. The state machine lives in [`super::prefetch`];
 // the dispatch lives in
 // `attn::linear_attn_forward::moe_dispatch_per_token`.
+
+/// A `(layer, expert)` pair checked against the variant's shape. The
+/// only way to build one outside this module is
+/// [`ExpertFiles::expert_ref`], so holding one proves both ids are in
+/// range: the public read methods check their arguments once, then the
+/// internal helpers take these and skip the checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExpertRef {
+    layer: usize,
+    expert: usize,
+}
+
+impl ExpertRef {
+    /// Layer index, `< num_layers`.
+    pub fn layer(self) -> usize {
+        self.layer
+    }
+
+    /// Expert index, `< num_experts`.
+    pub fn expert(self) -> usize {
+        self.expert
+    }
+}
+
+/// Experts `first..first + n` of one layer, `n >= 1`, every id in
+/// range: the run-level counterpart of [`ExpertRef`], checked once per
+/// run (layer and last id) by [`ExpertFiles::expert_run`].
+#[derive(Debug, Clone, Copy)]
+struct ExpertRun {
+    layer: usize,
+    first: usize,
+    n: usize,
+}
+
+impl ExpertRun {
+    fn one(r: ExpertRef) -> Self {
+        Self { layer: r.layer, first: r.expert, n: 1 }
+    }
+
+    /// Expert `i` of the run.
+    #[inline]
+    fn at(self, i: usize) -> ExpertRef {
+        debug_assert!(i < self.n);
+        ExpertRef { layer: self.layer, expert: self.first + i }
+    }
+
+    /// Experts `i..i + n` of the run.
+    #[inline]
+    fn sub(self, i: usize, n: usize) -> Self {
+        debug_assert!(n >= 1 && i + n <= self.n);
+        Self { layer: self.layer, first: self.first + i, n }
+    }
+}
 
 /// Per-layer file handles for the active variant. Slot `i` is `None`
 /// if `experts_dir/packed_experts/layer_<i>.bin` was missing at
@@ -294,6 +352,27 @@ pub fn detect_layout(experts_dir: &Path, range: std::ops::Range<usize>) -> Exper
         .map(|m| layout_and_stride(m.len(), declared).0)
         .next()
         .unwrap_or(ExpertLayout::Q4)
+}
+
+/// `(layer, bytes)` for each layer file listed in
+/// `packed_experts/checksums.json` (`tools/expert_checksums.py`); empty
+/// without the file or if it does not parse.
+pub fn checksum_sizes(subdir: &Path, num_layers: usize) -> Vec<(usize, u64)> {
+    let Ok(text) = std::fs::read_to_string(subdir.join("checksums.json")) else {
+        return Vec::new();
+    };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return Vec::new();
+    };
+    let Some(files) = v.get("files").and_then(|f| f.as_object()) else {
+        return Vec::new();
+    };
+    (0..num_layers)
+        .filter_map(|i| {
+            let b = files.get(&format!("layer_{i:02}.bin"))?.get("bytes")?.as_u64()?;
+            Some((i, b))
+        })
+        .collect()
 }
 
 pub use super::io_stats::ExpertIoStats;
@@ -433,6 +512,14 @@ impl ExpertFiles {
                         source: e,
                     });
                 }
+            }
+        }
+        // `tools/expert_checksums.py write` recorded every layer file's
+        // size: comparing them is free and catches a truncated or partly
+        // copied file here, not as a short read mid-answer.
+        for (i, want) in checksum_sizes(&subdir, v.num_layers) {
+            if range.contains(&i) && primary_bytes[i] != Some(want) {
+                return Err(ExpertIoError::ChecksumSize { layer: i, have: primary_bytes[i], want });
             }
         }
         let mmap_buffers = (0..v.num_layers).map(|_| None).collect();
@@ -657,7 +744,7 @@ impl ExpertFiles {
         expert_idx: usize,
         out: &mut [u8],
     ) -> Result<(), ExpertIoError> {
-        self.read_expert_checks(layer_idx, expert_idx, out)?;
+        let r = self.read_expert_checks(layer_idx, expert_idx, out)?;
         if let Some(hot) = &self.hot {
             if hot.copy_out(layer_idx, expert_idx, out) {
                 if kind == ReadKind::Prefill {
@@ -666,7 +753,7 @@ impl ExpertFiles {
                 return Ok(());
             }
         }
-        self.read_expert_disk_as(kind, layer_idx, expert_idx, out)
+        self.read_one_disk(kind, r, out)
     }
 
     /// [`Self::read_expert`] without the hot-tier lookup: always reads
@@ -691,9 +778,17 @@ impl ExpertFiles {
         expert_idx: usize,
         out: &mut [u8],
     ) -> Result<(), ExpertIoError> {
-        self.read_expert_checks(layer_idx, expert_idx, out)?;
-        if let Some(off) = self.warm_offset(layer_idx, expert_idx) {
-            self.read_warm(kind, layer_idx, expert_idx, off, out)?;
+        let r = self.read_expert_checks(layer_idx, expert_idx, out)?;
+        self.read_one_disk(kind, r, out)
+    }
+
+    /// Body of [`Self::read_expert_disk_as`] for a checked id; `out` is
+    /// `expert_size` bytes.
+    fn read_one_disk(&self, kind: ReadKind, r: ExpertRef, out: &mut [u8]) -> Result<(), ExpertIoError> {
+        debug_assert_eq!(out.len(), self.expert_size);
+        let (layer_idx, expert_idx) = (r.layer, r.expert);
+        if let Some(off) = self.warm_offset(r) {
+            self.read_warm(kind, r, off, out)?;
         } else {
             let Some(file) = self.layers[layer_idx].as_ref() else {
                 return Err(ExpertIoError::LayerFileMissing { layer: layer_idx });
@@ -716,7 +811,7 @@ impl ExpertFiles {
                 });
             }
             self.counters.record_read(kind, layer_idx, 1, n as u64, self.fast[layer_idx]);
-            self.count_disk(kind, layer_idx, expert_idx, 1);
+            self.count_disk(kind, ExpertRun::one(r));
         }
         if let Some(hot) = &self.hot {
             hot.offer(layer_idx, expert_idx, out);
@@ -744,19 +839,27 @@ impl ExpertFiles {
                 actual: out.len(),
             });
         }
-        self.read_expert_checks(layer_idx, first + n - 1, &out[..es])?;
+        let run = self.expert_run(layer_idx, first, n)?;
+        self.read_run(kind, run, out)
+    }
+
+    /// Body of [`Self::read_run_disk`] for a checked run; `out` is
+    /// `run.n * expert_size` bytes.
+    fn read_run(&self, kind: ReadKind, run: ExpertRun, out: &mut [u8]) -> Result<(), ExpertIoError> {
+        let es = self.expert_size;
+        debug_assert_eq!(out.len(), run.n * es);
         // Padded experts (stride > size) are not one contiguous range:
         // read them one by one.
         if self.expert_stride != es {
             for (i, blob) in out.chunks_exact_mut(es).enumerate() {
-                self.read_expert_disk_as(kind, layer_idx, first + i, blob)?;
+                self.read_one_disk(kind, run.at(i), blob)?;
             }
             return Ok(());
         }
-        self.read_mixed(kind, layer_idx, first, n, out)?;
+        self.read_mixed(kind, run, out)?;
         if let Some(hot) = &self.hot {
             for (i, blob) in out.chunks_exact(es).enumerate() {
-                hot.offer(layer_idx, first + i, blob);
+                hot.offer(run.layer, run.first + i, blob);
             }
         }
         Ok(())
@@ -777,58 +880,40 @@ impl ExpertFiles {
         n: usize,
         out: &mut [u8],
     ) -> Result<(), ExpertIoError> {
-        let (es, st) = (self.expert_size, self.expert_stride);
+        let st = self.expert_stride;
         if n == 0 || out.len() != n * st {
             return Err(ExpertIoError::BadOutLen {
                 expected: n * st,
                 actual: out.len(),
             });
         }
-        self.read_expert_checks(layer_idx, first + n - 1, &out[..es])?;
-        self.read_mixed(kind, layer_idx, first, n, out)
+        let run = self.expert_run(layer_idx, first, n)?;
+        self.read_mixed(kind, run, out)
     }
 
-    /// Experts `first..first + n` of `layer_idx` into `out`, expert
-    /// `first + i` at `i * expert_stride` (`out` is `n *
-    /// expert_stride` bytes). Warm experts are read from the warm tier
-    /// one by one; each run of the others is one contiguous read of the
-    /// layer file. No hot-tier offers.
-    fn read_mixed(
-        &self,
-        kind: ReadKind,
-        layer_idx: usize,
-        first: usize,
-        n: usize,
-        out: &mut [u8],
-    ) -> Result<(), ExpertIoError> {
+    /// Experts of `run` into `out`, expert `run.first + i` at `i *
+    /// expert_stride` (`out` is `run.n * expert_stride` bytes). Warm
+    /// experts are read from the warm tier one by one; each run of the
+    /// others is one contiguous read of the layer file. No hot-tier
+    /// offers.
+    fn read_mixed(&self, kind: ReadKind, run: ExpertRun, out: &mut [u8]) -> Result<(), ExpertIoError> {
         let (es, st) = (self.expert_size, self.expert_stride);
-        let mut i = 0;
-        while i < n {
-            if let Some(off) = self.warm_offset(layer_idx, first + i) {
-                self.read_warm(kind, layer_idx, first + i, off, &mut out[i * st..i * st + es])?;
-                i += 1;
-                continue;
+        for seg in mixed_segments(run.n, |i| self.warm_offset(run.at(i)).is_some()) {
+            let (i, j) = (seg.start, seg.start + seg.len);
+            if seg.warm {
+                let off = self.warm_offset(run.at(i)).expect("warm segment");
+                self.read_warm(kind, run.at(i), off, &mut out[i * st..i * st + es])?;
+            } else {
+                self.read_primary(kind, run.sub(i, j - i), &mut out[i * st..j * st])?;
             }
-            let mut j = i + 1;
-            while j < n && self.warm_offset(layer_idx, first + j).is_none() {
-                j += 1;
-            }
-            self.read_primary(kind, layer_idx, first + i, j - i, &mut out[i * st..j * st])?;
-            i = j;
         }
         Ok(())
     }
 
-    /// Experts `first..first + n` of `layer_idx` as one contiguous
-    /// range of the layer file (`out` is `n * expert_stride` bytes).
-    fn read_primary(
-        &self,
-        kind: ReadKind,
-        layer_idx: usize,
-        first: usize,
-        n: usize,
-        out: &mut [u8],
-    ) -> Result<(), ExpertIoError> {
+    /// Experts of `run` as one contiguous range of the layer file
+    /// (`out` is `run.n * expert_stride` bytes).
+    fn read_primary(&self, kind: ReadKind, run: ExpertRun, out: &mut [u8]) -> Result<(), ExpertIoError> {
+        let (layer_idx, first, n) = (run.layer, run.first, run.n);
         let st = self.expert_stride;
         let Some(file) = self.layers[layer_idx].as_ref() else {
             return Err(ExpertIoError::LayerFileMissing { layer: layer_idx });
@@ -858,27 +943,21 @@ impl ExpertFiles {
         super::io_trace::read(tr0, kind, layer_idx, n, out.len());
         self.counters
             .record_read(kind, layer_idx, n as u64, out.len() as u64, self.fast[layer_idx]);
-        self.count_disk(kind, layer_idx, first, n);
+        self.count_disk(kind, run);
         Ok(())
     }
 
-    /// Warm-tier offset of `(layer_idx, expert_idx)`, if it is warm.
+    /// Warm-tier offset of `r`, if it is warm.
     #[inline]
-    fn warm_offset(&self, layer_idx: usize, expert_idx: usize) -> Option<u64> {
-        self.warm.as_ref()?.offset(layer_idx, expert_idx)
+    fn warm_offset(&self, r: ExpertRef) -> Option<u64> {
+        self.warm.as_ref()?.offset(r.layer, r.expert)
     }
 
     /// Read one warm expert (`out` is `expert_size` bytes) at its slot
     /// offset `off`, behind the warm tier's own limits. Counted as a
     /// fast-dir read.
-    fn read_warm(
-        &self,
-        kind: ReadKind,
-        layer_idx: usize,
-        expert_idx: usize,
-        off: u64,
-        out: &mut [u8],
-    ) -> Result<(), ExpertIoError> {
+    fn read_warm(&self, kind: ReadKind, r: ExpertRef, off: u64, out: &mut [u8]) -> Result<(), ExpertIoError> {
+        let (layer_idx, expert_idx) = (r.layer, r.expert);
         let warm = self.warm.as_ref().expect("warm offset without a warm tier");
         let permit = self.warm_limits.admit(out.len() as u64);
         let tr0 = super::io_trace::now();
@@ -897,18 +976,18 @@ impl ExpertFiles {
             });
         }
         self.counters.record_read(kind, layer_idx, 1, n as u64, true);
-        self.count_disk(kind, layer_idx, expert_idx, 1);
+        self.count_disk(kind, ExpertRun::one(r));
         Ok(())
     }
 
-    /// Count disk reads of experts `first..first + n` for the
-    /// disk-read profile (seeding is not demand, so not counted).
-    fn count_disk(&self, kind: ReadKind, layer_idx: usize, first: usize, n: usize) {
+    /// Count disk reads of the experts of `run` for the disk-read
+    /// profile (seeding is not demand, so not counted).
+    fn count_disk(&self, kind: ReadKind, run: ExpertRun) {
         if kind == ReadKind::Seed {
             return;
         }
-        let base = layer_idx * VARIANT.num_experts;
-        for c in &self.disk_reads[base + first..base + first + n] {
+        let base = run.layer * VARIANT.num_experts + run.first;
+        for c in &self.disk_reads[base..base + run.n] {
             c.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -1014,6 +1093,12 @@ impl ExpertFiles {
                 });
             }
         }
+        // The layer is checked only when something is to be staged: an
+        // empty list stages nothing, whatever the layer.
+        if expert_ids.is_empty() {
+            return Ok(());
+        }
+        self.check_layer(layer_idx)?;
         let hot = self.hot.as_ref();
         let tasks = plan_staging(
             expert_ids,
@@ -1043,21 +1128,18 @@ impl ExpertFiles {
                     }
                     // Evicted since planning: read it instead.
                 }
-                self.read_run_disk(ReadKind::Prefill, layer_idx, first, t.n as usize, dst)?;
+                // Layer and every id were checked above, and a planned
+                // run covers listed ids only.
+                let run = ExpertRun { layer: layer_idx, first, n: t.n as usize };
+                self.read_run(ReadKind::Prefill, run, dst)?;
                 on_done(first, t.n as usize);
                 Ok(())
             })
         })
     }
 
-    /// Argument validation shared by the read paths; returns the
-    /// error for the first failing check (`Ok` only if all pass).
-    fn read_expert_checks(
-        &self,
-        layer_idx: usize,
-        expert_idx: usize,
-        out: &[u8],
-    ) -> Result<(), ExpertIoError> {
+    /// Check `layer_idx` against the variant's layer count.
+    fn check_layer(&self, layer_idx: usize) -> Result<(), ExpertIoError> {
         let v: Variant = VARIANT;
         if layer_idx >= v.num_layers {
             return Err(ExpertIoError::BadLayerIdx {
@@ -1065,19 +1147,49 @@ impl ExpertFiles {
                 num_layers: v.num_layers,
             });
         }
+        Ok(())
+    }
+
+    /// Check `(layer_idx, expert_idx)` against the variant's shape: the
+    /// only constructor of an [`ExpertRef`]. The layer is checked first.
+    pub fn expert_ref(&self, layer_idx: usize, expert_idx: usize) -> Result<ExpertRef, ExpertIoError> {
+        self.check_layer(layer_idx)?;
+        let v: Variant = VARIANT;
         if expert_idx >= v.num_experts {
             return Err(ExpertIoError::BadExpertIdx {
                 expert: expert_idx as i32,
                 num_experts: v.num_experts,
             });
         }
+        Ok(ExpertRef { layer: layer_idx, expert: expert_idx })
+    }
+
+    /// Check experts `first..first + n` of `layer_idx` (`n >= 1`, which
+    /// callers check with the buffer length): the layer, then the last
+    /// id, which bounds the rest.
+    fn expert_run(&self, layer_idx: usize, first: usize, n: usize) -> Result<ExpertRun, ExpertIoError> {
+        debug_assert!(n >= 1);
+        self.expert_ref(layer_idx, first + n - 1)?;
+        Ok(ExpertRun { layer: layer_idx, first, n })
+    }
+
+    /// Argument validation for the single-expert reads: the ids, then
+    /// `out.len() == expert_size`; returns the error for the first
+    /// failing check.
+    fn read_expert_checks(
+        &self,
+        layer_idx: usize,
+        expert_idx: usize,
+        out: &[u8],
+    ) -> Result<ExpertRef, ExpertIoError> {
+        let r = self.expert_ref(layer_idx, expert_idx)?;
         if out.len() != self.expert_size {
             return Err(ExpertIoError::BadOutLen {
                 expected: self.expert_size,
                 actual: out.len(),
             });
         }
-        Ok(())
+        Ok(r)
     }
 
     /// Attach a hot tier. Subsequent [`Self::read_expert`] calls are
@@ -1191,6 +1303,98 @@ impl ExpertFiles {
             .unwrap_or(false)
             || self.warm.as_ref().is_some_and(|w| w.covers_layer(layer_idx))
     }
+}
+
+/// One read of [`ExpertFiles::read_mixed`]: experts `start..start +
+/// len` of the run, from the warm tier (`warm`, then `len == 1`) or as
+/// one contiguous read of the layer file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Segment {
+    pub start: usize,
+    pub len: usize,
+    pub warm: bool,
+}
+
+/// Split a run of `n` experts into reads: each warm expert alone, each
+/// maximal stretch of the others as one. The segments cover `0..n` in
+/// order, exactly once (checked exhaustively in the tests up to 10
+/// experts, and by the Kani proof `proofs::mixed_segments_cover_once`
+/// up to 8).
+pub fn mixed_segments(n: usize, is_warm: impl Fn(usize) -> bool) -> Vec<Segment> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < n {
+        if is_warm(i) {
+            out.push(Segment { start: i, len: 1, warm: true });
+            i += 1;
+            continue;
+        }
+        let mut j = i + 1;
+        while j < n && !is_warm(j) {
+            j += 1;
+        }
+        out.push(Segment { start: i, len: j - i, warm: false });
+        i = j;
+    }
+    out
+}
+
+/// The properties [`mixed_segments`] promises, as a checker shared by
+/// the exhaustive test and the Kani proof.
+pub fn mixed_segments_ok(n: usize, is_warm: &dyn Fn(usize) -> bool, segs: &[Segment]) -> bool {
+    let mut next = 0;
+    let mut prev_primary = false;
+    for s in segs {
+        if s.start != next || s.len == 0 {
+            return false;
+        }
+        if s.warm {
+            if s.len != 1 || !is_warm(s.start) {
+                return false;
+            }
+        } else {
+            // Maximal: never two primary reads in a row.
+            if prev_primary || (s.start..s.start + s.len).any(is_warm) {
+                return false;
+            }
+        }
+        prev_primary = !s.warm;
+        next = s.start + s.len;
+    }
+    next == n
+}
+
+/// The properties [`plan_staging`] promises, as a checker shared by the
+/// exhaustive test and the Kani proof: tasks ascend without overlap,
+/// every distinct listed expert is covered exactly once and nothing
+/// else is, hot tasks are single hot experts, disk runs hold no hot
+/// expert and at most `max_run` experts.
+pub fn plan_staging_ok(expert_ids: &[i32], is_hot: &dyn Fn(usize) -> bool, max_run: usize, tasks: &[StageTask]) -> bool {
+    let listed = |e: u32| expert_ids.iter().any(|&x| x >= 0 && x as u32 == e);
+    let mut covered = 0usize;
+    let mut next: u32 = 0;
+    for (k, t) in tasks.iter().enumerate() {
+        if t.n == 0 || (k > 0 && t.first < next) {
+            return false;
+        }
+        if t.hot && (t.n != 1 || !is_hot(t.first as usize)) {
+            return false;
+        }
+        if !t.hot && t.n as usize > max_run.max(1) {
+            return false;
+        }
+        for e in t.first..t.first + t.n {
+            if !listed(e) || (!t.hot && is_hot(e as usize)) {
+                return false;
+            }
+        }
+        covered += t.n as usize;
+        next = t.first + t.n;
+    }
+    let mut distinct: Vec<i32> = expert_ids.iter().copied().filter(|&e| e >= 0).collect();
+    distinct.sort_unstable();
+    distinct.dedup();
+    covered == distinct.len()
 }
 
 /// Longest run of consecutive experts one prefill read covers
@@ -1406,6 +1610,23 @@ mod tests {
         let _ = std::fs::remove_dir_all(primary.parent().unwrap());
     }
 
+    /// A layer file shorter than `checksums.json` records fails open.
+    #[test]
+    fn checksum_sizes_checked_at_open() {
+        let v = VARIANT;
+        let full = (v.num_experts * v.expert_size_4bit()) as u64;
+        let (primary, _fast) = scratch_dirs("sums");
+        sparse_layer(&primary, 0, full);
+        let sums = primary.join("packed_experts").join("checksums.json");
+        let doc = |n: u64| format!(r#"{{"algo":"sha256","files":{{"layer_00.bin":{{"bytes":{n},"sha256":"x"}}}}}}"#);
+        std::fs::write(&sums, doc(full)).unwrap();
+        assert!(ExpertFiles::open_range_tiered(&primary, None, false, false, 0..1).is_ok());
+        std::fs::write(&sums, doc(full + 1)).unwrap();
+        let err = ExpertFiles::open_range_tiered(&primary, None, false, false, 0..1).err().expect("must fail");
+        assert!(matches!(err, ExpertIoError::ChecksumSize { layer: 0, .. }), "{err}");
+        let _ = std::fs::remove_dir_all(primary.parent().unwrap());
+    }
+
     /// `stage_layer_compact` puts the i-th listed expert at slot i
     /// (runs coalesced) and leaves the slots past the list untouched.
     #[test]
@@ -1441,6 +1662,104 @@ mod tests {
         let _ = std::fs::remove_dir_all(primary.parent().unwrap());
     }
 
+    /// Out-of-range ids are still rejected by every public read with
+    /// the variant the old per-read checks returned: the layer before
+    /// the expert, a run by its last id, a bad buffer before either.
+    #[test]
+    fn public_reads_reject_bad_ids() {
+        let v = VARIANT;
+        let es = v.expert_size_4bit();
+        let (primary, _fast) = scratch_dirs("badids");
+        sparse_layer(&primary, 0, (v.num_experts * es) as u64);
+        let ef = ExpertFiles::open_range_tiered(&primary, None, false, false, 0..1).unwrap();
+        let (bad_l, bad_e) = (v.num_layers, v.num_experts);
+        let bad_layer = |r: Result<(), ExpertIoError>| matches!(r, Err(ExpertIoError::BadLayerIdx { .. }));
+        let bad_expert = |r: Result<(), ExpertIoError>| matches!(r, Err(ExpertIoError::BadExpertIdx { .. }));
+        let bad_len = |r: Result<(), ExpertIoError>| matches!(r, Err(ExpertIoError::BadOutLen { .. }));
+
+        assert!(ef.expert_ref(0, bad_e - 1).is_ok());
+        assert!(matches!(ef.expert_ref(bad_l, 0), Err(ExpertIoError::BadLayerIdx { .. })));
+        assert!(matches!(ef.expert_ref(bad_l, bad_e), Err(ExpertIoError::BadLayerIdx { .. })));
+        assert!(matches!(ef.expert_ref(0, bad_e), Err(ExpertIoError::BadExpertIdx { .. })));
+
+        let mut one = vec![0u8; es];
+        let k = ReadKind::Demand;
+        assert!(bad_layer(ef.read_expert(bad_l, bad_e, &mut one)));
+        assert!(bad_expert(ef.read_expert(0, bad_e, &mut one)));
+        assert!(bad_expert(ef.read_expert_as(k, 0, bad_e, &mut one)));
+        assert!(bad_layer(ef.read_expert_disk(bad_l, 0, &mut one)));
+        assert!(bad_expert(ef.read_expert_disk(0, bad_e, &mut one)));
+        assert!(bad_layer(ef.read_expert_disk_as(k, bad_l, 0, &mut one)));
+        assert!(bad_len(ef.read_expert_disk(0, 0, &mut one[..es - 1])));
+        // Ids are checked before the buffer for single reads.
+        assert!(bad_expert(ef.read_expert(0, bad_e, &mut one[..es - 1])));
+
+        let mut two = vec![0u8; 2 * es];
+        assert!(bad_layer(ef.read_run_disk(k, bad_l, 0, 2, &mut two)));
+        assert!(bad_expert(ef.read_run_disk(k, 0, bad_e - 1, 2, &mut two)));
+        assert!(bad_len(ef.read_run_disk(k, 0, bad_e - 1, 2, &mut one)));
+        assert!(bad_len(ef.read_run_disk(k, 0, 0, 0, &mut [])));
+        assert!(ef.read_run_disk(k, 0, bad_e - 2, 2, &mut two).is_ok());
+        let mut span = vec![0u8; 2 * ef.expert_stride()];
+        assert!(bad_layer(ef.read_span_disk(k, bad_l, 0, 2, &mut span)));
+        assert!(bad_expert(ef.read_span_disk(k, 0, bad_e - 1, 2, &mut span)));
+
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+        let mut staging = vec![0u8; v.num_experts * es];
+        let done = |_: usize, _: usize| {};
+        assert!(bad_expert(ef.stage_layer(&pool, 0, &[0, bad_e as i32], &mut staging)));
+        assert!(bad_expert(ef.stage_layer(&pool, 0, &[-1], &mut staging)));
+        assert!(bad_layer(ef.stage_layer(&pool, bad_l, &[0], &mut staging)));
+        // A bad id wins over a bad layer, and an empty list stages nothing.
+        assert!(bad_expert(ef.stage_layer(&pool, bad_l, &[bad_e as i32], &mut staging)));
+        assert!(ef.stage_layer(&pool, bad_l, &[], &mut staging).is_ok());
+        assert!(bad_layer(ef.stage_layer_notify(&pool, bad_l, &[0], &mut staging, &done)));
+        assert!(bad_expert(ef.stage_layer_notify(&pool, 0, &[bad_e as i32], &mut staging, &done)));
+        assert!(bad_layer(ef.stage_layer_compact(&pool, bad_l, &[0, 1], &mut staging)));
+        assert!(bad_expert(ef.stage_layer_compact(&pool, 0, &[0, bad_e as i32], &mut staging)));
+        let _ = std::fs::remove_dir_all(primary.parent().unwrap());
+    }
+
+    /// Every list of up to 4 ids in -1..6, every hot set over 0..6,
+    /// runs of 1..=3: [`plan_staging_ok`] holds.
+    #[test]
+    fn plan_staging_exhaustive() {
+        let vals: Vec<i32> = (-1..6).collect();
+        let mut lists: Vec<Vec<i32>> = vec![vec![]];
+        for _ in 0..4 {
+            let last: Vec<Vec<i32>> = lists.iter().filter(|l| l.len() == lists.last().unwrap().len()).cloned().collect();
+            for l in last {
+                for &v in &vals {
+                    let mut m = l.clone();
+                    m.push(v);
+                    lists.push(m);
+                }
+            }
+        }
+        for ids in &lists {
+            for mask in 0u32..64 {
+                let hot = |e: usize| e < 6 && mask >> e & 1 == 1;
+                for max_run in 1..=3 {
+                    let tasks = plan_staging(ids, hot, max_run);
+                    assert!(plan_staging_ok(ids, &hot, max_run, &tasks), "{ids:?} hot={mask:06b} run={max_run}: {tasks:?}");
+                }
+            }
+        }
+    }
+
+    /// Every run length up to 10, every warm set: [`mixed_segments_ok`]
+    /// holds.
+    #[test]
+    fn mixed_segments_exhaustive() {
+        for n in 0..=10usize {
+            for mask in 0u32..1 << n {
+                let warm = |i: usize| mask >> i & 1 == 1;
+                let segs = mixed_segments(n, warm);
+                assert!(mixed_segments_ok(n, &warm, &segs), "n={n} warm={mask:b}: {segs:?}");
+            }
+        }
+    }
+
     #[test]
     fn plan_staging_sorts_dedupes_and_coalesces() {
         let ids = [7, 3, 4, 5, 3, 9, 6, 20, 21];
@@ -1461,6 +1780,60 @@ mod tests {
         assert_eq!(covered, 12);
         assert!(plan_staging(&[], |_| false, 8).is_empty());
         assert!(plan_staging(&[-1], |_| false, 8).is_empty());
+    }
+}
+
+/// Kani proofs (`cargo kani -Z stubbing -p streammoe --features <model>`): the
+/// exhaustive tests above for every input within the bounds.
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn mixed_segments_cover_once() {
+        let n: usize = kani::any();
+        kani::assume(n <= 8);
+        let mask: u8 = kani::any();
+        let warm = |i: usize| mask >> i & 1 == 1;
+        let segs = mixed_segments(n, warm);
+        assert!(mixed_segments_ok(n, &warm, &segs));
+    }
+
+    /// Stands in for std's `sort_unstable`, which the checker cannot
+    /// get through on a vector of symbolic length (std's sort is
+    /// trusted, not proved, here).
+    fn insertion_sort<T: Ord>(v: &mut [T]) {
+        for i in 1..v.len() {
+            let mut j = i;
+            while j > 0 && v[j - 1] > v[j] {
+                v.swap(j - 1, j);
+                j -= 1;
+            }
+        }
+    }
+
+    /// Up to 2 ids, each -1 or any expert id; any 2 hot experts; runs
+    /// of 1..=3. Three ids need more than 5 GiB, so wider lists are
+    /// left to `tests::plan_staging_exhaustive` (4 ids in -1..6).
+    #[kani::proof]
+    #[kani::unwind(4)]
+    #[kani::stub(<[u32]>::sort_unstable, insertion_sort)]
+    #[kani::stub(<[i32]>::sort_unstable, insertion_sort)]
+    fn plan_staging_covers_once() {
+        let len: usize = kani::any();
+        kani::assume(len <= 2);
+        let raw: [i32; 2] = kani::any();
+        for &e in &raw {
+            kani::assume(e >= -1);
+        }
+        let ids = &raw[..len];
+        let (h0, h1): (usize, usize) = (kani::any(), kani::any());
+        let hot = |e: usize| e == h0 || e == h1;
+        let max_run: usize = kani::any();
+        kani::assume((1..=3).contains(&max_run));
+        let tasks = plan_staging(ids, hot, max_run);
+        assert!(plan_staging_ok(ids, &hot, max_run, &tasks));
     }
 }
 

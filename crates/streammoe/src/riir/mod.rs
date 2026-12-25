@@ -992,11 +992,13 @@ impl RsCtx<MetalBackend> {
             plan.check(cap).map_err(|detail| RsError::OverBudget { detail })?;
             // `None` → the hot tier takes whatever the plan leaves, up
             // to every expert of the range (mode B: all resident).
-            if hot_tier_bytes == u64::MAX {
-                hot_tier_bytes = cap - plan.total();
-            }
-            hot_tier_bytes = hot_tier_bytes.min(range_expert_bytes);
-            hot_tier_bytes = hot_tier_bytes / expert_size * expert_size;
+            hot_tier_bytes = budget::fit_hot_tier(
+                hot_tier_bytes,
+                cap,
+                plan.total(),
+                range_expert_bytes,
+                expert_size,
+            );
             plan.set(budget::Account::HotTier, hot_tier_bytes);
             plan.check(cap).map_err(|detail| RsError::OverBudget { detail })?;
             planned_exact = Some(plan.total() - plan.get(budget::Account::RuntimeOverhead));
@@ -1040,6 +1042,7 @@ impl RsCtx<MetalBackend> {
         .map_err(|e| match e {
             ExpertIoError::FastCopyMismatch { .. }
             | ExpertIoError::PrimaryMissing { .. }
+            | ExpertIoError::ChecksumSize { .. }
             | ExpertIoError::Warm(_) => RsError::InvalidConfig {
                 detail: e.to_string(),
             },

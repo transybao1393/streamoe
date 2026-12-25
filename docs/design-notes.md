@@ -445,6 +445,23 @@ bytes, not read count. Ideas that cut bytes:
 | Packed 3-bit experts (supported) | −22–25% bytes; est. 397B 0.53 → ~0.7 tok/s |
 | Dynamic top-k (skip low-weight experts) | Fewer reads, but changes answers; the 35B's gate weights are flat (known-issues) |
 
+### Checked ids at the entry, trusted inside
+
+`ExpertFiles` checks a read's arguments once, at the public method, and
+hands the internal helpers types that can only hold checked values:
+`ExpertRef` (a `(layer, expert)` pair, built only by
+`ExpertFiles::expert_ref`) and the private `ExpertRun` (experts
+`first..first + n` of one layer, checked by its layer and last id). The
+helpers (`read_one_disk`, `read_run`, `read_mixed`, `read_primary`,
+`read_warm`, `count_disk`) take these and do not check again, so a run
+of padded experts or a staged layer pays one check per call or per
+run, not one per expert; buffer lengths are checked at the same entry
+and only `debug_assert`ed below it. The public methods keep their
+signatures and their errors (same variant, same order: buffer length
+for runs first, then layer, then expert). New read paths should follow
+the same rule: validate where untrusted ids come in, pass the checked
+type down, and add no checks in the helpers.
+
 ## On a 128 GB DGX Spark
 
 **Estimated** from public specs (GB10, 128 GB unified memory, ~273 GB/s,

@@ -413,9 +413,10 @@ impl BudgetPlan {
         }
     }
 
-    /// Sum of every account.
+    /// Sum of every account, saturating: an overflowing plan must fail
+    /// [`Self::check`], not wrap around to a small total that passes.
     pub fn total(&self) -> u64 {
-        self.entries.iter().map(|&(_, b)| b).sum()
+        self.entries.iter().fold(0u64, |t, &(_, b)| t.saturating_add(b))
     }
 
     /// Bytes for one account (0 if absent).
@@ -428,10 +429,12 @@ impl BudgetPlan {
 
     /// Fail if the plan exceeds `cap`, naming every account.
     pub fn check(&self, cap: u64) -> Result<(), String> {
-        let total = self.total();
-        if total <= cap {
+        // The exact sum: a saturated total equals a `u64::MAX` cap.
+        let exact: u128 = self.entries.iter().map(|&(_, b)| b as u128).sum();
+        if exact <= cap as u128 {
             return Ok(());
         }
+        let total = self.total();
         Err(format!(
             "planned {} exceeds cap {} ({})",
             fmt_gib(total),
@@ -447,6 +450,90 @@ impl BudgetPlan {
             .map(|&(a, b)| format!("{}={}", a.name(), fmt_gib(b)))
             .collect::<Vec<_>>()
             .join(", ")
+    }
+}
+
+/// Bytes the RAM hot tier gets under a cap: `requested`, or with
+/// `u64::MAX` whatever the cap leaves after `planned`; at most every
+/// expert of the range, whole experts only. An explicit request is not
+/// shrunk to fit: the plan check that follows rejects it. The bounds
+/// are proved for all inputs (`proofs::hot_tier_fits_the_cap`), whole
+/// experts for small ones (`proofs::hot_tier_whole_experts`).
+pub fn fit_hot_tier(requested: u64, cap: u64, planned: u64, range_expert_bytes: u64, expert_size: u64) -> u64 {
+    if expert_size == 0 {
+        return 0;
+    }
+    let want = if requested == u64::MAX { cap.saturating_sub(planned) } else { requested };
+    want.min(range_expert_bytes) / expert_size * expert_size
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn hot_tier_fits_the_cap() {
+        let (requested, cap, planned, range, es): (u64, u64, u64, u64, u64) =
+            (kani::any(), kani::any(), kani::any(), kani::any(), kani::any());
+        let h = fit_hot_tier(requested, cap, planned, range, es);
+        assert!(h <= requested && h <= range);
+        // "Whatever the plan leaves" keeps the plan plus the tier under
+        // the cap (no overflow: h is at most cap - planned).
+        if requested == u64::MAX && planned <= cap {
+            assert!(planned + h <= cap);
+        }
+    }
+
+    /// Whole experts only. A 64-bit `%` of a `/ *` result is out of
+    /// the solvers' reach (CaDiCaL: no result in 10 min; kissat, z3:
+    /// none in 3), so this one is bounded: byte counts below 2^16,
+    /// expert sizes below 2^8. `tests::fit_hot_tier_grid` covers the
+    /// u64 edge values.
+    #[kani::proof]
+    fn hot_tier_whole_experts() {
+        let (requested, cap, planned, range, es): (u64, u64, u64, u64, u64) =
+            (kani::any(), kani::any(), kani::any(), kani::any(), kani::any());
+        for v in [cap, planned, range] {
+            kani::assume(v < 1 << 16);
+        }
+        kani::assume(requested == u64::MAX || requested < 1 << 16);
+        kani::assume(es < 1 << 8);
+        let h = fit_hot_tier(requested, cap, planned, range, es);
+        if es > 0 {
+            assert!(h % es == 0);
+        }
+    }
+
+    // `check`'s error text formats f64s, which the checker cannot get
+    // through; the stubs keep its control flow and drop the text
+    // (needs `-Z stubbing`).
+    fn no_gib(_: u64) -> String {
+        String::new()
+    }
+
+    fn no_breakdown(_: &BudgetPlan) -> String {
+        String::new()
+    }
+
+    fn no_format(_: std::fmt::Arguments<'_>) -> String {
+        String::new()
+    }
+
+    #[kani::proof]
+    #[kani::unwind(5)]
+    #[kani::stub(fmt_gib, no_gib)]
+    #[kani::stub(BudgetPlan::breakdown, no_breakdown)]
+    #[kani::stub(std::fmt::format, no_format)]
+    fn total_saturates_and_check_agrees() {
+        let a: [u64; 3] = kani::any();
+        let cap: u64 = kani::any();
+        let plan = BudgetPlan {
+            entries: vec![(Account::Weights, a[0]), (Account::Kv, a[1]), (Account::HotTier, a[2])],
+        };
+        let exact = a[0] as u128 + a[1] as u128 + a[2] as u128;
+        assert!(plan.total() as u128 == exact.min(u64::MAX as u128));
+        // `check` passes only if the true sum fits the cap.
+        assert!(plan.check(cap).is_ok() == (exact <= cap as u128));
     }
 }
 
@@ -537,6 +624,35 @@ mod tests {
         let m = BudgetPlan::for_config(1, ExpertIoMode::Mmap, 0, 0, 1);
         assert!(p.get(Account::PrefillStaging) > 0);
         assert_eq!(m.get(Account::PrefillStaging), 0);
+    }
+
+    /// `fit_hot_tier` on a grid that includes the edges (0, exact fits,
+    /// a plan already over the cap, u64::MAX sizes).
+    #[test]
+    fn fit_hot_tier_grid() {
+        let vals = [0u64, 1, 3, 7, 8, 100, u64::MAX / 2, u64::MAX - 1, u64::MAX];
+        for &req in &vals {
+            for &cap in &vals {
+                for &planned in &vals {
+                    for &range in &vals {
+                        for es in [0u64, 1, 3, 8] {
+                            let h = fit_hot_tier(req, cap, planned, range, es);
+                            assert!(h <= req && h <= range);
+                            if es > 0 {
+                                assert_eq!(h % es, 0);
+                            }
+                            if req == u64::MAX && planned <= cap {
+                                assert!(planned + h <= cap, "req={req} cap={cap} planned={planned}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let over = BudgetPlan { entries: vec![(Account::Weights, u64::MAX), (Account::Kv, 2)] };
+        assert_eq!(over.total(), u64::MAX);
+        assert!(over.check(u64::MAX - 1).is_err());
+        assert!(over.check(u64::MAX).is_err());
     }
 
     #[test]
