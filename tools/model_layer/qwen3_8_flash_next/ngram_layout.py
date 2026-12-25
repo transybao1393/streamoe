@@ -119,10 +119,60 @@ class MfngWriter:
         """shards_seen: {shard: rows}. Writes the header."""
         assert sorted(shards_seen) == list(range(self.n_shards)), "missing n-gram shards"
         assert sum(shards_seen.values()) == self.n_rows, "n-gram shard rows do not sum to n_rows"
+        self.write_header(multipliers, head_sizes, head_offsets, ngram_size)
+
+    def write_header(self, multipliers, head_sizes, head_offsets, ngram_size):
         hdr = mfng_header(self.n_rows, self.dim, self.group, ngram_size, multipliers, head_sizes, head_offsets)
         with open(self.path, "r+b") as f:
             f.write(hdr)
         assert os.path.getsize(self.path) == self.size
+
+    # Row-range access, for tables not stored as equal shards (Qwen4's
+    # per-head tables, tools/model_layer/qwen4/convert.py).
+
+    def put_rows(self, row0, weight, scales, biases):
+        """Write whole rows row0 .. row0 + n from the three components
+        (uint8 views [n, width] each); no read-modify-write."""
+        n = weight.shape[0]
+        assert scales.shape[0] == n and biases.shape[0] == n and row0 + n <= self.n_rows
+        parts = {"weight": weight, "scales": scales, "biases": biases}
+        with open(self.path, "r+b") as f:
+            for r0 in range(0, n, self.CHUNK_ROWS):
+                k = min(self.CHUNK_ROWS, n - r0)
+                buf = np.empty((k, self.rb), np.uint8)
+                for c, src in parts.items():
+                    w, col = self.widths[c], self.cols[c]
+                    buf[:, col:col + w] = np.asarray(src[r0:r0 + k], dtype=np.uint8).reshape(k, w)
+                f.seek(MFNG_HEADER + (row0 + r0) * self.rb)
+                f.write(buf.tobytes())
+
+    def put_rows_component(self, row0, component, raw):
+        """Write one component of rows row0 .. row0 + n (read-modify-write;
+        for a table whose components sit in different source files)."""
+        w, c = self.widths[component], self.cols[component]
+        src = np.asarray(raw, dtype=np.uint8).reshape(-1, w)
+        n = src.shape[0]
+        assert row0 + n <= self.n_rows
+        with open(self.path, "r+b") as f:
+            for r0 in range(0, n, self.CHUNK_ROWS):
+                k = min(self.CHUNK_ROWS, n - r0)
+                f.seek(MFNG_HEADER + (row0 + r0) * self.rb)
+                buf = np.frombuffer(f.read(k * self.rb), dtype=np.uint8).reshape(k, self.rb).copy()
+                buf[:, c:c + w] = src[r0:r0 + k]
+                f.seek(MFNG_HEADER + (row0 + r0) * self.rb)
+                f.write(buf.tobytes())
+
+    def read_rows(self, row0, n, component):
+        """Component `component` of rows row0 .. row0 + n, [n, width] uint8."""
+        w, c = self.widths[component], self.cols[component]
+        out = np.empty((n, w), np.uint8)
+        with open(self.path, "rb") as f:
+            for r0 in range(0, n, self.CHUNK_ROWS):
+                k = min(self.CHUNK_ROWS, n - r0)
+                f.seek(MFNG_HEADER + (row0 + r0) * self.rb)
+                buf = np.frombuffer(f.read(k * self.rb), dtype=np.uint8).reshape(k, self.rb)
+                out[r0:r0 + k] = buf[:, c:c + w]
+        return out
 
 
 def read_mfng(path):
