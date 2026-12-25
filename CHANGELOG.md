@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **Qwen4-35B-A3B (experimental)**: feature `model-qwen4-35b-a3b`, `q4` in `tools/chat` and `tools/serve`, and a converter (`tools/model_layer/qwen4/convert.py`). It runs the Qwen3.8-Flash-Next code path with group-64 quantization and a BF16 router: 3.0–3.5 tok/s in 4–6 GiB on an 18 GB M3 Pro. Packed 3-bit experts are not supported for it yet.
+- A BF16 matvec for unquantized router weights, on both backends.
+
 ## 0.2.0-beta.4 — 2026-12-25
 
 Fourth beta: an OpenAI-compatible server and four more models.

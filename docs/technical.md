@@ -15,6 +15,7 @@ in the README.
   - [Qwen3.8-Flash-Next in 6 GiB](#running-qwen38-flash-next-in-6-gib)
   - [Qwen3-Next-80B-A3B in 6 GiB](#running-qwen3-next-80b-a3b-in-6-gib)
   - [Qwen3-Coder-Next in 4–6 GiB](#running-qwen3-coder-next-in-46-gib)
+  - [Qwen4-35B-A3B in 4–6 GiB](#running-qwen4-35b-a3b-in-46-gib)
 - [Roadmap](#roadmap)
 
 More depth: [`architecture.md`](architecture.md) (the memory plan, hot
@@ -89,7 +90,7 @@ still change before 0.2.0; changes are listed in
 | Vision for Qwen3.5 / 3.6 | Implemented; matches transformers (cosine 1.000000) |
 | Packed 3-bit experts | Implemented; KL 0.048 vs 4-bit, 10/10 scored tasks |
 | Several tokens per pass (parallel requests, speculative checks) | Implemented; 1.3× throughput with 4 requests |
-| Models | Qwen3.6-35B-A3B tested; Qwen3.5-397B-A17B runs in 9 GiB (0.53 tok/s, [below](#running-qwen35-397b-a17b-in-9-gib)); Qwen3.8-Flash-Next runs in 6 GiB (1.41 tok/s; 1.55 with packed 3-bit experts, [below](#running-qwen38-flash-next-in-6-gib)); Qwen3-Next-80B-A3B runs in 6 GiB (4.6 tok/s; 6.3 with packed 3-bit experts, [below](#running-qwen3-next-80b-a3b-in-6-gib)); Qwen3-Coder-Next runs in 6 GiB (5.9 tok/s; 8.7 with packed 3-bit experts, [below](#running-qwen3-coder-next-in-46-gib)); Cogito-V2, OLMoE-1B-7B variants build |
+| Models | Qwen3.6-35B-A3B tested; Qwen3.5-397B-A17B runs in 9 GiB (0.53 tok/s, [below](#running-qwen35-397b-a17b-in-9-gib)); Qwen3.8-Flash-Next runs in 6 GiB (1.41 tok/s; 1.55 with packed 3-bit experts, [below](#running-qwen38-flash-next-in-6-gib)); Qwen3-Next-80B-A3B runs in 6 GiB (4.6 tok/s; 6.3 with packed 3-bit experts, [below](#running-qwen3-next-80b-a3b-in-6-gib)); Qwen3-Coder-Next runs in 6 GiB (5.9 tok/s; 8.7 with packed 3-bit experts, [below](#running-qwen3-coder-next-in-46-gib)); Qwen4-35B-A3B runs in 4–6 GiB (3.0–3.5 tok/s, experimental, [below](#running-qwen4-35b-a3b-in-46-gib)); Cogito-V2, OLMoE-1B-7B variants build |
 | Router policy, per-expert precision | Planned |
 
 The full table, how each part was tested, and the last test run are in
@@ -673,6 +674,24 @@ Conversion: 42 GiB download (`mlx-community/Qwen3-Coder-Next-4bit`), 249 s on th
 - **3-bit answers differ in wording, not in correctness**: the fact answer is identical; fizzbuzz returns `"FizzBuzz"` instead of `"fizzbuzz"`; the bug fix finds the same bug and adds `sum(xs) / len(xs)`; the Rust function is the same, with a third test, and reaches the 400-token limit. The KL check against 4-bit (`tools/chat` `quality`) has not been run for this model yet.
 - **These are cold-start numbers.** Each server started with an empty hot tier and decoded under 600 tokens, so the hit rates (35–73%) are below what a longer session reaches; Qwen3-Next's hot tier settles near 80% at 6 GiB.
 - Faster than Qwen3-Next's 6 GiB rows above (4-bit 3.70–4.64, 3-bit 6.32 tok/s) because the model is on the internal SSD here, not the external one.
+
+### Running Qwen4-35B-A3B in 4–6 GiB
+
+**Qwen4-35B-A3B**: 3B active of 35B, 30 GiB on disk, runs in 4–6 GiB from the internal SSD: **3.0–3.1 tok/s** in 4 GiB, **3.2–3.5 tok/s** in 6 GiB, 4-bit experts (2026-12-25). Experimental.
+
+Qwen4-35B-A3B (`qwen4_moe`, feature `model-qwen4-35b-a3b`, `--features q4` in the tools) has the Qwen3.8-Flash-Next architecture (Gated DeltaNet, Qwen Sparse Attention, the Gated Residual stream, the n-gram embedding) at the 35B-A3B size: 40 layers, hidden 2048, 256 experts top-8. The feature turns on `model-qwen3-8-flash-next` and runs that code path; what differs is set per build: quantization group 64 (Flash-Next: 32), a BF16 router (Flash-Next: 8-bit; a BF16 matvec on both backends), `hc_lowrank` 256, `ple_embed_dim` 2048 and the n-gram vocabulary. The MLX layout differs too (no `language_model.` prefix, block-inject rows fused into the mix-down projection, `1 + w` norms stored with the 1 added, 16 per-head n-gram tables), so it has its own converter, `tools/model_layer/qwen4/convert.py`: 178 s, peak RSS 6.8 GiB, every tensor read back. Checked against the PyTorch reference on a tiny random-weight model (`model-qwen4-tiny`, worst row 4.8e-5); not yet against MLX at full size.
+
+*Setup: standard (M3 Pro 18 GB, other apps open), except: model on the internal SSD, `streammoe-serve` with one slot, n_ctx 4096, F32 KV, greedy (`temperature` 0), a fresh server per cap with an empty hot tier, three prompts in order (a fact, a Python function, a 1,040-token summary), one run each, 2026-12-25, main at `fd3b4aa` plus the Qwen4 feature.*
+
+| Cap | Hot tier | Decode tok/s (fact / code / summary) | Prompt speed (1,040 tokens) | Hot-tier hits | Disk / token | Peak |
+| --- | --- | --- | --- | --- | --- | --- |
+| 4 GiB | 676 experts | 3.10 / 2.96 / 3.00 | 147 tok/s | 60–70% | 399–434 MiB | 3.72 GiB |
+| 6 GiB | 1,889 experts | 3.53 / 3.19 / 3.23 | 152 tok/s | 84–91% | 297–338 MiB | 5.72 GiB |
+
+- **Answers are correct and identical at both caps**: "The capital of France is Paris.", a correct `is_prime` with a docstring, an accurate summary.
+- **Compute-bound, not disk-bound**: going from 4 to 6 GiB raises hot-tier hits from ~64% to ~86% but decode only ~10%. The Flash-Next layer design costs much more GPU time per token than Qwen3.6-35B-A3B's, which decodes 10–14 tok/s in the same caps.
+- **Packed 3-bit is refused at open**: the family's 3-bit gather GEMM exists at group 32 only. 3-bit codes in the 4-bit nibble layout do open.
+- Not loaded: the MTP head and the vision tower.
 
 ## Roadmap
 

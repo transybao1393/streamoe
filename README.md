@@ -233,6 +233,7 @@ called `streammoe-serve`. The chat page takes the same features:
 | Qwen3.6-35B-A3B | `a3b` (default) | 38 GiB (+13.1 for 3-bit) | 3–6 GiB | 10–14 tok/s at 4–6 GiB | yes |
 | Qwen3-Coder-Next | `qcn` | 42 GiB (+31.5 for 3-bit) | 4–9 GiB | 8.7 tok/s at 6 GiB (3-bit) | no |
 | Qwen3-Next-80B-A3B | `qnext` | 42 GiB (+31.5 for 3-bit) | 6–9 GiB | 6.3 tok/s at 6 GiB, 8.5 at 9 GiB (3-bit, external SSD) | no |
+| Qwen4-35B-A3B (experimental) | `q4` | 30 GiB | 4–6 GiB | 3.0–3.5 tok/s at 4–6 GiB | no |
 | Qwen3.8-Flash-Next | `q38` | 103 GiB (+56 for 3-bit) | 6–7 GiB | 1.5 tok/s at 6 GiB (3-bit, external SSD) | not yet |
 | Qwen3.5-397B-A17B | `a17b` | 208 GiB | 9 GiB or more | 0.5 tok/s at 9 GiB (external SSD) | not yet |
 
@@ -281,6 +282,24 @@ cargo install --path tools/serve --locked --no-default-features --features qcn -
 ```
 
 After converting, the `*.safetensors` shards in `mlx-4bit/` can be deleted; keep `tokenizer.json` and the config there. On a tight disk, run the two 3-bit steps one layer at a time with `--only N`. Tool calls are not supported by the server yet, so agent tools get plain chat only.
+
+</details>
+
+<details>
+<summary><b>Qwen4-35B-A3B</b> (experimental): download and convert</summary>
+
+Qwen4 has Qwen3.8-Flash-Next's layer design at the 35B-A3B size, so it runs the Flash-Next code path with its own build (`--features q4`) and its own converter. Answers are correct, but it is slower than Qwen3.6-35B-A3B: most of each token is GPU work, not disk reads. Packed 3-bit experts are not supported for it yet.
+
+```bash
+M=~/models/qwen4-35b-a3b
+hf download mlx-community/Qwen4-35B-A3B-4bit --local-dir "$M/mlx-4bit"   # 30 GiB
+python3 -I tools/model_layer/qwen4/convert.py --source "$M/mlx-4bit" --out "$M"   # add --delete-source to drop shards as they're verified
+
+cargo install --path tools/serve --locked --no-default-features --features q4 --root ~/.streammoe/q4
+~/.streammoe/q4/bin/streammoe-serve --model "$M" --cap-gib 6
+```
+
+After converting, the `*.safetensors` shards in `mlx-4bit/` can be deleted; keep `tokenizer.json` and the config there. Not supported yet: images and packed 3-bit experts.
 
 </details>
 

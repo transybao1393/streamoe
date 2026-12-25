@@ -397,9 +397,33 @@ history of `.claude/memory/`, which is no longer tracked.
   table next to its `packed_experts/` (`ln root/ngram.mfng
   root-3bit/`); without it the open fails. Padded experts need their
   `layout.json` too: the tools copy it with the new size and stride.
+- **Qwen4-35B-A3B (`model-qwen4-35b-a3b`) runs on the Flash-Next
+  path at group 64**: the family's packed 3-bit gather GEMM exists at
+  group 32 only, so a packed 3-bit `root-3bit/` is refused at open
+  (3-bit codes in the 4-bit nibble layout open). Its router
+  `mlp.gate` is unquantized BF16 (`ROUTER_BITS` 16, a BF16 matvec on
+  both backends); Flash-Next's is 8-bit. Convert with
+  `tools/model_layer/qwen4/convert.py`, not the Flash-Next converter
+  (the MLX layout differs: no `language_model.` prefix, block-inject
+  rows fused under `input_mix_weight_down`, folded `1 + w` norms,
+  per-head n-gram tables).
+  First real run (2026-12-25, internal disk, greedy, 4-bit): correct
+  answers to a fact, a coding and a 1,040-token summary prompt; decode
+  2.96–3.10 tok/s at a 4 GiB cap (431 MiB/token from disk, hot tier
+  62%), 3.19–3.53 at 6 GiB (333 MiB/token, 85%); prefill 147–152
+  tok/s at 1,040 tokens. Checked against a reference on the tiny
+  model only (`model-qwen4-tiny`, worst row 4.8e-5).
+- **The n-gram EOS id differs between the two builds.** Qwen4 passes
+  `eos_token_2` (248044 = transformers' `text_config.eos_token_id`);
+  Flash-Next passes `eos_token_1` (248046, `<|im_end|>`) while
+  `ngram.rs`'s own `QWEN3_8_FLASH_NEXT` const and the reference use
+  248044. Flash-Next's behavior is kept as it was; check which one its
+  transformers config uses before changing it (it only changes where
+  the n-gram history restarts).
 - **Quantization group size is compile-time, per variant and per
   bits** (`variants::group_size_for_bits`): 4-bit / packed 3-bit use
-  `GROUP_SIZE` (64; 32 under `model-qwen3-8-flash-next`), 8-bit use
+  `GROUP_SIZE` (64; 32 under `model-qwen3-8-flash-next` unless
+  `model-qwen4-35b-a3b`, which is group 64), 8-bit use
   `GROUP_SIZE_8BIT` (64). Every kernel takes `group_size` at runtime;
   the MLX GEMMs (`QmmCall` / `GatherQmmCall`) are instantiated for 64
   and 32 only, and group 32 has only the default BM=32 gather tile
