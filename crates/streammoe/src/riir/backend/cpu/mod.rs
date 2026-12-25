@@ -810,7 +810,9 @@ impl Backend for CpuBackend {
                     .expect("weight_off out of mmap");
                 let x_buf = self.read_f32(*x);
                 let mut out_buf = self.write_f32(*out);
-                rms_norm_bf16_n_tokens_cpu(weight_bytes, &x_buf, dim, n_tokens, *eps, &mut out_buf);
+                // The buffers may hold more rows than this pass uses.
+                let n = n_tokens * dim;
+                rms_norm_bf16_n_tokens_cpu(weight_bytes, &x_buf[..n], dim, n_tokens, *eps, &mut out_buf[..n]);
             }
             Op::RmsNormQkNTokens {
                 x,
