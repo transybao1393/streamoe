@@ -87,6 +87,8 @@ profiles/
 *.mfhp
 warm_experts/
 models-fast/
+# tok/s simulator calibrations (tools/sim_tokps.py calibrate --out)
+sim_calib_*.json
 # Routing traces (STREAMMOE_ROUTING_TRACE) and their replays
 # (tools/sim_expert_cache.py), NumPy reference outputs
 # (tools/olmoe_ref.py), harness results
