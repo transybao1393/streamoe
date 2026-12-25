@@ -442,7 +442,8 @@ impl Chat {
 
         let c = &mut self.convs[k];
         let mut head = String::new();
-        if c.history.is_empty() && c.pending.is_empty() && !system.is_empty() {
+        // Nemotron-H's template always has a system turn, empty or not.
+        if c.history.is_empty() && c.pending.is_empty() && (!system.is_empty() || cfg!(feature = "nh")) {
             head += &format!("<|im_start|>system\n{system}<|im_end|>\n");
         }
         if !c.history.is_empty() {
@@ -451,7 +452,16 @@ impl Chat {
         head += "<|im_start|>user\n";
         let mut tail = format!("{msg}<|im_end|>\n<|im_start|>assistant\n");
         // Qwen3-Next-Instruct's template has no think block.
-        tail += if cfg!(feature = "qnext") { "" } else if think { "<think>\n" } else { "<think>\n\n</think>\n\n" };
+        // Nemotron-H's empty think block has no newlines.
+        tail += if cfg!(feature = "qnext") {
+            ""
+        } else if think {
+            "<think>\n"
+        } else if cfg!(feature = "nh") {
+            "<think></think>"
+        } else {
+            "<think>\n\n</think>\n\n"
+        };
         // Qwen's chat template puts an image before the message text.
         let mut first = std::mem::take(&mut c.pending);
         first.extend(self.encode(&head));
@@ -973,7 +983,8 @@ fn main() {
     let mut chat = Chat {
         im_start: id("<|im_start|>"),
         im_end: id("<|im_end|>"),
-        eos: id("<|endoftext|>"),
+        // Nemotron-H's end of text is `</s>`.
+        eos: id(if cfg!(feature = "nh") { "</s>" } else { "<|endoftext|>" }),
         tok,
         ctx,
         n_ctx,

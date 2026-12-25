@@ -9,9 +9,12 @@ pub struct Tok {
     pub tok: Tokenizer,
     /// `<|im_end|>`: the end of an answer.
     pub im_end: i32,
-    /// `<|endoftext|>`.
+    /// `<|endoftext|>` (Nemotron-H: `</s>`).
     pub eos: i32,
 }
+
+/// The end-of-text token's name in the model's vocabulary.
+pub const EOS: &str = if cfg!(feature = "nh") { "</s>" } else { "<|endoftext|>" };
 
 impl Tok {
     /// The MLX download's tokenizer, or the copy next to a converted
@@ -22,7 +25,7 @@ impl Tok {
             .ok_or_else(|| format!("no tokenizer.json in {} or its mlx-4bit/", model.display()))?;
         let tok = Tokenizer::from_file(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         let id = |s: &str| tok.token_to_id(s).map(|i| i as i32).ok_or_else(|| format!("tokenizer has no {s}"));
-        Ok(Self { im_end: id("<|im_end|>")?, eos: id("<|endoftext|>")?, tok })
+        Ok(Self { im_end: id("<|im_end|>")?, eos: id(EOS)?, tok })
     }
 
     /// Token ids of `text`; special tokens written in the text (such as

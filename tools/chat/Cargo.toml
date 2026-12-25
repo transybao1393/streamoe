@@ -24,6 +24,9 @@ q38 = ["streammoe/model-qwen3-8-flash-next"]
 # BF16 router); converted by tools/model_layer/qwen4/convert.py.
 q4 = ["q38", "streammoe/model-qwen4-35b-a3b"]
 qnext = ["streammoe/model-qwen3-next-80b-a3b"]
+# NVIDIA-Nemotron-3-Nano-30B-A3B (Nemotron-H: Mamba-2 / MoE / attention,
+# experimental); converted by tools/model_layer/nemotron_h/convert.py.
+nh = ["streammoe/model-nemotron-h-30b-a3b"]
 # Qwen3-Coder-Next: the Qwen3-Next build with its RoPE base.
 qcn = ["qnext", "streammoe/model-qwen3-coder-next"]
 

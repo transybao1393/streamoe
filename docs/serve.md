@@ -15,7 +15,7 @@ cargo run --release -- --model ~/models/qwen3-6-35b-a3b --cap-gib 4
 ```
 
 Other models: `--no-default-features --features a17b` (Qwen3.5-397B-A17B),
-`q38` (Qwen3.8-Flash-Next), `q4` (Qwen4-35B-A3B), `qnext` (Qwen3-Next-80B-A3B) or `qcn` (Qwen3-Coder-Next), the same
+`q38` (Qwen3.8-Flash-Next), `q4` (Qwen4-35B-A3B), `qnext` (Qwen3-Next-80B-A3B), `qcn` (Qwen3-Coder-Next) or `nh` (NVIDIA-Nemotron-3-Nano-30B-A3B, experimental), the same
 feature names as `tools/chat`. Setting up a model's files is in the
 [README](../README.md#other-models).
 

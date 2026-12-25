@@ -109,9 +109,19 @@ fn template(system: Option<&str>, prompt: &str) -> String {
     let mut s = String::new();
     if let Some(sys) = system {
         s += &format!("<|im_start|>system\n{sys}<|im_end|>\n");
+    } else if cfg!(feature = "nh") {
+        // Nemotron-H's template always has a system turn.
+        s += "<|im_start|>system\n<|im_end|>\n";
     }
-    // Qwen3-Next-Instruct's template has no think block.
-    let think = if cfg!(feature = "qnext") { "" } else { "<think>\n\n</think>\n\n" };
+    // Qwen3-Next-Instruct's template has no think block; Nemotron-H's
+    // empty one has no newlines.
+    let think = if cfg!(feature = "qnext") {
+        ""
+    } else if cfg!(feature = "nh") {
+        "<think></think>"
+    } else {
+        "<think>\n\n</think>\n\n"
+    };
     s + &format!("<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n{think}")
 }
 
@@ -171,7 +181,8 @@ fn main() {
     });
     let enc = |s: &str| -> Vec<i32> { tok.encode(s, false).unwrap().get_ids().iter().map(|&i| i as i32).collect() };
     let id = |s: &str| tok.token_to_id(s).expect(s) as i32;
-    let (im_end, eos) = (id("<|im_end|>"), id("<|endoftext|>"));
+    // Nemotron-H's end of text is `</s>`.
+    let (im_end, eos) = (id("<|im_end|>"), id(if cfg!(feature = "nh") { "</s>" } else { "<|endoftext|>" }));
     let vocab = ctx.n_vocab();
     let mut logits = vec![0f32; vocab];
     let t0 = Instant::now();
