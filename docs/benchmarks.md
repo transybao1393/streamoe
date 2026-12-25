@@ -271,6 +271,68 @@ more prefetch.
 | 512 × 512 | 256 | 1.9 s | 5.7 s | 3.69 GiB | ≤ 2.1 cores |
 | 640 × 640 (cap) | 400 | 3.2 s | 5.3 s | 3.71 GiB | ≤ 2.1 cores |
 
+## Simulator
+
+`tools/sim_tokps.py` predicts decode tok/s, disk MiB per token (per
+disk) and hot-tier hits for a setup in seconds, so ideas can be ranked
+before a 20–60 min model run. It needs only NumPy (on this host
+`/opt/anaconda3/bin/python3 -I`; the Homebrew `python3` has none).
+
+```bash
+python3 -I tools/sim_tokps.py predict --model qnext --bits 3 --hot 2570 --prefetch 4
+python3 -I tools/sim_tokps.py predict --model flash-next --bits 3 --hot-gib 1.74 --prefetch 4 \
+    --warm-gib 20 --profile p.mfhp          # or --warm-index <fast>/warm_experts/index.json
+python3 -I tools/sim_tokps.py calibrate server.log --out tmp/sim_calib.json   # chat page's stderr
+python3 -I tools/sim_tokps.py predict --model ... --calib tmp/sim_calib.json
+python3 -I tools/sim_tokps.py validate      # the known runs below
+```
+
+**What it models.** Per token and layer: the hot tier as
+`hot_tier.rs` runs it (decayed counters, sampled-LFU admission, every
+disk read offered); the cross guess (its top 16 minus hot experts,
+first N read; `--guess-pool` for older builds), issued at the top of
+the layer on the qwen3_5_moe path and as soon as the previous layer's
+reads land on Flash-Next; demand misses after the router, on the
+critical path; warm-tier experts on the internal SSD and the rest on
+the external one, each disk its own queue of parallel servers (one
+read at the one-at-a-time speed, several sharing the disk's peak), a
+layer waiting for the later disk. Routing is a
+`STREAMMOE_ROUTING_TRACE` file or synthetic Zipf routing. Compute is
+`c0 + c_read · demand reads + c_hit · hot hits` per token.
+`calibrate` fits the compute terms (forward − disk wait in each
+`[chat]` done line), the disk's peak (to the disk wait), the Zipf skew
+(to the hit rate) and, with the cross guess on, its accuracy (to the
+share of prefetched experts used); the presets hold such fits.
+
+*Validation (`validate`, 2026-12-25): defaults, then with the skew
+fitted to the run's own hit rate where it is known.*
+
+| Run | Predicted tok/s | With its hit rate | Measured | MiB / token, predicted (hit rate matched where known) / measured |
+| --- | --- | --- | --- | --- |
+| Qwen3-Next 3-bit, 6 GiB, cross 4 | 9.38 (+51%) | 7.91 (+27%) | 6.23 | 208 / 255 |
+| Qwen3-Next 3-bit, 6 GiB, prefetch off | 8.20 (+72%) | — | 4.77 (6.32 in another session) | 108 / 165 |
+| Qwen3-Next 3-bit, 9 GiB, prefetch off | 10.95 (+28%) | — | 8.54 | 67 / — |
+| Qwen3-Next 4-bit, 6 GiB, cross 4 | 6.69 (+51%) | — | 4.44 | 251 / — |
+| Flash-Next 3-bit, 6 GiB, cross 4 | 1.69 (+9%) | 1.60 (+3%) | 1.55 | 812 / 844 |
+| Flash-Next 4-bit, 6 GiB, cross 4 | 1.41 (−3%) | — | 1.46 | 990 / — |
+| a3b 4-bit, 4 GiB, cross 6, internal SSD | 10.46 (+3%) | 10.48 (+3%) | 10.2 | 196 / 226 |
+| a3b 4-bit, 6 GiB, cross 6, internal SSD | 11.39 (−11%) | 12.08 (−6%) | 12.8 | 103 / 123 |
+
+**Limits.** The Qwen3-Next preset comes from one chat session's logs
+(prefetch off, 3-bit), which ran ~28% faster than the decode-runner
+sessions in this table; its cap ratios hold (9 / 6 GiB: 1.34 predicted,
+1.35 measured), its absolute speed and the gain from prefetch don't.
+The Flash-Next preset is fitted on the same logs as its 3-bit 6 GiB
+row, and the a3b preset by hand on its 4 GiB row (no a3b chat log yet),
+so only the other rows are out of sample. Synthetic routing has no
+topic drift or token-to-token locality (`--stick` adds some): hit
+rates depend on the prompt (Qwen3-Next 74–87% at about the same cap),
+so pass a trace or the run's hit rate when it matters. The guess is a
+statistical stand-in, not the router; `--warm-gib` without a profile
+picks the true top experts (a perfect profile); the internal disk's
+peak is not fitted; prefill, KV growth with context, GPU slow states
+and other processes on the host are not modelled.
+
 ## Estimates
 
 ### Qwen3-30B-A3B
