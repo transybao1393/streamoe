@@ -23,6 +23,9 @@ permissions:
 
 jobs:
   build:
+    # Free on a public repo; if the repo goes private, skip instead of
+    # using paid macOS minutes.
+    if: github.event.repository.private == false
     runs-on: macos-15
     strategy:
       fail-fast: false
