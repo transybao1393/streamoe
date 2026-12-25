@@ -1,6 +1,27 @@
-# streamoe
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/media/logo-dark.svg">
+    <img src="docs/media/logo.svg" width="128" height="128"
+         alt="streamoe logo: three stacked layers, the memory tiers: cold SSD at the bottom, warm SSD in the middle, hot RAM on top">
+  </picture>
+</p>
 
-**Big models. Small machines. Hard limits.**
+<h1 align="center">streamoe</h1>
+
+<p align="center">
+  <b>Big models. Small machines. Hard limits.</b><br>
+  Mixture-of-Experts inference for Apple Silicon that streams experts from SSD
+  through warm and hot tiers, inside a memory cap you set.
+</p>
+
+<p align="center">
+  <img src="https://img.shields.io/badge/platform-macOS%20%C2%B7%20Apple%20Silicon-111111?logo=apple&logoColor=white" alt="Platform: macOS on Apple Silicon">
+  <img src="https://img.shields.io/badge/rust-1.89%2B-b7410e?logo=rust&logoColor=white" alt="Rust 1.89 or newer">
+  <img src="https://img.shields.io/badge/GPU-Metal-0f9d8f" alt="GPU: Metal">
+  <img src="https://img.shields.io/badge/version-0.2.0--beta.3-4f535b" alt="Version 0.2.0-beta.3">
+  <img src="https://img.shields.io/badge/35B%20model-in%204%20GiB%20RAM-14b8a6" alt="A 35B model in 4 GiB of RAM">
+  <a href="LICENSE.md"><img src="https://img.shields.io/badge/license-PolyForm%20NC%20%2B%20MIT-6b7079" alt="License: PolyForm Noncommercial 1.0.0, with MIT for upstream code"></a>
+</p>
 
 streamoe is a pure-Rust Mixture-of-Experts inference engine for Apple
 Silicon, built on one conviction: *the size of a model should not

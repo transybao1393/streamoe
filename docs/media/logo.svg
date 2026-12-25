@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120" width="120" height="120" role="img" aria-label="streamoe logo: three stacked layers, cold SSD at the bottom, warm SSD in the middle, hot RAM on top">
+  <!-- cold tier: external SSD -->
+  <polygon points="24,90 60,108 60,114 24,96" fill="#a9adb4"/>
+  <polygon points="60,108 96,90 96,96 60,114" fill="#8f949c"/>
+  <polygon points="60,72 96,90 60,108 24,90" fill="#c9ccd1"/>
+  <!-- warm tier: internal SSD -->
+  <polygon points="24,66 60,84 60,90 24,72" fill="#4f535b"/>
+  <polygon points="60,84 96,66 96,72 60,90" fill="#3d4047"/>
+  <polygon points="60,48 96,66 60,84 24,66" fill="#6b7079"/>
+  <!-- hot tier: RAM -->
+  <polygon points="24,42 60,60 60,66 24,48" fill="#0f9d8f"/>
+  <polygon points="60,60 96,42 96,48 60,66" fill="#0b7f74"/>
+  <polygon points="60,24 96,42 60,60 24,42" fill="#14b8a6"/>
+</svg>

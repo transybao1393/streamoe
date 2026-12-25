@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 640" width="1280" height="640" role="img" aria-label="streamoe: Big models. Small machines. Hard limits.">
+  <rect width="1280" height="640" fill="#0d1117"/>
+  <g transform="translate(60 110) scale(3.5)">
+    <polygon points="24,90 60,108 60,114 24,96" fill="#6f747c"/> <polygon points="60,108 96,90 96,96 60,114" fill="#5b6068"/> <polygon points="60,72 96,90 60,108 24,90" fill="#8b9098"/> <polygon points="24,66 60,84 60,90 24,72" fill="#9ca1a9"/> <polygon points="60,84 96,66 96,72 60,90" fill="#868b93"/> <polygon points="60,48 96,66 60,84 24,66" fill="#c4c8ce"/> <polygon points="24,42 60,60 60,66 24,48" fill="#0f9d8f"/> <polygon points="60,60 96,42 96,48 60,66" fill="#0b7f74"/> <polygon points="60,24 96,42 60,60 24,42" fill="#14b8a6"/> 
+  </g>
+  <g font-family="-apple-system, 'SF Pro Display', 'Helvetica Neue', Helvetica, Arial, sans-serif">
+    <text x="500" y="290" font-size="104" font-weight="700" fill="#f0f3f6" letter-spacing="-3">streamoe</text>
+    <text x="504" y="358" font-size="30" fill="#9ca1a9">Big models. Small machines. Hard limits.</text>
+    <text x="504" y="430" font-size="24" fill="#14b8a6">35B model in 4 GiB of RAM · Apple Silicon · Rust + Metal</text>
+  </g>
+</svg>
