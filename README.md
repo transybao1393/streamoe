@@ -18,7 +18,7 @@
   <img src="https://img.shields.io/badge/platform-macOS%20%C2%B7%20Apple%20Silicon-111111?logo=apple&logoColor=white" alt="Platform: macOS on Apple Silicon">
   <img src="https://img.shields.io/badge/rust-1.89%2B-b7410e?logo=rust&logoColor=white" alt="Rust 1.89 or newer">
   <img src="https://img.shields.io/badge/GPU-Metal-0f9d8f" alt="GPU: Metal">
-  <img src="https://img.shields.io/badge/version-0.2.0--beta.3-4f535b" alt="Version 0.2.0-beta.3">
+  <img src="https://img.shields.io/badge/version-0.2.0--beta.4-4f535b" alt="Version 0.2.0-beta.4">
   <img src="https://img.shields.io/badge/35B%20model-in%204%20GiB%20RAM-14b8a6" alt="A 35B model in 4 GiB of RAM">
   <a href="LICENSE.md"><img src="https://img.shields.io/badge/license-PolyForm%20NC%20%2B%20MIT-6b7079" alt="License: PolyForm Noncommercial 1.0.0, with MIT for upstream code"></a>
 </p>
@@ -360,7 +360,7 @@ Open issues and known traps: [`docs/known-issues.md`](docs/known-issues.md).
   the server and the chat page in full.
 - [`CHANGELOG.md`](CHANGELOG.md): changes per version.
 
-streamoe is in beta (`0.2.0-beta.3`): APIs may still change before
+streamoe is in beta (`0.2.0-beta.4`): APIs may still change before
 0.2.0.
 
 ## Provenance

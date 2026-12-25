@@ -77,7 +77,7 @@ timeline are explained in [`docs/architecture.md`](architecture.md).
 
 ## Status
 
-**Beta** — `0.2.0-beta.3`, based on moeflux `0.1.0-pre.4`. APIs may
+**Beta** — `0.2.0-beta.4`, based on moeflux `0.1.0-pre.4`. APIs may
 still change before 0.2.0; changes are listed in
 [`CHANGELOG.md`](../CHANGELOG.md).
 

@@ -1,5 +1,96 @@
 # Changelog
 
+## 0.2.0-beta.4 — 2026-12-25
+
+Fourth beta: an OpenAI-compatible server and four more models.
+`streammoe-serve` serves any supported model to OpenAI clients under
+the same hard memory cap, and the engine now runs Qwen3-Coder-Next,
+Qwen3-Next-80B-A3B, Qwen3.8-Flash-Next and Qwen3.5-397B-A17B as well
+as Qwen3.6-35B-A3B. Speeds on an M3 Pro (18 GB, other apps open):
+
+| Model | Cap | Decode |
+| --- | --- | --- |
+| Qwen3.6-35B-A3B | 4–6 GiB | 10–14 tok/s |
+| Qwen3-Coder-Next (packed 3-bit) | 6 GiB | 8.7 tok/s |
+| Qwen3-Next-80B-A3B (packed 3-bit, external SSD) | 6 / 9 GiB | 6.3 / 8.5 tok/s |
+| Qwen3.8-Flash-Next (packed 3-bit, external SSD) | 6 GiB | 1.55 tok/s |
+| Qwen3.5-397B-A17B (external SSD) | 9 GiB | 0.54 tok/s |
+
+### Added
+
+- **`streammoe-serve`** (`tools/serve`), a local server in the spirit
+  of llama.cpp's `llama-server`: `/v1/chat/completions` and
+  `/v1/completions` (streaming or not), `/v1/models`, `/health`,
+  `/tokenize`, `/detokenize`, `/slots` and Prometheus `/metrics`;
+  `--cap-gib` or `--cap auto`; `-np` up to 4 requests decoded
+  together; a prompt cache that prefills only a conversation's new
+  turn; `--api-key`. Install with
+  `cargo install --path tools/serve --locked`. See `docs/serve.md`.
+- **Qwen3-Coder-Next** (`model-qwen3-coder-next`, `--features qcn`):
+  Qwen3-Next's shapes with `rope_theta` 5e6; 5.9 tok/s at a 6 GiB cap
+  with 4-bit experts, 8.7 with packed 3-bit, internal SSD.
+- **Qwen3-Next-80B-A3B** (`model-qwen3-next-80b-a3b`, `--features
+  qnext`) with its converter (`tools/model_layer/qwen3_next/`): 4.6
+  tok/s at 6 GiB with 4-bit experts, 6.3 with packed 3-bit, 8.5 at
+  9 GiB, from an external SSD.
+- **Qwen3.8-Flash-Next** (`model-qwen3-8-flash-next`, `--features
+  q38`): a new layer family (Gated DeltaNet, Qwen Sparse Attention,
+  the Gated Residual stream, the n-gram embedding) in
+  `riir/model_layer/qwen3_8_flash_next/`, with batched prefill, GPU
+  PLE and packed 3-bit experts (1.55 tok/s at 6 GiB, KL 0.025).
+- **Qwen3.5-397B-A17B in a 9 GiB cap** from an external SSD: prefill
+  stages a layer's experts in bounded groups, so it opens below the
+  10.5 GiB it needed before.
+- **A warm tier on a faster disk** (`--fast-dir`, built with
+  `tools/warm_experts.py`): the most-read experts are copied to the
+  internal SSD while the model stays on an external one.
+- Chat page: `--max-chats` (up to 4 chats at once), prefill while
+  typing (default), prompt-lookup speculative decoding (`--spec`),
+  `--fast-dir`, and a feature per model.
+- Tools: `tools/expert_checksums.py` (SHA-256 per model file),
+  `tools/sim_tokps.py` (predicts decode tok/s and disk reads for a
+  setup), `tools/gpu_timing_report.py`.
+
+### Changed
+
+- **Layer-major prefill is the default**: each layer runs a window of
+  up to 2,048 prompt tokens (4,096 on Flash-Next) before the next, so
+  its experts are read once per window instead of once per 512-token
+  chunk. First word on a 2,062-token prompt: 368 → 135 s on the 397B;
+  a 2,000-token prompt on Qwen3-Next: 36 → 17 s. Output unchanged.
+  `STREAMMOE_LAYER_MAJOR=0` turns it off.
+- **The cross-layer guess reads its strongest experts not already in
+  the hot tier**, with vectorized gate logits: +31% decode on
+  Qwen3-Next (3-bit, 6 GiB), +34% on Flash-Next. The chat page and
+  server read 4 experts ahead on those models.
+- On by default: prefill expert reads overlapped with GPU work, the
+  token-embedding table streamed on demand (frees 0.53 GiB for the
+  hot tier on the 397B), and attention-first decode.
+- `RsCtx::open` compares the manifest's `config.rope_theta` with the
+  build and returns `ModelMismatch` on a mismatch, so a build for
+  another RoPE base no longer opens a model and decodes with the
+  wrong positions (issue #1).
+- Expert ids are checked once where they enter the I/O layer, expert
+  files are checked against their expected size at open, and the
+  rate limiter saturates instead of overflowing.
+- The README is now a user guide; every measurement moved to
+  `docs/technical.md`.
+
+### Tests (2026-12-25)
+
+All passing: unit tier (172), `streammoe-serve` (40), kernel fuzzing
+(new: sentinel tails on every kernel's output), `batched_diff_oracle`
+(33), `graph_diff_oracle` (22), `checkpoint_restore` (23),
+`budget_cap` (11), `layer_range` (7), `requests` (7), `streaming` (7),
+`expert_source_equivalence` (3), `mrope` (3), `layer_major` (2),
+`mlx_regression`, `vision`, `engine_op_diff`, `warm_tier_equivalence`
+(new: the warm tier is bit-identical to the cold path), and Kani
+proofs (6) and loom tests for the budget planner and I/O gates;
+compile checks for every variant. Qwen3-Coder-Next was run through
+`streammoe-serve` at 4 and 6 GiB caps. Not run: `diff_oracle` (needs
+~9 GiB free uncapped) and the two tests sized for more than this
+host's memory.
+
 ## 0.2.0-beta.3 — 2026-10-28
 
 Third beta: faster decode under a cap. a3b at a 4 GiB cap now decodes
