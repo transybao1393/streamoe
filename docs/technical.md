@@ -90,7 +90,7 @@ still change before 0.2.0; changes are listed in
 | Vision for Qwen3.5 / 3.6 | Implemented; matches transformers (cosine 1.000000) |
 | Packed 3-bit experts | Implemented; KL 0.048 vs 4-bit, 10/10 scored tasks |
 | Several tokens per pass (parallel requests, speculative checks) | Implemented; 1.3× throughput with 4 requests |
-| Models | Qwen3.6-35B-A3B tested; Qwen3.5-397B-A17B runs in 9 GiB (0.53 tok/s, [below](#running-qwen35-397b-a17b-in-9-gib)); Qwen3.8-Flash-Next runs in 6 GiB (1.41 tok/s; 1.55 with packed 3-bit experts, [below](#running-qwen38-flash-next-in-6-gib)); Qwen3-Next-80B-A3B runs in 6 GiB (4.6 tok/s; 6.3 with packed 3-bit experts, [below](#running-qwen3-next-80b-a3b-in-6-gib)); Qwen3-Coder-Next runs in 6 GiB (5.9 tok/s; 8.7 with packed 3-bit experts, [below](#running-qwen3-coder-next-in-46-gib)); Qwen4-35B-A3B runs in 4–6 GiB (4.9–6.6 tok/s, experimental, [below](#running-qwen4-35b-a3b-in-46-gib)); NVIDIA-Nemotron-3-Nano-30B-A3B runs in 4–6 GiB (6.5–7.5 tok/s, experimental, [below](#running-nemotron-3-nano-30b-a3b-in-46-gib)); Cogito-V2, OLMoE-1B-7B variants build |
+| Models | Qwen3.6-35B-A3B tested; Qwen3.5-397B-A17B runs in 9 GiB (0.53 tok/s, [below](#running-qwen35-397b-a17b-in-9-gib)); Qwen3.8-Flash-Next runs in 6 GiB (1.41 tok/s; 1.55 with packed 3-bit experts, [below](#running-qwen38-flash-next-in-6-gib)); Qwen3-Next-80B-A3B runs in 6 GiB (4.6 tok/s; 6.3 with packed 3-bit experts, [below](#running-qwen3-next-80b-a3b-in-6-gib)); Qwen3-Coder-Next runs in 6 GiB (5.9 tok/s; 8.7 with packed 3-bit experts, [below](#running-qwen3-coder-next-in-46-gib)); Qwen4-35B-A3B runs in 4–6 GiB (4.9–6.6 tok/s, experimental, [below](#running-qwen4-35b-a3b-in-46-gib)); NVIDIA-Nemotron-3-Nano-30B-A3B runs in 4–6 GiB (8.5–10.8 tok/s, experimental, [below](#running-nemotron-3-nano-30b-a3b-in-46-gib)); Cogito-V2, OLMoE-1B-7B variants build |
 | Router policy, per-expert precision | Planned |
 
 The full table, how each part was tested, and the last test run are in
@@ -698,19 +698,20 @@ Qwen4-35B-A3B (`qwen4_moe`, feature `model-qwen4-35b-a3b`, `--features q4` in th
 
 ### Running Nemotron-3-Nano-30B-A3B in 4–6 GiB
 
-**NVIDIA-Nemotron-3-Nano-30B-A3B**: 3B active of 30B, 17 GiB on disk, runs in 4–6 GiB from the internal SSD: **6.5–7.1 tok/s** in 4 GiB, **6.7–7.5 tok/s** in 6 GiB, 4-bit experts (2026-12-25). Experimental.
+**NVIDIA-Nemotron-3-Nano-30B-A3B**: 3B active of 30B, 17 GiB on disk, runs in 4–6 GiB from the internal SSD: **8.5–9.2 tok/s** in 4 GiB, **8.9–10.8 tok/s** in 6 GiB, 4-bit experts (2026-12-26). Experimental.
 
 Nemotron-H (`nemotron_h`, feature `model-nemotron-h-30b-a3b`, `--features nh` in the tools) is NVIDIA's hybrid stack: 52 layers, 23 Mamba-2, 23 MoE (128 ReLU² experts top-6, width 1856, one shared expert) and 6 attention layers without RoPE, hidden 2688. It runs on its own engine (`model_layer/nemotron_h/`). `tools/get_model.py nh` downloaded and converted it in 5.5 minutes (`convert.py`, per shard, every tensor read back): 1.17 GiB of resident weights, 23 × 128 experts of 5.35 MiB. Checked against MLX on a tiny random-weight model (`model-nemotron-h-tiny`, worst row 3.2e-6); not yet against MLX at full size.
 
-*Setup: standard (M3 Pro 18 GB, other apps open), except: model on the internal SSD, `streammoe-serve` with one slot, n_ctx 4096, F32 KV, greedy (`temperature` 0), a fresh server per cap with an empty hot tier, three prompts in order (a fact, a Python function, a 1,058-token summary), one run each, main at `55ce054`, 2026-12-25.*
+*Setup: standard (M3 Pro 18 GB, other apps open), except: model on the internal SSD, `streammoe-serve` with one slot, n_ctx 4096, F32 KV, greedy (`temperature` 0), a fresh server per cap with an empty hot tier, three prompts in order (a fact, a Python function, a 1,058-token summary), one run each, main at `0c9de46` plus the one-wait MoE layer, 2026-12-26.*
 
 | Cap | Hot tier | Decode tok/s (fact / code / summary) | Prompt speed (1,058 tokens) | Hot-tier hits | Disk / token | Peak |
 | --- | --- | --- | --- | --- | --- | --- |
-| **4 GiB** | 395 experts | **7.02 / 7.10 / 6.53** | 42 tok/s | 20–39% | 392–444 MiB | 2.60 GiB |
-| **6 GiB** | 777 experts | **6.65 / 7.53 / 7.10** | 42 tok/s | 27–58% | 262–312 MiB | 4.69 GiB |
+| **4 GiB** | 395 experts | **8.53 / 9.23 / 8.84** | 43 tok/s | 20–39% | 390–446 MiB | 3.72 GiB |
+| **6 GiB** | 777 experts | **8.85 / 10.83 / 9.90** | 41 tok/s | 27–57% | 267–311 MiB | 4.72 GiB |
 
-- **Answers are correct and identical at both caps**: "The capital of France is Paris.", a correct `is_prime` with a docstring, an accurate summary.
-- **Mostly compute-bound**: 6 GiB reads 30% less per token than 4 GiB but decodes only 5–10% faster. Each routed expert runs as its own 4-bit matvec, the router runs on the CPU (two host waits per MoE layer), and there is no expert prefetch yet ([known issues](known-issues.md)).
+- **Answers are correct and identical at both caps**, and identical to the build before the one-wait MoE layer: "The capital of France is Paris.", a correct `is_prime` with a docstring, an accurate summary.
+- **Before (2026-12-25, `55ce054`)**: 7.02 / 7.10 / 6.53 tok/s at 4 GiB, 6.65 / 7.53 / 7.10 at 6 GiB, same hit rates and disk per token. Each MoE layer then waited twice on the GPU and copied hot experts into the staging, so disk reads, GPU work and host waits ran one after another: 140 ms per token at 4 GiB = 57 ms GPU + 58 ms expert reads + 25 ms launch / wake gaps (`STREAMMOE_GPU_TIMING`). Now each MoE layer waits once (router logits); the shared expert and the hot-tier experts, bound in place, run on the GPU while the misses are read; the misses run with the next layer's command buffer. 110 ms per token at 4 GiB, the reads (55 ms) now the longest serial step. Peak RSS (the run's memory guard) varies by run as the hot tier fills: the old build read 2.60 GiB at 4 GiB in its table run and 3.45–3.73 GiB in two later runs; the open footprint is 3.53 GiB of the 4 GiB cap either way.
+- **Disk-bound now**: 6 GiB reads 30% less per token and decodes 4–17% faster than 4 GiB. No expert prefetch yet ([known issues](known-issues.md)).
 - **Prompt processing is slow** (42 tok/s, against 148 for Qwen4): the Mamba-2 conv and scan walk the prompt one token at a time.
 - **Packed 3-bit, several requests at once and `--spec` are refused at open.** Not loaded: the MTP head.
 

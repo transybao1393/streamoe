@@ -264,7 +264,7 @@ called `streammoe-serve`. The chat page takes the same features:
 | Qwen3-Coder-Next | `qcn` | 42 GiB (+31.5 for 3-bit) | 4–9 GiB | 8.7 tok/s at 6 GiB (3-bit) | no |
 | Qwen3-Next-80B-A3B | `qnext` | 42 GiB (+31.5 for 3-bit) | 6–9 GiB | 6.3 tok/s at 6 GiB, 8.5 at 9 GiB (3-bit, external SSD) | no |
 | Qwen4-35B-A3B (experimental) | `q4` | 30 GiB | 4–6 GiB | 4.9–6.6 tok/s at 4–6 GiB | no |
-| NVIDIA-Nemotron-3-Nano-30B-A3B (experimental) | `nh` | 17 GiB | 4–6 GiB | 6.5–7.5 tok/s at 4–6 GiB | no |
+| NVIDIA-Nemotron-3-Nano-30B-A3B (experimental) | `nh` | 17 GiB | 4–6 GiB | 8.5–10.8 tok/s at 4–6 GiB | no |
 | Qwen3.8-Flash-Next | `q38` | 103 GiB (+56 for 3-bit) | 6–7 GiB | 1.5 tok/s at 6 GiB (3-bit, external SSD) | not yet |
 | Qwen3.5-397B-A17B | `a17b` | 208 GiB | 9 GiB or more | 0.5 tok/s at 9 GiB (external SSD) | not yet |
 
@@ -337,7 +337,7 @@ After converting, the `*.safetensors` shards in `mlx-4bit/` can be deleted; keep
 <details>
 <summary><b>NVIDIA-Nemotron-3-Nano-30B-A3B</b> (experimental): download and convert</summary>
 
-NVIDIA's hybrid model (`nemotron_h`): 23 Mamba-2 layers, 23 MoE layers (128 experts, 6 per token) and 6 attention layers. It has its own engine (`--features nh`) and converter; the same build should open Nemotron-Cascade and Nemotron 3.5 Lightning-30B-A3B, which share the layout, but only Nemotron-3-Nano has been set up. The engine matches the MLX reference on a tiny random-weight model of the same design. The real model decodes 6.5–7.1 tok/s in a 4 GiB cap and 6.7–7.5 in 6 GiB from the internal SSD, with correct answers ([details](docs/technical.md#running-nemotron-3-nano-30b-a3b-in-46-gib)).
+NVIDIA's hybrid model (`nemotron_h`): 23 Mamba-2 layers, 23 MoE layers (128 experts, 6 per token) and 6 attention layers. It has its own engine (`--features nh`) and converter; the same build should open Nemotron-Cascade and Nemotron 3.5 Lightning-30B-A3B, which share the layout, but only Nemotron-3-Nano has been set up. The engine matches the MLX reference on a tiny random-weight model of the same design. The real model decodes 8.5–9.2 tok/s in a 4 GiB cap and 8.9–10.8 in 6 GiB from the internal SSD, with correct answers ([details](docs/technical.md#running-nemotron-3-nano-30b-a3b-in-46-gib)).
 
 ```bash
 M=~/models/nemotron-h-30b-a3b
