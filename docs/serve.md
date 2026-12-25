@@ -15,7 +15,7 @@ cargo run --release -- --model ~/models/qwen3-6-35b-a3b --cap-gib 4
 ```
 
 Other models: `--no-default-features --features a17b` (Qwen3.5-397B-A17B),
-`q38` (Qwen3.8-Flash-Next) or `qnext` (Qwen3-Next-80B-A3B), the same
+`q38` (Qwen3.8-Flash-Next), `qnext` (Qwen3-Next-80B-A3B) or `qcn` (Qwen3-Coder-Next), the same
 feature names as `tools/chat`. Setting up a model's files is in the
 [README](../README.md#other-models).
 
@@ -36,7 +36,7 @@ Names follow `llama-server` where the meaning is the same.
 | `--api-key KEY` | none | require `Authorization: Bearer KEY` on every endpoint except `/`, `/health` |
 | `--alias NAME` (`-a`) | the model folder's name | the model id `/v1/models` and responses report; requests may name any model |
 | `--kv f32\|f16\|turbo4\|turbo3` | f32 | KV cache format, as in `tools/chat` |
-| `--prefetch N` | 6 (4 for q38, qnext) | experts read ahead per layer |
+| `--prefetch N` | 6 (4 for q38, qnext, qcn) | experts read ahead per layer |
 | `--guess cross\|prev` | cross | how the prefetch guesses the next experts |
 | `--spec`, `--spec-min-match N` | off, 8 | prompt-lookup speculative decoding for greedy requests, `-np 1` only ([chat page notes](chat-page.md#speculative-decoding---spec)) |
 | `--fast-dir DIR` | none | a second, faster disk holding `DIR/root` (or `DIR/root-3bit`): whole layer files and/or a warm tier |

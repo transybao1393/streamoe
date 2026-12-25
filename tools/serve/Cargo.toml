@@ -24,6 +24,8 @@ a3b = ["streammoe/model-qwen3-6-35b-a3b"]
 a17b = ["streammoe/model-qwen3-5-a17b"]
 q38 = ["streammoe/model-qwen3-8-flash-next"]
 qnext = ["streammoe/model-qwen3-next-80b-a3b"]
+# Qwen3-Coder-Next: the Qwen3-Next build with its RoPE base.
+qcn = ["qnext", "streammoe/model-qwen3-coder-next"]
 
 # Standalone: not a workspace member, so the engine crate gains no
 # dependencies from this tool.
