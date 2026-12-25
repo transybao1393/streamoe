@@ -387,6 +387,11 @@ impl Engine {
         }
         let st = self.ctx.expert_io_stats();
         let p = &a.st_pre;
+        if std::env::var_os("STREAMMOE_SERVE_IO_CSV").is_some() {
+            eprintln!("[io] header {}", ExpertIoStats::CSV_HEADER);
+            eprintln!("[io] pre {}", p.csv_row());
+            eprintln!("[io] post {}", st.csv_row());
+        }
         let dec = st.decode_tokens - p.decode_tokens;
         let disk = st.demand.bytes + st.prefetch.bytes - p.demand.bytes - p.prefetch.bytes;
         let hot = st.hot.zip(p.hot).map(|(h, h0)| {
