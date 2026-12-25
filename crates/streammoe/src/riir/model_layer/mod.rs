@@ -9,5 +9,7 @@
 //! The family's tools (converter, reference, tiny test models) live
 //! in the matching `tools/model_layer/<family>/` folder.
 
+#[cfg(feature = "model-nemotron-h-30b-a3b")]
+pub mod nemotron_h;
 #[cfg(feature = "model-qwen3-8-flash-next")]
 pub mod qwen3_8_flash_next;

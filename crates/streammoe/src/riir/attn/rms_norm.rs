@@ -164,13 +164,13 @@ mod tests {
     use super::*;
 
     /// Compile-only sanity. Real bit-exact diff lives in the harness.
-    #[cfg(not(feature = "model-olmoe-1b-7b"))]
+    #[cfg(not(any(feature = "model-olmoe-1b-7b", feature = "model-nemotron-h-30b-a3b")))]
     #[test]
     fn rms_norm_eps_is_1e6() {
         assert!((RMS_NORM_EPS - 1e-6).abs() < 1e-12);
     }
 
-    #[cfg(feature = "model-olmoe-1b-7b")]
+    #[cfg(any(feature = "model-olmoe-1b-7b", feature = "model-nemotron-h-30b-a3b"))]
     #[test]
     fn rms_norm_eps_is_1e5() {
         assert!((RMS_NORM_EPS - 1e-5).abs() < 1e-12);

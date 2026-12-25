@@ -681,6 +681,13 @@ impl MetalBackend {
         &self.wf_buf
     }
 
+    /// The dequant-matvec pipelines, for a family op that runs a
+    /// quantized matvec on a buffer other than the weight file (e.g.
+    /// Nemotron-H's experts in their staging buffer).
+    pub fn matvec_pipes(&self) -> &MatvecPipelines {
+        &self.matvec_pipes
+    }
+
     /// Override the `MoeBatchedPermuteFuse` kernel choice
     /// (`expert_forward::MoeGather`), e.g. for a test whose arms must
     /// run the same kernels.

@@ -1,0 +1,208 @@
+//! [`RsCtx`] glue for Nemotron-H (`model-nemotron-h-30b-a3b`).
+//!
+//! The family's forward is [`NhEngine`]; `RsCtx` keeps its expert
+//! files, weight file, hot tier, IO pool, checkpoint store and memory
+//! cap, and routes every eval and state op here (small `cfg` hunks in
+//! `riir/mod.rs`). The qwen3_5_moe layer caches, linear buffers and
+//! per-layer `LayerStates` stay empty for this family.
+//!
+//! Rejected at open or at the call: a partial `layer_range` /
+//! `eval_stage`, KV formats other than f32, `max_requests > 1`,
+//! `max_decode_tokens > 1`, `memory_seq_rm` to a middle position
+//! (`false`: the Mamba state cannot be truncated — use checkpoints),
+//! M-RoPE positions. Speculative expert prefetch is not wired in yet
+//! (decode reads its experts on demand; the hot tier serves hits).
+
+use std::path::PathBuf;
+
+use super::engine::{self, NhEngine, NhEngineError};
+use crate::riir::budget::{Account, BudgetPlan};
+use crate::riir::config::OpenConfig;
+use crate::riir::snapshot::state_snapshot::StateSnapshotError;
+use crate::riir::{KvFormat, MetalBackend, RsCtx, RsError, StageInput, StageOutput};
+
+/// The family engine and where its model lives.
+pub(crate) struct NhSlot {
+    pub root: PathBuf,
+    pub engine: Option<NhEngine<MetalBackend>>,
+    /// `(prefill chunk, staging slots)` the budget plan fitted to the
+    /// cap (`None` uncapped: the environment's).
+    pub io: Option<(usize, usize)>,
+}
+
+impl NhSlot {
+    pub fn new(root: &std::path::Path, io: Option<(usize, usize)>) -> Self {
+        Self { root: root.to_path_buf(), engine: None, io }
+    }
+}
+
+fn unsupported(detail: &str) -> RsError {
+    RsError::InvalidConfig { detail: format!("Nemotron-H: {detail}") }
+}
+
+/// Reject the [`OpenConfig`] settings this family's engine lacks.
+pub(crate) fn check_config(config: &OpenConfig) -> Result<(), RsError> {
+    if !crate::riir::range::is_full(&config.resolved_layer_range()) {
+        return Err(unsupported("layer ranges are not supported yet"));
+    }
+    if config.kv_format != KvFormat::F32 {
+        return Err(unsupported("only the f32 KV format is supported"));
+    }
+    if config.max_requests > 1 {
+        return Err(unsupported("max_requests > 1 is not supported"));
+    }
+    if config.max_decode_tokens > 1 {
+        return Err(unsupported("max_decode_tokens > 1 is not supported"));
+    }
+    Ok(())
+}
+
+/// The engine's buffers in the budget plan, on the existing accounts:
+/// attention K / V → `Kv`; Mamba conv + scan state → `LinearState`;
+/// the expert staging → `ExpertSlots`; the pass buffers →
+/// `PrefillScratch`. No prefill staging of its own (the staging is
+/// shared), no KV scratch, no multi-decode buffers.
+///
+/// Returns the `(prefill chunk, staging slots)` the engine must be
+/// built with: the environment's, the chunk halved (down to 32) and
+/// then the slots halved (down to top-k) while the plan does not fit
+/// `cap`, so the hot tier is what gives way last.
+pub(crate) fn plan(plan: &mut BudgetPlan, n_ctx: usize, expert_size: u64, cap: u64) -> Result<(usize, usize), RsError> {
+    let es = expert_size as usize;
+    let want = (engine::prefill_chunk(n_ctx), engine::staging_slots());
+    let (mut chunk, mut slots) = want;
+    let k = super::config::nh_config().top_k;
+    loop {
+        let p = engine::plan_bytes(n_ctx, chunk, slots, es);
+        plan.set(Account::Kv, p.kv);
+        plan.set(Account::KvScratch, 0);
+        plan.set(Account::LinearState, p.state);
+        plan.set(Account::ExpertSlots, p.expert_slots);
+        plan.set(Account::PrefillStaging, 0);
+        plan.set(Account::PrefillScratch, p.scratch);
+        plan.set(Account::MultiDecode, 0);
+        if plan.check(cap).is_ok() {
+            break;
+        }
+        if chunk > 32 {
+            chunk /= 2;
+        } else if slots > k {
+            slots = (slots / 2).max(k);
+        } else {
+            break;
+        }
+    }
+    if (chunk, slots) != want {
+        eprintln!("[nemotron-h] prefill chunk {} / staging {} experts do not fit the cap; using {chunk} / {slots}",
+                  want.0, want.1);
+    }
+    Ok((chunk, slots))
+}
+
+fn eval_err(e: NhEngineError) -> RsError {
+    eprintln!("[nemotron-h] eval failed: {e}");
+    RsError::EvalFailed
+}
+
+fn snap_err(e: NhEngineError) -> StateSnapshotError {
+    match e {
+        NhEngineError::Snapshot(s) => s,
+        other => {
+            eprintln!("[nemotron-h] state op failed: {other}");
+            StateSnapshotError::BuffersNotReady
+        }
+    }
+}
+
+impl RsCtx<MetalBackend> {
+    /// Build the backend and the engine (idempotent): every buffer is
+    /// allocated and zeroed here, so under a cap this runs at open.
+    pub(crate) fn ensure_nh(&mut self) -> Result<(), RsError> {
+        if self.nh.engine.is_some() {
+            return Ok(());
+        }
+        self.ensure_backend()?;
+        let es = self.experts.expert_size();
+        let Self { backend, wf, nh, n_ctx, .. } = self;
+        let b = backend.as_mut().expect("just built");
+        let (chunk, slots) = nh.io.unwrap_or_else(|| (engine::prefill_chunk(*n_ctx), engine::staging_slots()));
+        let e = NhEngine::with_options(b, wf, *n_ctx, es, chunk, slots).map_err(|e| {
+            eprintln!("[nemotron-h] engine init failed: {e}");
+            RsError::InitFailed
+        })?;
+        nh.engine = Some(e);
+        Ok(())
+    }
+
+    /// `step_internal` / the per-token path for this family: tokens
+    /// only, positions continuing the sequence.
+    pub(crate) fn nh_step(&mut self, input: StageInput<'_>, start_pos: i32, output: StageOutput<'_>) -> Result<(), RsError> {
+        let StageInput::Tokens(tokens) = input else {
+            return Err(RsError::StageMismatch { detail: "Nemotron-H takes token input only (no hidden-row stages)".into() });
+        };
+        let logits = match output {
+            StageOutput::Logits(l) => Some(l),
+            StageOutput::Discard => None,
+            StageOutput::Hidden(_) => {
+                return Err(RsError::StageMismatch { detail: "Nemotron-H has no hidden-row stage output".into() })
+            }
+        };
+        self.ensure_nh()?;
+        let Self { backend, wf, experts, io_pool, nh, .. } = self;
+        let e = nh.engine.as_mut().expect("just built");
+        let at = e.pos() as i32;
+        if start_pos != at {
+            return Err(RsError::StageMismatch {
+                detail: format!("Nemotron-H continues at position {at}, got {start_pos}; memory_clear or restore_to first"),
+            });
+        }
+        let b = backend.as_mut().expect("built with the engine");
+        e.eval(b, wf, experts, io_pool, tokens, logits).map_err(eval_err)
+    }
+
+    pub(crate) fn nh_clear(&mut self) {
+        let Self { backend, nh, .. } = self;
+        if let (Some(e), Some(b)) = (nh.engine.as_mut(), backend.as_mut()) {
+            if let Err(err) = e.reset(b) {
+                eprintln!("[nemotron-h] reset failed: {err}");
+            }
+        }
+    }
+
+    /// Only a truncation to the start (`p0 <= 0`) or one past the end
+    /// is possible.
+    pub(crate) fn nh_seq_rm(&mut self, p0: i32, p1: i32) -> bool {
+        let pos = self.nh.engine.as_ref().map_or(0, |e| e.pos()) as i32;
+        let p1 = if p1 < 0 { i32::MAX } else { p1 };
+        if p0 >= pos || p1 <= p0 {
+            return true;
+        }
+        if p0 <= 0 && p1 >= pos {
+            self.nh_clear();
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn nh_pos_max(&self) -> i32 {
+        self.nh.engine.as_ref().map_or(-1, |e| e.pos() as i32 - 1)
+    }
+
+    pub(crate) fn nh_state_size(&self) -> usize {
+        self.nh.engine.as_ref().map_or(engine::state_size_at(0), |e| e.state_size())
+    }
+
+    pub(crate) fn nh_state_save(&mut self, buf: &mut [u8]) -> Result<usize, StateSnapshotError> {
+        self.ensure_nh().map_err(|_| StateSnapshotError::BuffersNotReady)?;
+        let Self { backend, nh, .. } = self;
+        let e = nh.engine.as_ref().expect("just built");
+        e.state_save(backend.as_ref().expect("built"), buf).map_err(snap_err)
+    }
+
+    pub(crate) fn nh_state_load(&mut self, buf: &[u8]) -> Result<(), StateSnapshotError> {
+        self.ensure_nh().map_err(|_| StateSnapshotError::BuffersNotReady)?;
+        let Self { backend, nh, .. } = self;
+        let e = nh.engine.as_mut().expect("just built");
+        e.state_load(backend.as_mut().expect("built"), buf).map_err(snap_err)
+    }
+}

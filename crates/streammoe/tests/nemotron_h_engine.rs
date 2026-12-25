@@ -1,0 +1,304 @@
+//! Nemotron-H through the public context: `Ctx::open_with` under a
+//! memory cap, `eval_prompt` / `eval_token`, state save / load, against
+//! the MLX goldens of the tiny random-weight model.
+//!
+//! Needs `--features model-nemotron-h-tiny` and `STREAMMOE_NH_TINY` =
+//! the `tiny/` directory written by
+//! `tools/model_layer/nemotron_h/make_tiny.py`, with `streammoe/`
+//! converted by `convert.py`. Skips when unset.
+//!
+//! ```text
+//! STREAMMOE_NH_TINY=…/tiny cargo test -p streammoe \
+//!     --features model-nemotron-h-tiny --test nemotron_h_engine
+//! ```
+//!
+//! The engine-level tests (CPU backend vs Metal, chunked prefill vs
+//! token by token, the snapshot on its own) are in
+//! `src/riir/model_layer/nemotron_h/engine_tests.rs`.
+
+#![cfg(all(target_os = "macos", feature = "model-nemotron-h-tiny"))]
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use streammoe::{Ctx, OpenConfig};
+
+/// `max |Δ| ≤ TOL · max |golden|` per logits row (MLX runs the same
+/// 4-bit weights in f32, its prefill through the chunked SSD form).
+/// Measured ≤ 3.2e-6 token by token and after the batched prefill.
+const TOL: f32 = 1e-4;
+const GIB: u64 = 1 << 30;
+
+fn tiny_dir() -> Option<PathBuf> {
+    let d = PathBuf::from(std::env::var_os("STREAMMOE_NH_TINY")?);
+    d.join("goldens.safetensors").is_file().then_some(d)
+}
+
+struct Golden {
+    ids: Vec<i32>,
+    rows: Vec<Vec<f32>>,
+    decode: Vec<i32>,
+}
+
+fn goldens(dir: &Path) -> Vec<Golden> {
+    let bytes = std::fs::read(dir.join("goldens.safetensors")).unwrap();
+    let n = u64::from_le_bytes(bytes[..8].try_into().unwrap()) as usize;
+    let header: serde_json::Value = serde_json::from_slice(&bytes[8..8 + n]).unwrap();
+    let data = &bytes[8 + n..];
+    let mut t: HashMap<String, (Vec<usize>, Vec<f32>)> = HashMap::new();
+    for (k, v) in header.as_object().unwrap() {
+        let Some(dtype) = v.get("dtype").and_then(|d| d.as_str()) else { continue };
+        let shape: Vec<usize> = v["shape"].as_array().unwrap().iter().map(|x| x.as_u64().unwrap() as usize).collect();
+        let o = v["data_offsets"].as_array().unwrap();
+        let s = &data[o[0].as_u64().unwrap() as usize..o[1].as_u64().unwrap() as usize];
+        let vals: Vec<f32> = match dtype {
+            "F32" => s.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect(),
+            "I64" => s.chunks_exact(8).map(|c| i64::from_le_bytes(c.try_into().unwrap()) as f32).collect(),
+            _ => continue,
+        };
+        t.insert(k.clone(), (shape, vals));
+    }
+    let mut out = Vec::new();
+    for i in 0.. {
+        let k = |f: &str| format!("q4.p{i}.{f}");
+        let Some((_, ids)) = t.get(&k("input_ids")) else { break };
+        let (ps, pl) = &t[&k("prefill_logits")];
+        let (_, dl) = &t[&k("decode_logits")];
+        let v = ps[1];
+        out.push(Golden {
+            ids: ids.iter().map(|&x| x as i32).collect(),
+            rows: pl.chunks(v).chain(dl.chunks(v)).map(|r| r.to_vec()).collect(),
+            decode: t[&k("decode_tokens")].1.iter().map(|&x| x as i32).collect(),
+        });
+    }
+    assert!(!out.is_empty());
+    out
+}
+
+fn rel_err(a: &[f32], b: &[f32]) -> f32 {
+    let scale = b.iter().fold(0.0f32, |m, &x| m.max(x.abs())).max(1e-6);
+    a.iter().zip(b).fold(0.0f32, |m, (&x, &y)| m.max((x - y).abs())) / scale
+}
+
+fn open_cfg(model: &Path, cfg: &OpenConfig) -> Result<Ctx, streammoe::Error> {
+    let a = model.join("artifacts");
+    Ctx::open_with(
+        &a.join("model_weights.bin"),
+        &a.join("model_weights.json"),
+        &a.join("vocab.bin"),
+        &model.join("root"),
+        false,
+        cfg,
+    )
+}
+
+fn open(model: &Path, n_ctx: usize, cap: Option<u64>) -> Ctx {
+    open_cfg(model, &OpenConfig { n_ctx, mem_cap: cap, ..OpenConfig::default() }).expect("open the tiny model")
+}
+
+/// Every golden prompt (7, 40 and 300 tokens), under a 2 GiB cap:
+/// `eval_token` row by row over the prompt and the golden decode
+/// tokens, then `eval_prompt` over the whole prompt (300 tokens run as
+/// a 256-token chunk plus 44) for its last row, and decode continuing
+/// from it.
+#[test]
+fn ctx_matches_goldens_under_cap() {
+    let Some(dir) = tiny_dir() else {
+        eprintln!("[nemotron_h_engine] STREAMMOE_NH_TINY unset: skipped");
+        return;
+    };
+    let gs = goldens(&dir);
+    let mut ctx = open(&dir.join("streammoe"), 320, Some(2 * GIB));
+    let v = ctx.n_vocab();
+    assert_eq!(v, gs[0].rows[0].len());
+    let mut logits = vec![0.0f32; v];
+    for (pi, g) in gs.iter().enumerate() {
+        let mut worst = 0.0f32;
+        let mut worst_row = 0;
+        ctx.memory_clear();
+        for (r, &tok) in g.ids.iter().chain(&g.decode).enumerate() {
+            ctx.eval_token(tok, r, 0, &mut logits).unwrap();
+            let e = rel_err(&logits, &g.rows[r]);
+            if e > worst {
+                worst = e;
+                worst_row = r;
+            }
+        }
+        eprintln!("[nemotron_h_engine] prompt {pi} ({} tokens): eval_token worst rel err {worst:.3e} at row {worst_row}",
+                  g.ids.len());
+        assert!(worst <= TOL, "prompt {pi} eval_token row {worst_row}: rel err {worst}");
+        // This family reports the last position (as Qwen3.8-Flash-Next).
+        assert_eq!(ctx.memory_seq_pos_max(0), (g.ids.len() + g.decode.len()) as i32 - 1);
+        ctx.memory_clear();
+        assert_eq!(ctx.memory_seq_pos_max(0), -1);
+        ctx.eval_prompt(&g.ids, 0, 0, &mut logits).unwrap();
+        let e = rel_err(&logits, &g.rows[g.ids.len() - 1]);
+        eprintln!("[nemotron_h_engine] prompt {pi}: eval_prompt last row rel err {e:.3e}");
+        assert!(e <= TOL, "prompt {pi} eval_prompt: rel err {e}");
+        let mut worst = 0.0f32;
+        for (k, &tok) in g.decode.iter().enumerate() {
+            ctx.eval_token(tok, g.ids.len() + k, 0, &mut logits).unwrap();
+            let e = rel_err(&logits, &g.rows[g.ids.len() + k]);
+            worst = worst.max(e);
+            assert!(e <= TOL, "prompt {pi} decode {k} after eval_prompt: rel err {e}");
+        }
+        eprintln!("[nemotron_h_engine] prompt {pi}: decode after eval_prompt worst rel err {worst:.3e}");
+    }
+    let fp = ctx.footprint().expect("footprint");
+    assert!(fp.current <= 2 * GIB, "footprint over the cap");
+}
+
+/// Prompt cut mid-way, state saved (Mamba conv + scan state and the
+/// attention K / V), continuation reproduced bit for bit after
+/// `memory_clear` + `state_load`, against the goldens.
+#[test]
+fn state_save_load_continues_on_goldens() {
+    let Some(dir) = tiny_dir() else {
+        eprintln!("[nemotron_h_engine] STREAMMOE_NH_TINY unset: skipped");
+        return;
+    };
+    let gs = goldens(&dir);
+    let g = &gs[1];
+    let mut ctx = open(&dir.join("streammoe"), 64, Some(2 * GIB));
+    let v = ctx.n_vocab();
+    let mut logits = vec![0.0f32; v];
+    let cut = 20;
+    ctx.eval_prompt(&g.ids[..cut], 0, 0, &mut logits).unwrap();
+    assert!(rel_err(&logits, &g.rows[cut - 1]) <= TOL);
+    let mut snap = vec![0u8; ctx.state_size()];
+    ctx.state_save(&mut snap).unwrap();
+    let tail: Vec<i32> = g.ids[cut..].iter().chain(&g.decode).copied().collect();
+    let run = |ctx: &mut Ctx| -> Vec<Vec<f32>> {
+        tail.iter()
+            .enumerate()
+            .map(|(i, &t)| {
+                let mut l = vec![0.0f32; v];
+                ctx.eval_token(t, cut + i, 0, &mut l).unwrap();
+                l
+            })
+            .collect()
+    };
+    let first = run(&mut ctx);
+    for (i, row) in first.iter().enumerate() {
+        assert!(rel_err(row, &g.rows[cut + i]) <= TOL, "row {}", cut + i);
+    }
+    ctx.memory_clear();
+    ctx.state_load(&snap).unwrap();
+    assert_eq!(ctx.memory_seq_pos_max(0), cut as i32 - 1);
+    assert_eq!(run(&mut ctx), first, "state_load");
+}
+
+/// The Mamba state cannot be cut at a middle position: `memory_seq_rm`
+/// refuses it (`false`) and leaves the sequence alone, while removing
+/// everything, or nothing past the end, succeeds. A position that does
+/// not continue the sequence is an error, not a silent wrong answer.
+#[test]
+fn seq_rm_only_whole_sequence() {
+    let Some(dir) = tiny_dir() else {
+        eprintln!("[nemotron_h_engine] STREAMMOE_NH_TINY unset: skipped");
+        return;
+    };
+    let gs = goldens(&dir);
+    let g = &gs[0];
+    let mut ctx = open(&dir.join("streammoe"), 64, Some(2 * GIB));
+    let mut logits = vec![0.0f32; ctx.n_vocab()];
+    ctx.eval_prompt(&g.ids, 0, 0, &mut logits).unwrap();
+    let n = g.ids.len() as i32;
+    assert!(!ctx.memory_seq_rm(0, 3, -1), "a middle cut must be refused");
+    assert_eq!(ctx.memory_seq_pos_max(0), n - 1);
+    assert!(ctx.memory_seq_rm(0, n, -1), "nothing past the end");
+    assert_eq!(ctx.memory_seq_pos_max(0), n - 1);
+    assert!(ctx.eval_token(g.decode[0], 3, 0, &mut logits).is_err(), "position 3 does not continue at {n}");
+    assert!(ctx.memory_seq_rm(0, 0, -1));
+    assert_eq!(ctx.memory_seq_pos_max(0), -1);
+    ctx.eval_prompt(&g.ids, 0, 0, &mut logits).unwrap();
+    assert!(rel_err(&logits, &g.rows[g.ids.len() - 1]) <= TOL);
+}
+
+/// A hot tier only changes where an expert's bytes come from: with and
+/// without one the logits are identical over the 40-token prompt and
+/// its decode tokens.
+#[test]
+fn hot_tier_does_not_change_logits() {
+    let Some(dir) = tiny_dir() else {
+        eprintln!("[nemotron_h_engine] STREAMMOE_NH_TINY unset: skipped");
+        return;
+    };
+    let gs = goldens(&dir);
+    let g = &gs[1];
+    let model = dir.join("streammoe");
+    let mut base: Option<Vec<Vec<f32>>> = None;
+    for hot in [0u64, 4 << 20] {
+        let cfg = OpenConfig { n_ctx: 64, mem_cap: Some(2 * GIB), hot_tier_bytes: Some(hot), ..OpenConfig::default() };
+        let mut ctx = open_cfg(&model, &cfg).expect("open");
+        let v = ctx.n_vocab();
+        let mut rows = Vec::new();
+        let mut l = vec![0.0f32; v];
+        ctx.eval_prompt(&g.ids, 0, 0, &mut l).unwrap();
+        rows.push(l.clone());
+        for (k, &t) in g.decode.iter().enumerate() {
+            ctx.eval_token(t, g.ids.len() + k, 0, &mut l).unwrap();
+            rows.push(l.clone());
+        }
+        match &base {
+            None => base = Some(rows),
+            Some(b) => assert_eq!(&rows, b, "hot tier {hot} B changed the logits"),
+        }
+    }
+}
+
+/// The settings this engine lacks are refused at open with a message,
+/// not run wrong.
+#[test]
+fn unsupported_config_is_refused() {
+    let Some(dir) = tiny_dir() else {
+        eprintln!("[nemotron_h_engine] STREAMMOE_NH_TINY unset: skipped");
+        return;
+    };
+    let model = dir.join("streammoe");
+    for cfg in [
+        OpenConfig { n_ctx: 64, max_requests: 2, ..OpenConfig::default() },
+        OpenConfig { n_ctx: 64, max_decode_tokens: 4, ..OpenConfig::default() },
+        OpenConfig { n_ctx: 64, kv_format: streammoe::KvFormat::F16, ..OpenConfig::default() },
+    ] {
+        assert!(open_cfg(&model, &cfg).is_err(), "should refuse {cfg:?}");
+    }
+}
+
+/// `checkpoint_pos` / `restore_to` (the server's prefix reuse) bring
+/// back the Mamba state with the K / V rows: the continuation after a
+/// restore is bit-identical, with the checkpoint inside the cap.
+#[test]
+fn checkpoint_restore_round_trip() {
+    let Some(dir) = tiny_dir() else {
+        eprintln!("[nemotron_h_engine] STREAMMOE_NH_TINY unset: skipped");
+        return;
+    };
+    let gs = goldens(&dir);
+    let g = &gs[1];
+    let cfg = OpenConfig { n_ctx: 64, mem_cap: Some(2 * GIB), max_checkpoints: 1, ..OpenConfig::default() };
+    let mut ctx = open_cfg(&dir.join("streammoe"), &cfg).expect("open");
+    let v = ctx.n_vocab();
+    let mut logits = vec![0.0f32; v];
+    let cut = 30;
+    ctx.eval_prompt(&g.ids[..cut], 0, 0, &mut logits).unwrap();
+    ctx.checkpoint_pos(cut as i32).unwrap();
+    let tail: Vec<i32> = g.ids[cut..].iter().chain(&g.decode).copied().collect();
+    let run = |ctx: &mut Ctx| -> Vec<Vec<f32>> {
+        tail.iter()
+            .enumerate()
+            .map(|(i, &t)| {
+                let mut l = vec![0.0f32; v];
+                ctx.eval_token(t, cut + i, 0, &mut l).unwrap();
+                l
+            })
+            .collect()
+    };
+    let first = run(&mut ctx);
+    for (i, row) in first.iter().enumerate() {
+        assert!(rel_err(row, &g.rows[cut + i]) <= TOL, "row {}", cut + i);
+    }
+    ctx.restore_to(cut as i32).unwrap();
+    assert_eq!(ctx.memory_seq_pos_max(0), cut as i32 - 1);
+    assert_eq!(run(&mut ctx), first, "restore_to");
+}

@@ -543,7 +543,8 @@ impl ExpertFiles {
         // there, not a model without that layer: fail now, not at the
         // first read.
         if fast_dir.is_some() {
-            for i in range.clone() {
+            // (Layers without routed experts have no file: Nemotron-H.)
+            for i in range.clone().filter(|&i| crate::riir::variants::layer_has_experts(i)) {
                 if layers[i].is_none() && !warm.as_ref().is_some_and(|w| w.covers_layer(i)) {
                     return Err(ExpertIoError::PrimaryMissing { layer: i, dir: subdir.clone() });
                 }
@@ -1590,22 +1591,24 @@ mod tests {
     }
 
     /// With a fast dir, a missing layer file fails `open` unless the
-    /// warm tier holds every expert of that layer.
+    /// warm tier holds every expert of that layer (the first layer with
+    /// experts: Nemotron-H's layer 0 is Mamba-2 and has no file).
     #[test]
     fn missing_primary_needs_a_full_warm_layer() {
         let v = VARIANT;
+        let l = (0..v.num_layers).find(|&l| crate::riir::variants::layer_has_experts(l)).unwrap();
         let (primary, fast) = scratch_dirs("unplugged");
-        let err = ExpertFiles::open_range_tiered(&primary, Some(&fast), false, false, 0..1)
+        let err = ExpertFiles::open_range_tiered(&primary, Some(&fast), false, false, l..l + 1)
             .err()
             .expect("must fail");
-        assert!(matches!(err, ExpertIoError::PrimaryMissing { layer: 0, .. }), "{err}");
-        let all: Vec<[u32; 2]> = (0..v.num_experts as u32).map(|e| [0, e]).collect();
+        assert!(matches!(err, ExpertIoError::PrimaryMissing { layer, .. } if layer == l), "{err}");
+        let all: Vec<[u32; 2]> = (0..v.num_experts as u32).map(|e| [l as u32, e]).collect();
         warm_tier(&fast, &all, vec![None; v.num_layers]);
-        let ef = ExpertFiles::open_range_tiered(&primary, Some(&fast), false, false, 0..1).unwrap();
-        assert!(ef.has_layer(0));
+        let ef = ExpertFiles::open_range_tiered(&primary, Some(&fast), false, false, l..l + 1).unwrap();
+        assert!(ef.has_layer(l));
         let mut one = vec![0u8; v.expert_size_4bit()];
         one.fill(1);
-        ef.read_expert_disk(0, 1, &mut one).unwrap();
+        ef.read_expert_disk(l, 1, &mut one).unwrap();
         assert!(one.iter().all(|&b| b == 0));
         let _ = std::fs::remove_dir_all(primary.parent().unwrap());
     }

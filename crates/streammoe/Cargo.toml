@@ -45,6 +45,15 @@ model-qwen3-coder-next = ["model-qwen3-next-80b-a3b"]
 # Test only: Qwen3-Next at the tiny random-weight shapes of
 # tools/model_layer/qwen3_next/make_tiny.py (hidden 512). Not a model.
 model-qwen3-next-tiny = ["model-qwen3-next-80b-a3b"]
+# Nemotron-H 30B-A3B (nemotron_h: NVIDIA-Nemotron-3-Nano-30B-A3B,
+# Nemotron-Cascade, 3.5 Lightning-30B-A3B), experimental: Mamba-2,
+# routed-MoE (ReLU², sigmoid router) and NoPE attention blocks; its own
+# family engine in riir/model_layer/nemotron_h/, converted by
+# tools/model_layer/nemotron_h/convert.py.
+model-nemotron-h-30b-a3b = []
+# Test only: Nemotron-H at the tiny random-weight shapes of
+# tools/model_layer/nemotron_h/make_tiny.py (hidden 256). Not a model.
+model-nemotron-h-tiny = ["model-nemotron-h-30b-a3b"]
 
 # `cfg(kani)`: Kani proofs (`cargo kani`); `cfg(loom)`: loom
 # concurrency tests (`RUSTFLAGS="--cfg loom"`). Neither is set in

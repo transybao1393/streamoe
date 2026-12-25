@@ -342,9 +342,10 @@ impl Variant {
         self.expert_weight_bytes_4bit() + 2 * self.expert_scale_bytes()
     }
 
-    /// Bytes per expert for the 4-bit layout: gate + up + down.
+    /// Bytes per expert for the 4-bit layout: gate + up + down
+    /// ([`EXPERT_BLOCKS`] blocks).
     pub const fn expert_size_4bit(&self) -> usize {
-        3 * self.expert_block_bytes_4bit()
+        EXPERT_BLOCKS * self.expert_block_bytes_4bit()
     }
 
     // --- 4-bit expert block offsets ------------------------------
@@ -394,7 +395,7 @@ impl Variant {
     }
 
     pub const fn expert_size_2bit(&self) -> usize {
-        3 * self.expert_block_bytes_2bit()
+        EXPERT_BLOCKS * self.expert_block_bytes_2bit()
     }
 }
 
@@ -433,9 +434,9 @@ impl ExpertLayout {
     pub const fn block_bytes(&self) -> usize {
         self.weight_bytes() + 2 * VARIANT.expert_scale_bytes()
     }
-    /// Bytes per expert: gate + up + down.
+    /// Bytes per expert: gate + up + down ([`EXPERT_BLOCKS`] blocks).
     pub const fn expert_size(&self) -> usize {
-        3 * self.block_bytes()
+        EXPERT_BLOCKS * self.block_bytes()
     }
 
     /// The layout whose expert is `size` bytes, if a supported one.
@@ -450,7 +451,8 @@ impl ExpertLayout {
     }
 
     /// `(weights, scales, biases)` byte offsets of block `block`
-    /// (0 = gate, 1 = up, 2 = down) within an expert.
+    /// (0 = gate, 1 = up, 2 = down) within an expert. Nemotron-H's
+    /// two-block experts: 0 = up (`fc1`), 1 = down (`fc2`).
     pub const fn offsets(&self, block: usize) -> (usize, usize, usize) {
         let w = block * self.block_bytes();
         let s = w + self.weight_bytes();
@@ -487,12 +489,47 @@ impl ExpertLayout {
 
 // --- Architecture-wide constants ---------------------------------
 
+/// Weight blocks per routed expert in `packed_experts/layer_XX.bin`:
+/// gate, up, down (SwiGLU experts), or for Nemotron-H's ReLU² experts
+/// up (`fc1`) and down (`fc2`) only. Every block has the same size
+/// (`moe_intermediate × hidden` weights either way round), so an
+/// expert is `EXPERT_BLOCKS` × [`ExpertLayout::block_bytes`].
+#[cfg(not(feature = "model-nemotron-h-30b-a3b"))]
+pub const EXPERT_BLOCKS: usize = 3;
+#[cfg(feature = "model-nemotron-h-30b-a3b")]
+pub const EXPERT_BLOCKS: usize = 2;
+
+/// Layer kinds of a hybrid stack whose layers do not all carry routed
+/// experts: Nemotron-H's `hybrid_override_pattern` (`M` Mamba-2, `E`
+/// MoE, `*` attention). `None`: every layer has experts (the other
+/// variants). See [`layer_has_experts`].
+#[cfg(not(feature = "model-nemotron-h-30b-a3b"))]
+pub const LAYER_PATTERN: Option<&str> = None;
+#[cfg(all(feature = "model-nemotron-h-30b-a3b", not(feature = "model-nemotron-h-tiny")))]
+pub const LAYER_PATTERN: Option<&str> = Some("MEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEMEM*EMEMEMEME");
+#[cfg(feature = "model-nemotron-h-tiny")]
+pub const LAYER_PATTERN: Option<&str> = Some("MEM*EM*E");
+
+/// Whether layer `layer` has routed experts (a `packed_experts` layer
+/// file): every layer, except under a [`LAYER_PATTERN`] its `E` layers.
+pub const fn layer_has_experts(layer: usize) -> bool {
+    match LAYER_PATTERN {
+        None => true,
+        Some(p) => layer < p.len() && p.as_bytes()[layer] == b'E',
+    }
+}
+
+/// Number of layers with routed experts in `range`.
+pub fn expert_layers_in(range: &std::ops::Range<usize>) -> usize {
+    range.clone().filter(|&l| layer_has_experts(l)).count()
+}
+
 /// RMS-norm epsilon, for every norm (input / post-attention / final,
 /// Q/K, MLA latents). Per-variant: the Qwen3 and DeepSeek-V3 families
 /// use 1e-6; OLMoE uses 1e-5.
-#[cfg(not(feature = "model-olmoe-1b-7b"))]
+#[cfg(not(any(feature = "model-olmoe-1b-7b", feature = "model-nemotron-h-30b-a3b")))]
 pub const RMS_NORM_EPS: f32 = 1e-6;
-#[cfg(feature = "model-olmoe-1b-7b")]
+#[cfg(any(feature = "model-olmoe-1b-7b", feature = "model-nemotron-h-30b-a3b"))]
 pub const RMS_NORM_EPS: f32 = 1e-5;
 /// Quantization group size of the variant's 4-bit (and packed 3-bit)
 /// weights: experts, projections, embedding, LM head. Per-variant:
@@ -550,7 +587,9 @@ pub const BITS: usize = 4;
 pub const ROPE_THETA: f32 = 10_000_000.0;
 #[cfg(feature = "model-qwen3-coder-next")]
 pub const ROPE_THETA: f32 = 5_000_000.0;
-#[cfg(any(feature = "model-cogito-v2-671b", feature = "model-olmoe-1b-7b"))]
+// Nemotron-H: the config's `rope_theta` (10000); its attention is NoPE,
+// so the value only guards against a mismatched build.
+#[cfg(any(feature = "model-cogito-v2-671b", feature = "model-olmoe-1b-7b", feature = "model-nemotron-h-30b-a3b"))]
 pub const ROPE_THETA: f32 = 10_000.0;
 
 /// Multimodal RoPE (`rope_parameters.mrope_section`, interleaved): of
@@ -1142,6 +1181,122 @@ pub const VARIANT: Variant = Variant {
     yarn_mscale_all_dim: 1.0,
 };
 
+/// Nemotron-H 30B-A3B (`model_type: nemotron_h`), MLX 4-bit group 64
+/// (`mlx-community/NVIDIA-Nemotron-3-Nano-30B-A3B-4bit`; Nemotron-Cascade
+/// and 3.5 Lightning-30B-A3B share the layout). Source: its
+/// `config.json`. 52 layers from [`LAYER_PATTERN`]: 23 Mamba-2, 23 MoE
+/// (128 ReLU² experts top-6 of width 1856, one shared expert of 3712),
+/// 6 NoPE attention (32 / 2 heads of 128); every layer is
+/// `x + mixer(rms_norm(x))`. The family's own engine runs it
+/// (`model_layer::nemotron_h`); the qwen3_5_moe fields below only keep
+/// the shared code's shapes valid. Mamba-2 shapes are in
+/// `model_layer::nemotron_h::config`.
+#[cfg(all(feature = "model-nemotron-h-30b-a3b", not(feature = "model-nemotron-h-tiny")))]
+pub const VARIANT: Variant = Variant {
+    name: "NVIDIA-Nemotron-3-Nano-30B-A3B-4bit",
+    hidden_dim: 2688,
+    num_layers: 52,
+    num_attn_heads: 32,
+    num_kv_heads: 2,
+    head_dim: 128,
+    vocab_size: 131072,
+    num_experts: 128,
+    num_experts_per_tok: 6,
+    moe_intermediate: 1856,
+    shared_intermediate: 3712,
+    // No Gated DeltaNet layers: `has_linear_attn` is false.
+    full_attn_interval: 1,
+    linear_num_v_heads: 0,
+    linear_num_k_heads: 0,
+    // `<|im_end|>`, `</s>` (generation_config's eos list).
+    eos_token_1: 11,
+    eos_token_2: 2,
+    think_start_token: 12,
+    think_end_token: 13,
+    attn_kind: AttnKind::Gqa,
+    rope_kind: RopeKind::Vanilla,
+    // Sigmoid scores plus a correction bias pick the experts; the
+    // chosen experts' plain sigmoid scores, renormalized, times
+    // `routed_scaling_factor` weight them (no group limit: one group).
+    router_kind: RouterKind::NoauxTc,
+    shared_expert_gate: SharedExpertGate::Unscaled,
+    attn_output_gate: false,
+    qk_norm: QkNorm::Full,
+    // NoPE: no rotary embedding is applied (the field must be valid).
+    gqa_rotary_dim: 128,
+    norm_topk_prob: true,
+    q_lora_rank: 0,
+    kv_lora_rank: 0,
+    qk_nope_head_dim: 0,
+    qk_rope_head_dim: 0,
+    v_head_dim: 0,
+    n_group: 1,
+    topk_group: 1,
+    routed_scaling_factor: 2.5,
+    first_k_dense_replace: 0,
+    dense_intermediate: 0,
+    yarn_factor: 1.0,
+    yarn_original_max_pos: 0,
+    yarn_beta_fast: 0.0,
+    yarn_beta_slow: 0.0,
+    yarn_mscale: 1.0,
+    yarn_mscale_all_dim: 1.0,
+};
+
+/// Test only (`model-nemotron-h-tiny`): Nemotron-H at the tiny
+/// random-weight shapes of `tools/model_layer/nemotron_h/make_tiny.py`
+/// — hidden 256, 8 layers `MEM*EM*E`, attention heads of 128, 16
+/// experts top-6. Not a model anyone runs.
+#[cfg(feature = "model-nemotron-h-tiny")]
+pub const VARIANT: Variant = Variant {
+    name: "Nemotron-H-tiny",
+    hidden_dim: 256,
+    num_layers: 8,
+    num_attn_heads: 4,
+    num_kv_heads: 2,
+    head_dim: 128,
+    vocab_size: 1024,
+    num_experts: 16,
+    num_experts_per_tok: 6,
+    moe_intermediate: 128,
+    shared_intermediate: 256,
+    full_attn_interval: 1,
+    linear_num_v_heads: 0,
+    linear_num_k_heads: 0,
+    eos_token_1: 1023,
+    eos_token_2: 1022,
+    think_start_token: -1,
+    think_end_token: -1,
+    attn_kind: AttnKind::Gqa,
+    rope_kind: RopeKind::Vanilla,
+    // Sigmoid scores plus a correction bias pick the experts; the
+    // chosen experts' plain sigmoid scores, renormalized, times
+    // `routed_scaling_factor` weight them (no group limit: one group).
+    router_kind: RouterKind::NoauxTc,
+    shared_expert_gate: SharedExpertGate::Unscaled,
+    attn_output_gate: false,
+    qk_norm: QkNorm::Full,
+    // NoPE: no rotary embedding is applied (the field must be valid).
+    gqa_rotary_dim: 128,
+    norm_topk_prob: true,
+    q_lora_rank: 0,
+    kv_lora_rank: 0,
+    qk_nope_head_dim: 0,
+    qk_rope_head_dim: 0,
+    v_head_dim: 0,
+    n_group: 1,
+    topk_group: 1,
+    routed_scaling_factor: 2.5,
+    first_k_dense_replace: 0,
+    dense_intermediate: 0,
+    yarn_factor: 1.0,
+    yarn_original_max_pos: 0,
+    yarn_beta_fast: 0.0,
+    yarn_beta_slow: 0.0,
+    yarn_mscale: 1.0,
+    yarn_mscale_all_dim: 1.0,
+};
+
 #[cfg(not(any(
     feature = "model-qwen3-5-a17b",
     feature = "model-qwen3-6-35b-a3b",
@@ -1149,12 +1304,14 @@ pub const VARIANT: Variant = Variant {
     feature = "model-olmoe-1b-7b",
     feature = "model-qwen3-8-flash-next",
     feature = "model-qwen3-next-80b-a3b",
+    feature = "model-nemotron-h-30b-a3b",
 )))]
 compile_error!(
     "streammoe: enable exactly one model variant feature \
      (`model-qwen3-5-a17b`, `model-qwen3-6-35b-a3b`, \
      `model-cogito-v2-671b`, `model-olmoe-1b-7b`, \
-     `model-qwen3-8-flash-next`, or `model-qwen3-next-80b-a3b`)."
+     `model-qwen3-8-flash-next`, `model-qwen3-next-80b-a3b`, \
+     or `model-nemotron-h-30b-a3b`)."
 );
 
 // --- Static sanity checks ----------------------------------------
@@ -1191,8 +1348,9 @@ const _: () = {
             VARIANT.num_attn_heads % VARIANT.num_kv_heads == 0,
             "num_attn_heads must be a multiple of num_kv_heads (GQA)"
         );
-        // Qwen3.8-Flash-Next: 24 × 256 = 6144 against hidden 2560.
-        #[cfg(not(feature = "model-qwen3-8-flash-next"))]
+        // Qwen3.8-Flash-Next: 24 × 256 = 6144 against hidden 2560;
+        // Nemotron-H: 32 × 128 = 4096 against hidden 2688.
+        #[cfg(not(any(feature = "model-qwen3-8-flash-next", feature = "model-nemotron-h-30b-a3b")))]
         assert!(
             (VARIANT.num_attn_heads * VARIANT.head_dim) % VARIANT.hidden_dim == 0,
             "num_attn_heads * head_dim must be a multiple of hidden_dim"
@@ -1267,6 +1425,11 @@ const _: () = {
         VARIANT.first_k_dense_replace < VARIANT.num_layers,
         "first_k_dense_replace must be strictly less than num_layers"
     );
+
+    // A layer pattern names every layer.
+    if let Some(p) = LAYER_PATTERN {
+        assert!(p.len() == VARIANT.num_layers, "LAYER_PATTERN must have num_layers entries");
+    }
 };
 
 /// Compile-time invariants this module relies on. No-op at runtime;
@@ -1303,13 +1466,14 @@ mod tests {
         assert_eq!(ExpertLayout::from_expert_size(q3.expert_size() as u64), Some(q3));
         assert_eq!(ExpertLayout::from_expert_size(q4.expert_size() as u64), Some(q4));
         assert_eq!(ExpertLayout::from_expert_size(1), None);
+        // (`expert_bytes` counts three blocks; Nemotron-H has two.)
         assert_eq!(
-            q4.expert_size(),
-            expert_bytes(v.hidden_dim, v.moe_intermediate, 4, GROUP_SIZE)
+            3 * q4.expert_size(),
+            EXPERT_BLOCKS * expert_bytes(v.hidden_dim, v.moe_intermediate, 4, GROUP_SIZE)
         );
         assert_eq!(
-            q3.expert_size(),
-            expert_bytes(v.hidden_dim, v.moe_intermediate, 3, GROUP_SIZE)
+            3 * q3.expert_size(),
+            EXPERT_BLOCKS * expert_bytes(v.hidden_dim, v.moe_intermediate, 3, GROUP_SIZE)
         );
         // GQA: heads must group cleanly.
         if matches!(v.attn_kind, AttnKind::Gqa) {

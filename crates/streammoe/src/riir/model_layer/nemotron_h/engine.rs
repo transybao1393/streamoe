@@ -1,0 +1,946 @@
+//! [`NhEngine`]: the Nemotron-H forward on a backend (Metal, or the CPU
+//! backend running the same steps op for op).
+//!
+//! A pass takes `T` tokens (a prefill chunk, or one decode token) at
+//! the next positions:
+//!
+//! ```text
+//! h = embed(tokens)                                  host lookup, [T, H]
+//! per layer l:  x = rms_norm(h) · w_l
+//!   M: p = in_proj(x) [T, z | xBC | dt]; xBC = silu(conv(xBC)); y = scan(x, B, C, dt)
+//!      h += out_proj(gated_norm(y, z))
+//!   *: q, k, v = proj(x); cache k, v; h += o_proj(sdpa_causal(q, K, V))     (no RoPE)
+//!   E: router logits = x · Wᵀ (BF16); shared = down(relu²(up(x)))
+//!      host: sigmoid, + correction bias → top-k; weights = sigmoid / Σ · 2.5
+//!      experts by bucket: down(relu²(up(rows)))  scattered into out_sum
+//!      h += out_sum + shared
+//! logits = lm_head(rms_norm(h_last) · w_f)
+//! ```
+//!
+//! A MoE layer waits twice: once for the router logits (read back and
+//! routed on the host), once per batch of staged experts (the staging
+//! buffer holds [`staging_slots`] experts; a prefill chunk that routes
+//! to more runs in several batches). The Mamba conv / scan state and
+//! the attention K / V caches are the sequence state
+//! ([`NhEngine::state_save`], format `NHS1`).
+
+use std::path::Path;
+
+use rayon::prelude::*;
+
+use super::config::{nh_config, NhConfig, NhLayer};
+use super::engine_exec::{retag, run_steps, FBuf, FamOp, NhExec, Step};
+use crate::riir::backend::buftype::Buf;
+use crate::riir::backend::{BufId, BufferPool, GraphError, Op, WeightRef};
+use crate::riir::io::embedding::embed_lookup;
+use crate::riir::io::expert_io::{ExpertFiles, ExpertIoError};
+use crate::riir::io::io_stats::ReadKind;
+use crate::riir::io::weight_file::WeightFile;
+use crate::riir::moe::moe_router::build_expert_buckets;
+use crate::riir::snapshot::state_snapshot::StateSnapshotError as SnapErr;
+use crate::riir::variants::ExpertLayout;
+
+/// Errors of the family engine.
+#[derive(Debug, thiserror::Error)]
+pub enum NhEngineError {
+    #[error("graph: {0}")]
+    Graph(#[from] GraphError),
+    #[error("weights: tensor {0} missing from the manifest")]
+    Missing(String),
+    #[error("weights: {0}")]
+    BadTensor(String),
+    #[error("experts: {0}")]
+    Experts(#[from] ExpertIoError),
+    #[error("kernels: {0}")]
+    Kernels(String),
+    #[error("snapshot: {0}")]
+    Snapshot(#[from] SnapErr),
+    #[error("{0}")]
+    Other(String),
+}
+
+type Result<T> = std::result::Result<T, NhEngineError>;
+
+/// Snapshot magic `NHS1` and version.
+pub const NH_STATE_MAGIC: u32 = u32::from_le_bytes(*b"NHS1");
+pub const NH_STATE_VERSION: u32 = 1;
+const HEADER: usize = 16;
+
+/// Default prefill chunk (tokens per pass); `STREAMMOE_NH_CHUNK`
+/// overrides it. At most `n_ctx`.
+pub const DEFAULT_CHUNK: usize = 256;
+
+pub fn prefill_chunk(n_ctx: usize) -> usize {
+    let c = std::env::var("STREAMMOE_NH_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(DEFAULT_CHUNK);
+    c.clamp(1, n_ctx.max(1))
+}
+
+/// Expert staging slots: `STREAMMOE_NH_STAGING_EXPERTS`, default every
+/// expert of a layer up to 32 (the 30B-A3B: 32 × 5.4 MiB), at least
+/// top-k (one decode token's experts).
+pub fn staging_slots() -> usize {
+    let c = nh_config();
+    let want = std::env::var("STREAMMOE_NH_STAGING_EXPERTS").ok().and_then(|v| v.parse().ok()).unwrap_or(32);
+    want.clamp(c.top_k, c.num_experts)
+}
+
+// --- Weights ---------------------------------------------------------------
+
+fn info<'a>(wf: &'a WeightFile, name: &str) -> Result<&'a crate::riir::io::weight_file::TensorInfo> {
+    wf.tensor_info(name).ok_or_else(|| NhEngineError::Missing(name.to_string()))
+}
+
+/// `WeightRef` of the 4-bit triple `base.{weight,scales,biases}`.
+fn qref(wf: &WeightFile, base: &str) -> Result<WeightRef> {
+    let w = info(wf, &format!("{base}.weight"))?;
+    let s = info(wf, &format!("{base}.scales"))?;
+    let b = info(wf, &format!("{base}.biases"))?;
+    let bits = if w.bits > 0 { w.bits as u32 } else { 4 };
+    if bits != 4 {
+        return Err(NhEngineError::BadTensor(format!("{base}: {bits}-bit, the engine reads 4-bit")));
+    }
+    Ok(WeightRef { w_off: w.offset, s_off: s.offset, b_off: b.offset, bits })
+}
+
+/// Offset of an unquantized tensor of `dtype` and `len` values.
+fn plain(wf: &WeightFile, name: &str, dtype: &str, len: usize) -> Result<u64> {
+    let t = info(wf, name)?;
+    let n: usize = t.shape.iter().product();
+    if t.dtype != dtype || n != len {
+        return Err(NhEngineError::BadTensor(format!("{name}: {} {:?}, expected {dtype} of {len}", t.dtype, t.shape)));
+    }
+    Ok(t.offset)
+}
+
+struct MambaW {
+    in_proj: WeightRef,
+    conv_w: u64,
+    conv_b: u64,
+    a_log: u64,
+    d: u64,
+    dt_bias: u64,
+    norm: u64,
+    out_proj: WeightRef,
+}
+
+struct AttnW {
+    q: WeightRef,
+    k: WeightRef,
+    v: WeightRef,
+    o: WeightRef,
+}
+
+struct MoeW {
+    router: WeightRef,
+    bias: Vec<f32>,
+    up: WeightRef,
+    down: WeightRef,
+}
+
+enum Mixer {
+    Mamba(MambaW),
+    Attn(AttnW),
+    Moe(MoeW),
+}
+
+struct LayerW {
+    norm: u64,
+    mixer: Mixer,
+}
+
+/// Where every tensor the engine reads sits in the weight file.
+pub struct NhWeights {
+    final_norm: u64,
+    lm_head: WeightRef,
+    layers: Vec<LayerW>,
+}
+
+impl NhWeights {
+    pub fn load(wf: &WeightFile, c: &NhConfig) -> Result<Self> {
+        let mut layers = Vec::with_capacity(c.layers.len());
+        for (l, kind) in c.layers.iter().enumerate() {
+            let p = format!("model.layers.{l}.");
+            let m = format!("{p}mixer.");
+            let norm = plain(wf, &format!("{p}input_layernorm.weight"), "BF16", c.hidden)?;
+            let mixer = match kind {
+                NhLayer::Mamba => Mixer::Mamba(MambaW {
+                    in_proj: qref(wf, &format!("{m}in_proj"))?,
+                    conv_w: plain(wf, &format!("{m}conv1d.weight"), "F32", c.conv_dim() * c.conv_kernel)?,
+                    conv_b: plain(wf, &format!("{m}conv1d.bias"), "F32", c.conv_dim())?,
+                    a_log: plain(wf, &format!("{m}A_log"), "F32", c.mamba_heads)?,
+                    d: plain(wf, &format!("{m}D"), "F32", c.mamba_heads)?,
+                    dt_bias: plain(wf, &format!("{m}dt_bias"), "F32", c.mamba_heads)?,
+                    norm: plain(wf, &format!("{m}norm.weight"), "BF16", c.inner())?,
+                    out_proj: qref(wf, &format!("{m}out_proj"))?,
+                }),
+                NhLayer::Attn => Mixer::Attn(AttnW {
+                    q: qref(wf, &format!("{m}q_proj"))?,
+                    k: qref(wf, &format!("{m}k_proj"))?,
+                    v: qref(wf, &format!("{m}v_proj"))?,
+                    o: qref(wf, &format!("{m}o_proj"))?,
+                }),
+                NhLayer::Moe => {
+                    let rname = format!("{m}gate.weight");
+                    let r = plain(wf, &rname, "BF16", c.num_experts * c.hidden)?;
+                    if wf.tensor_info(&format!("{m}gate.scales")).is_some() {
+                        return Err(NhEngineError::BadTensor(format!("{rname}: expected an unquantized BF16 router")));
+                    }
+                    let bname = format!("{m}gate.e_score_correction_bias");
+                    plain(wf, &bname, "F32", c.num_experts)?;
+                    let bytes = wf.tensor_bytes(&bname).ok_or_else(|| NhEngineError::Missing(bname.clone()))?;
+                    let bias = bytes.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+                    Mixer::Moe(MoeW {
+                        router: WeightRef { w_off: r, s_off: 0, b_off: 0, bits: 16 },
+                        bias,
+                        up: qref(wf, &format!("{m}shared_experts.up_proj"))?,
+                        down: qref(wf, &format!("{m}shared_experts.down_proj"))?,
+                    })
+                }
+            };
+            layers.push(LayerW { norm, mixer });
+        }
+        Ok(Self {
+            final_norm: plain(wf, "model.norm.weight", "BF16", c.hidden)?,
+            lm_head: qref(wf, "lm_head")?,
+            layers,
+        })
+    }
+}
+
+// --- Buffers ---------------------------------------------------------------
+
+/// Pass buffers, `chunk` rows each (all persistent).
+struct Bufs {
+    h: FBuf,
+    normed: FBuf,
+    proj: FBuf,
+    conv_out: FBuf,
+    y: FBuf,
+    yn: FBuf,
+    block: FBuf,
+    q: FBuf,
+    k: FBuf,
+    v: FBuf,
+    attn: FBuf,
+    router: FBuf,
+    s_up: FBuf,
+    s_down: FBuf,
+    out_sum: FBuf,
+    /// Expert rows: `[chunk · top_k, H]` in, `[.., MI]` mid, `[.., H]` out.
+    b_in: FBuf,
+    b_mid: FBuf,
+    b_out: FBuf,
+    /// Per expert row: its token row (i32) and its routing weight.
+    b_tok: FBuf,
+    b_wts: FBuf,
+    /// [`staging_slots`] experts of `expert_size` bytes.
+    staging: FBuf,
+    logits: FBuf,
+}
+
+/// Per-layer sequence state.
+enum LayerBufs {
+    Mamba { conv: FBuf, ssm: FBuf },
+    Attn { k_cache: FBuf, v_cache: FBuf },
+    Moe,
+}
+
+fn alloc<B: NhExec>(b: &mut B, floats: usize, label: &'static str) -> Result<FBuf> {
+    b.pool_mut()
+        .alloc::<crate::riir::backend::HiddenBuf>(floats.max(1) * 4, label, true)
+        .map_err(|e| NhEngineError::Other(format!("alloc {label}: {e}")))
+}
+
+fn upload<B: NhExec, T: bytemuck::Pod>(b: &mut B, id: FBuf, data: &[T]) -> Result<()> {
+    b.pool_mut()
+        .upload(id, bytemuck::cast_slice(data))
+        .map_err(|e| NhEngineError::Other(format!("upload: {e}")))
+}
+
+fn download<B: NhExec>(b: &B, id: FBuf, n: usize) -> Result<Vec<f32>> {
+    let mut out = vec![0.0f32; n];
+    b.pool()
+        .download(id, bytemuck::cast_slice_mut(&mut out))
+        .map_err(|e| NhEngineError::Other(format!("download: {e}")))?;
+    Ok(out)
+}
+
+fn t<A: Buf>(id: FBuf) -> BufId<A> {
+    retag(id)
+}
+
+fn matvec(label: &'static str, w: WeightRef, input: FBuf, output: FBuf, in_dim: usize, out_dim: usize, n: u32) -> Step {
+    Step::G(Op::MatvecNTokens {
+        label,
+        weight: w,
+        input: t(input),
+        input_off: 0,
+        output: t(output),
+        output_off: 0,
+        in_dim: in_dim as u32,
+        out_dim: out_dim as u32,
+        n_tokens: n,
+    })
+}
+
+/// Bytes the engine allocates, by budget account.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NhPlanBytes {
+    /// Attention K / V caches at `n_ctx`.
+    pub kv: u64,
+    /// Mamba conv + scan state.
+    pub state: u64,
+    /// The expert staging.
+    pub expert_slots: u64,
+    /// Pass buffers sized by the chunk (and the logits row).
+    pub scratch: u64,
+}
+
+impl NhPlanBytes {
+    pub fn total(&self) -> u64 {
+        self.kv + self.state + self.expert_slots + self.scratch
+    }
+}
+
+/// [`NhPlanBytes`] of an engine at `n_ctx` with a prefill chunk of
+/// `chunk` tokens and `slots` staged experts of `expert_size` bytes.
+pub fn plan_bytes(n_ctx: usize, chunk: usize, slots: usize, expert_size: usize) -> NhPlanBytes {
+    let c = nh_config();
+    let (n, h) = (chunk as u64, c.hidden as u64);
+    let rows = n * c.top_k as u64;
+    let per_row = 3 * h
+        + c.proj_dim() as u64
+        + c.conv_dim() as u64
+        + 2 * c.inner() as u64
+        + 2 * c.q_dim() as u64
+        + 2 * c.kv_dim() as u64
+        + c.num_experts as u64
+        + c.shared_intermediate as u64
+        + 2 * h;
+    let scratch = 4 * (n * per_row + rows * (2 * h + c.moe_intermediate as u64 + 2) + c.vocab as u64);
+    NhPlanBytes {
+        kv: 2 * 4 * (c.count(NhLayer::Attn) * c.kv_dim() * n_ctx) as u64,
+        state: 4 * (c.count(NhLayer::Mamba) * (c.conv_state_len() + c.ssm_state_len())) as u64,
+        expert_slots: (slots * expert_size) as u64,
+        scratch,
+    }
+}
+
+/// Bytes of a snapshot at position `pos`.
+pub fn state_size_at(pos: usize) -> usize {
+    let c = nh_config();
+    let per: usize = c
+        .layers
+        .iter()
+        .map(|k| match k {
+            NhLayer::Mamba => 4 * (c.conv_state_len() + c.ssm_state_len()),
+            NhLayer::Attn => 2 * 4 * pos * c.kv_dim(),
+            NhLayer::Moe => 0,
+        })
+        .sum();
+    HEADER + per
+}
+
+/// The routed experts of `n` token rows from their router logits
+/// (`[n, E]`): `sigmoid(logit) + bias` picks the top `k` (ties to the
+/// lower index), weighted by the plain sigmoids of the picks
+/// renormalized (`Σ + 1e-20`) and times `scale` — mlx-lm's
+/// `group_expert_select` with one group.
+pub fn route_sigmoid(logits: &[f32], bias: &[f32], n: usize, k: usize, scale: f32, idx: &mut [i32], wts: &mut [f32]) {
+    let e = bias.len();
+    let mut order: Vec<usize> = Vec::with_capacity(e);
+    for r in 0..n {
+        let orig: Vec<f32> = logits[r * e..(r + 1) * e].iter().map(|&x| 1.0 / (1.0 + (-x).exp())).collect();
+        let sel: Vec<f32> = orig.iter().zip(bias).map(|(&o, &b)| o + b).collect();
+        order.clear();
+        order.extend(0..e);
+        order.sort_by(|&a, &b| sel[b].total_cmp(&sel[a]).then(a.cmp(&b)));
+        let sum: f32 = order[..k].iter().map(|&i| orig[i]).sum();
+        for (j, &i) in order[..k].iter().enumerate() {
+            idx[r * k + j] = i as i32;
+            wts[r * k + j] = orig[i] / (sum + 1e-20) * scale;
+        }
+    }
+}
+
+// --- Engine ------------------------------------------------------------------
+
+/// The family's forward state on backend `B`.
+pub struct NhEngine<B: NhExec> {
+    fam: B::Fam,
+    cfg: NhConfig,
+    w: NhWeights,
+    bufs: Bufs,
+    layers: Vec<LayerBufs>,
+    n_ctx: usize,
+    pos: usize,
+    /// Rows the pass buffers hold, and the chunk [`Self::eval`] uses.
+    max_chunk: usize,
+    chunk: usize,
+    slots: usize,
+    expert_size: usize,
+    layout: ExpertLayout,
+}
+
+impl<B: NhExec> NhEngine<B> {
+    /// Build the engine for `n_ctx` positions, the prefill chunk of
+    /// [`prefill_chunk`] and [`staging_slots`] staged experts; `root`
+    /// is the experts directory (unused for now: the experts come
+    /// through the caller's [`ExpertFiles`]).
+    pub fn new(b: &mut B, wf: &WeightFile, _root: &Path, n_ctx: usize, expert_size: usize) -> Result<Self> {
+        Self::with_options(b, wf, n_ctx, expert_size, prefill_chunk(n_ctx), staging_slots())
+    }
+
+    pub fn with_options(
+        b: &mut B,
+        wf: &WeightFile,
+        n_ctx: usize,
+        expert_size: usize,
+        chunk: usize,
+        slots: usize,
+    ) -> Result<Self> {
+        let cfg = nh_config();
+        let layout = ExpertLayout::Q4;
+        if expert_size != layout.expert_size() {
+            return Err(NhEngineError::Other(format!(
+                "experts of {expert_size} B: only the 4-bit layout ({} B) is supported for Nemotron-H",
+                layout.expert_size()
+            )));
+        }
+        let w = NhWeights::load(wf, &cfg)?;
+        let fam = b.fam_new().map_err(NhEngineError::Kernels)?;
+        let chunk = chunk.clamp(1, n_ctx.max(1));
+        let slots = slots.clamp(cfg.top_k, cfg.num_experts);
+        let (n, h) = (chunk, cfg.hidden);
+        let rows = n * cfg.top_k;
+        let bufs = Bufs {
+            h: alloc(b, n * h, "nh.h")?,
+            normed: alloc(b, n * h, "nh.normed")?,
+            proj: alloc(b, n * cfg.proj_dim(), "nh.proj")?,
+            conv_out: alloc(b, n * cfg.conv_dim(), "nh.conv_out")?,
+            y: alloc(b, n * cfg.inner(), "nh.y")?,
+            yn: alloc(b, n * cfg.inner(), "nh.yn")?,
+            block: alloc(b, n * h, "nh.block")?,
+            q: alloc(b, n * cfg.q_dim(), "nh.q")?,
+            k: alloc(b, n * cfg.kv_dim(), "nh.k")?,
+            v: alloc(b, n * cfg.kv_dim(), "nh.v")?,
+            attn: alloc(b, n * cfg.q_dim(), "nh.attn")?,
+            router: alloc(b, n * cfg.num_experts, "nh.router")?,
+            s_up: alloc(b, n * cfg.shared_intermediate, "nh.s_up")?,
+            s_down: alloc(b, n * h, "nh.s_down")?,
+            out_sum: alloc(b, n * h, "nh.out_sum")?,
+            b_in: alloc(b, rows * h, "nh.b_in")?,
+            b_mid: alloc(b, rows * cfg.moe_intermediate, "nh.b_mid")?,
+            b_out: alloc(b, rows * h, "nh.b_out")?,
+            b_tok: alloc(b, rows, "nh.b_tok")?,
+            b_wts: alloc(b, rows, "nh.b_wts")?,
+            staging: alloc(b, (slots * expert_size).div_ceil(4), "nh.staging")?,
+            logits: alloc(b, cfg.vocab, "nh.logits")?,
+        };
+        let mut layers = Vec::with_capacity(cfg.layers.len());
+        for kind in &cfg.layers {
+            layers.push(match kind {
+                NhLayer::Mamba => LayerBufs::Mamba {
+                    conv: alloc(b, cfg.conv_state_len(), "nh.conv_state")?,
+                    ssm: alloc(b, cfg.ssm_state_len(), "nh.ssm_state")?,
+                },
+                NhLayer::Attn => LayerBufs::Attn {
+                    k_cache: alloc(b, n_ctx * cfg.kv_dim(), "nh.k_cache")?,
+                    v_cache: alloc(b, n_ctx * cfg.kv_dim(), "nh.v_cache")?,
+                },
+                NhLayer::Moe => LayerBufs::Moe,
+            });
+        }
+        let mut e = Self { fam, cfg, w, bufs, layers, n_ctx, pos: 0, max_chunk: chunk, chunk, slots, expert_size, layout };
+        e.reset(b)?;
+        Ok(e)
+    }
+
+    pub fn pos(&self) -> usize {
+        self.pos
+    }
+
+    pub fn n_ctx(&self) -> usize {
+        self.n_ctx
+    }
+
+    pub fn config(&self) -> &NhConfig {
+        &self.cfg
+    }
+
+    /// Tokens per prefill pass, at most the buffers' rows.
+    pub fn set_prefill_chunk(&mut self, n: usize) {
+        self.chunk = n.clamp(1, self.max_chunk);
+    }
+
+    pub fn prefill_chunk(&self) -> usize {
+        self.chunk
+    }
+
+    pub fn staging_slots(&self) -> usize {
+        self.slots
+    }
+
+    /// Empty sequence: Mamba state zeroed, position 0 (the K / V rows
+    /// past the position are never read).
+    pub fn reset(&mut self, b: &mut B) -> Result<()> {
+        let (cl, sl) = (self.cfg.conv_state_len(), self.cfg.ssm_state_len());
+        let (zc, zs) = (vec![0.0f32; cl], vec![0.0f32; sl]);
+        for lb in &self.layers {
+            if let LayerBufs::Mamba { conv, ssm } = *lb {
+                upload(b, conv, &zc)?;
+                upload(b, ssm, &zs)?;
+            }
+        }
+        self.pos = 0;
+        Ok(())
+    }
+
+    fn flush(&self, b: &B, steps: &mut Vec<Step>, label: &'static str) -> Result<()> {
+        if steps.is_empty() {
+            return Ok(());
+        }
+        let r = run_steps(b, &self.fam, steps, label);
+        steps.clear();
+        r.map_err(Into::into)
+    }
+
+    /// `tokens` in chunks of [`Self::prefill_chunk`]; the last token's
+    /// logits into `logits` when given.
+    pub fn eval(
+        &mut self,
+        b: &mut B,
+        wf: &WeightFile,
+        experts: &ExpertFiles,
+        io_pool: &rayon::ThreadPool,
+        tokens: &[i32],
+        mut logits: Option<&mut [f32]>,
+    ) -> Result<()> {
+        if self.pos + tokens.len() > self.n_ctx {
+            return Err(NhEngineError::Other(format!("context full ({} tokens)", self.n_ctx)));
+        }
+        let chunks = tokens.chunks(self.chunk);
+        let last = chunks.len().saturating_sub(1);
+        for (i, ch) in chunks.enumerate() {
+            let out = if i == last { logits.as_deref_mut() } else { None };
+            self.forward_chunk(b, wf, experts, io_pool, ch, out)?;
+        }
+        Ok(())
+    }
+
+    /// One token at the next position.
+    pub fn step(
+        &mut self,
+        b: &mut B,
+        wf: &WeightFile,
+        experts: &ExpertFiles,
+        io_pool: &rayon::ThreadPool,
+        token: i32,
+        logits: Option<&mut [f32]>,
+    ) -> Result<()> {
+        self.forward_chunk(b, wf, experts, io_pool, &[token], logits)
+    }
+
+    /// One pass of `tokens` (at most the buffers' rows).
+    pub fn forward_chunk(
+        &mut self,
+        b: &mut B,
+        wf: &WeightFile,
+        experts: &ExpertFiles,
+        io_pool: &rayon::ThreadPool,
+        tokens: &[i32],
+        logits: Option<&mut [f32]>,
+    ) -> Result<()> {
+        let n = tokens.len();
+        if n == 0 {
+            return Ok(());
+        }
+        if n > self.max_chunk {
+            return Err(NhEngineError::Other(format!("chunk of {n} tokens, buffers hold {}", self.max_chunk)));
+        }
+        if self.pos + n > self.n_ctx {
+            return Err(NhEngineError::Other(format!("context full ({} tokens)", self.n_ctx)));
+        }
+        let c = self.cfg.clone();
+        let (nt, hd) = (n as u32, c.hidden);
+        let mut emb = vec![0.0f32; n * hd];
+        for (&tok, row) in tokens.iter().zip(emb.chunks_mut(hd)) {
+            embed_lookup(wf, tok, row).map_err(|e| NhEngineError::Other(format!("embedding: {e}")))?;
+        }
+        upload(b, self.bufs.h, &emb)?;
+        let mut steps = Vec::new();
+        for l in 0..c.layers.len() {
+            let bu = &self.bufs;
+            steps.push(Step::G(Op::RmsNormBf16NTokens {
+                label: "nh.norm",
+                x: t(bu.h),
+                weight_off: self.w.layers[l].norm,
+                out: t(bu.normed),
+                dim: hd as u32,
+                n_tokens: nt,
+                eps: c.eps,
+            }));
+            match &self.w.layers[l].mixer {
+                Mixer::Mamba(m) => self.mamba_steps(m, l, nt, &mut steps),
+                Mixer::Attn(a) => self.attn_steps(a, l, nt, &mut steps),
+                Mixer::Moe(_) => self.moe_layer(b, l, n, experts, io_pool, &mut steps)?,
+            }
+        }
+        if logits.is_some() {
+            let bu = &self.bufs;
+            steps.push(Step::G(Op::RmsNormBf16NTokens {
+                label: "nh.norm_f",
+                x: t(bu.h),
+                weight_off: self.w.final_norm,
+                out: t(bu.normed),
+                dim: hd as u32,
+                n_tokens: nt,
+                eps: c.eps,
+            }));
+            steps.push(Step::G(Op::MatvecNTokens {
+                label: "nh.lm_head",
+                weight: self.w.lm_head,
+                input: t(bu.normed),
+                input_off: ((n - 1) * hd * 4) as u64,
+                output: t(bu.logits),
+                output_off: 0,
+                in_dim: hd as u32,
+                out_dim: c.vocab as u32,
+                n_tokens: 1,
+            }));
+        }
+        self.flush(b, &mut steps, "nh.tail")?;
+        if let Some(out) = logits {
+            let v = download(b, self.bufs.logits, c.vocab)?;
+            out.copy_from_slice(&v);
+        }
+        self.pos += n;
+        Ok(())
+    }
+
+    fn mamba_steps(&self, m: &MambaW, l: usize, nt: u32, steps: &mut Vec<Step>) {
+        let c = &self.cfg;
+        let bu = &self.bufs;
+        let LayerBufs::Mamba { conv, ssm } = self.layers[l] else { unreachable!("layer {l} is Mamba") };
+        let (i_dim, cd, pd) = (c.inner() as u32, c.conv_dim() as u32, c.proj_dim() as u32);
+        steps.push(matvec("nh.mamba.in_proj", m.in_proj, bu.normed, bu.proj, c.hidden, c.proj_dim(), nt));
+        steps.push(Step::F(FamOp::Conv {
+            src: bu.proj,
+            src_off: i_dim,
+            src_stride: pd,
+            state: conv,
+            w_off: m.conv_w,
+            b_off: m.conv_b,
+            out: bu.conv_out,
+            channels: cd,
+            n_tokens: nt,
+        }));
+        steps.push(Step::F(FamOp::Ssm {
+            xbc: bu.conv_out,
+            dt_src: bu.proj,
+            dt_off: i_dim + cd,
+            dt_stride: pd,
+            state: ssm,
+            a_log_off: m.a_log,
+            d_off: m.d,
+            dt_bias_off: m.dt_bias,
+            y: bu.y,
+            heads: c.mamba_heads as u32,
+            head_dim: c.mamba_head_dim as u32,
+            groups: c.groups as u32,
+            state_dim: c.state as u32,
+            n_tokens: nt,
+        }));
+        steps.push(Step::F(FamOp::GatedNorm {
+            y: bu.y,
+            z: bu.proj,
+            z_stride: pd,
+            w_off: m.norm,
+            out: bu.yn,
+            dim: i_dim,
+            group: c.norm_group() as u32,
+            n_tokens: nt,
+            eps: c.eps,
+        }));
+        steps.push(matvec("nh.mamba.out_proj", m.out_proj, bu.yn, bu.block, c.inner(), c.hidden, nt));
+        steps.push(Step::F(FamOp::Add { dst: bu.h, src: bu.block, n: nt * c.hidden as u32 }));
+    }
+
+    fn attn_steps(&self, a: &AttnW, l: usize, nt: u32, steps: &mut Vec<Step>) {
+        let c = &self.cfg;
+        let bu = &self.bufs;
+        let LayerBufs::Attn { k_cache, v_cache } = self.layers[l] else { unreachable!("layer {l} is attention") };
+        let (qd, kvd) = (c.q_dim(), c.kv_dim());
+        steps.push(matvec("nh.attn.q_proj", a.q, bu.normed, bu.q, c.hidden, qd, nt));
+        steps.push(matvec("nh.attn.k_proj", a.k, bu.normed, bu.k, c.hidden, kvd, nt));
+        steps.push(matvec("nh.attn.v_proj", a.v, bu.normed, bu.v, c.hidden, kvd, nt));
+        steps.push(Step::G(Op::KvCacheAppendNTokens {
+            label: "nh.attn.kv_append",
+            k_src: t(bu.k),
+            v_src: t(bu.v),
+            k_cache: t(k_cache),
+            v_cache: t(v_cache),
+            kv_dim: kvd as u32,
+            n_tokens: nt,
+            kv_start: self.pos as u32,
+        }));
+        steps.push(Step::G(Op::SdpaCausalTiled {
+            label: "nh.attn.sdpa",
+            q: t(bu.q),
+            k: t(k_cache),
+            v: t(v_cache),
+            attn_out: t(bu.attn),
+            n_tokens: nt,
+            num_heads: c.attn_heads as u32,
+            heads_per_kv: (c.attn_heads / c.kv_heads) as u32,
+            head_dim: c.head_dim as u32,
+            kv_dim: kvd as u32,
+            kv_start: self.pos as u32,
+            kv_len_total: self.pos as u32 + nt,
+            softmax_scale: 1.0 / (c.head_dim as f32).sqrt(),
+        }));
+        steps.push(matvec("nh.attn.o_proj", a.o, bu.attn, bu.block, qd, c.hidden, nt));
+        steps.push(Step::F(FamOp::Add { dst: bu.h, src: bu.block, n: nt * c.hidden as u32 }));
+    }
+
+    /// The MoE block of layer `l` on `n` rows of `normed` into `h`
+    /// (the steps queued so far run with the router).
+    fn moe_layer(
+        &mut self,
+        b: &mut B,
+        l: usize,
+        n: usize,
+        experts: &ExpertFiles,
+        io_pool: &rayon::ThreadPool,
+        steps: &mut Vec<Step>,
+    ) -> Result<()> {
+        let c = self.cfg.clone();
+        let (h, mi, k, ne) = (c.hidden, c.moe_intermediate, c.top_k, c.num_experts);
+        let nt = n as u32;
+        let Mixer::Moe(m) = &self.w.layers[l].mixer else { unreachable!("layer {l} is MoE") };
+        let bu = &self.bufs;
+        steps.push(matvec("nh.moe.router", m.router, bu.normed, bu.router, h, ne, nt));
+        steps.push(matvec("nh.moe.shared_up", m.up, bu.normed, bu.s_up, h, c.shared_intermediate, nt));
+        steps.push(Step::F(FamOp::Relu2 { v: bu.s_up, n: nt * c.shared_intermediate as u32 }));
+        steps.push(matvec("nh.moe.shared_down", m.down, bu.s_up, bu.s_down, c.shared_intermediate, h, nt));
+        steps.push(Step::G(Op::ZeroBuffer { label: "nh.moe.out_sum_zero", buf: t(bu.out_sum), n_bytes: nt * h as u32 * 4 }));
+        self.flush(b, steps, "nh.moe.router")?;
+        let logits = download(b, self.bufs.router, n * ne)?;
+        let (mut idx, mut wts) = (vec![0i32; n * k], vec![0.0f32; n * k]);
+        let Mixer::Moe(m) = &self.w.layers[l].mixer else { unreachable!() };
+        route_sigmoid(&logits, &m.bias, n, k, c.routed_scaling, &mut idx, &mut wts);
+        let bk = build_expert_buckets(&idx, &wts, n, k, ne);
+        let nb = bk.expert_ids.len();
+        for bi in 0..nb {
+            experts.record_pick(l, bk.expert_ids[bi] as usize, bk.offsets[bi + 1] - bk.offsets[bi]);
+        }
+        let kind = if n > 1 { ReadKind::Prefill } else { ReadKind::Demand };
+        let es = self.expert_size;
+        let lay = self.layout;
+        let (up, down) = (lay.offsets(0), lay.offsets(1));
+        let mut b0 = 0;
+        while b0 < nb {
+            let b1 = (b0 + self.slots).min(nb);
+            let ids: Vec<usize> = bk.expert_ids[b0..b1].iter().map(|&e| e as usize).collect();
+            // Every pass that read the staging has completed (flushes wait).
+            let staging = self.bufs.staging;
+            let read = b
+                .pool_mut()
+                .with_bytes_mut(staging, |s: &mut [u8]| -> std::result::Result<(), ExpertIoError> {
+                    io_pool.install(|| {
+                        s[..ids.len() * es]
+                            .par_chunks_mut(es)
+                            .zip(ids.par_iter())
+                            .try_for_each(|(dst, &e)| experts.read_expert_as(kind, l, e, dst))
+                    })
+                })
+                .map_err(|e| NhEngineError::Other(format!("staging: {e}")))?;
+            read?;
+            let (r0, r1) = (bk.offsets[b0] as usize, bk.offsets[b1] as usize);
+            let rows = (r1 - r0) as u32;
+            upload(b, self.bufs.b_tok, &bk.token_idx[r0..r1])?;
+            upload(b, self.bufs.b_wts, &bk.weights[r0..r1])?;
+            let bu = &self.bufs;
+            steps.push(Step::F(FamOp::GatherRows { src: bu.normed, idx: bu.b_tok, dst: bu.b_in, width: h as u32, n_rows: rows }));
+            for (slot, bi) in (b0..b1).enumerate() {
+                let (a0, a1) = (bk.offsets[bi] as usize - r0, bk.offsets[bi + 1] as usize - r0);
+                let base = (slot * es) as u64;
+                steps.push(Step::F(FamOp::ExpertMatvec {
+                    base: bu.staging,
+                    w_off: base + up.0 as u64,
+                    s_off: base + up.1 as u64,
+                    b_off: base + up.2 as u64,
+                    input: bu.b_in,
+                    input_off: (a0 * h * 4) as u64,
+                    output: bu.b_mid,
+                    output_off: (a0 * mi * 4) as u64,
+                    in_dim: h as u32,
+                    out_dim: mi as u32,
+                    n_tokens: (a1 - a0) as u32,
+                }));
+            }
+            steps.push(Step::F(FamOp::Relu2 { v: bu.b_mid, n: rows * mi as u32 }));
+            for (slot, bi) in (b0..b1).enumerate() {
+                let (a0, a1) = (bk.offsets[bi] as usize - r0, bk.offsets[bi + 1] as usize - r0);
+                let base = (slot * es) as u64;
+                steps.push(Step::F(FamOp::ExpertMatvec {
+                    base: bu.staging,
+                    w_off: base + down.0 as u64,
+                    s_off: base + down.1 as u64,
+                    b_off: base + down.2 as u64,
+                    input: bu.b_mid,
+                    input_off: (a0 * mi * 4) as u64,
+                    output: bu.b_out,
+                    output_off: (a0 * h * 4) as u64,
+                    in_dim: mi as u32,
+                    out_dim: h as u32,
+                    n_tokens: (a1 - a0) as u32,
+                }));
+            }
+            steps.push(Step::F(FamOp::ScatterAdd {
+                src: bu.b_out,
+                idx: bu.b_tok,
+                wts: bu.b_wts,
+                dst: bu.out_sum,
+                width: h as u32,
+                n_rows: rows,
+            }));
+            self.flush(b, steps, "nh.moe.experts")?;
+            b0 = b1;
+        }
+        let bu = &self.bufs;
+        let nh = nt * h as u32;
+        steps.push(Step::F(FamOp::Add { dst: bu.out_sum, src: bu.s_down, n: nh }));
+        steps.push(Step::F(FamOp::Add { dst: bu.h, src: bu.out_sum, n: nh }));
+        Ok(())
+    }
+
+    // --- Snapshots -----------------------------------------------------------
+
+    pub fn state_size(&self) -> usize {
+        state_size_at(self.pos)
+    }
+
+    /// Serialize the sequence state (`NHS1` v1): magic, version,
+    /// position, layer count, then per layer the Mamba conv + scan
+    /// state, or the attention layer's `pos` K and V rows (MoE layers
+    /// carry none).
+    pub fn state_save(&self, b: &B, buf: &mut [u8]) -> Result<usize> {
+        let need = self.state_size();
+        if buf.len() < need {
+            return Err(SnapErr::BufferTooSmall { need, got: buf.len() }.into());
+        }
+        let mut out: Vec<u8> = Vec::with_capacity(need);
+        out.extend_from_slice(&NH_STATE_MAGIC.to_le_bytes());
+        out.extend_from_slice(&NH_STATE_VERSION.to_le_bytes());
+        out.extend_from_slice(&(self.pos as u32).to_le_bytes());
+        out.extend_from_slice(&(self.layers.len() as u32).to_le_bytes());
+        let c = &self.cfg;
+        for lb in &self.layers {
+            match *lb {
+                LayerBufs::Mamba { conv, ssm } => {
+                    out.extend_from_slice(bytemuck::cast_slice(&download(b, conv, c.conv_state_len())?));
+                    out.extend_from_slice(bytemuck::cast_slice(&download(b, ssm, c.ssm_state_len())?));
+                }
+                LayerBufs::Attn { k_cache, v_cache } => {
+                    out.extend_from_slice(bytemuck::cast_slice(&download(b, k_cache, self.pos * c.kv_dim())?));
+                    out.extend_from_slice(bytemuck::cast_slice(&download(b, v_cache, self.pos * c.kv_dim())?));
+                }
+                LayerBufs::Moe => {}
+            }
+        }
+        debug_assert_eq!(out.len(), need);
+        buf[..out.len()].copy_from_slice(&out);
+        Ok(out.len())
+    }
+
+    /// Restore a [`Self::state_save`] snapshot. Checks the whole buffer
+    /// before changing anything.
+    pub fn state_load(&mut self, b: &mut B, buf: &[u8]) -> Result<()> {
+        let u32_at = |o: usize| -> Result<u32> {
+            buf.get(o..o + 4)
+                .map(|s| u32::from_le_bytes(s.try_into().unwrap()))
+                .ok_or(NhEngineError::Snapshot(SnapErr::Truncated { layer: 0, need: o + 4, got: buf.len() }))
+        };
+        let magic = u32_at(0)?;
+        if magic != NH_STATE_MAGIC {
+            return Err(SnapErr::BadMagic { got: magic, want: NH_STATE_MAGIC }.into());
+        }
+        let version = u32_at(4)?;
+        if version != NH_STATE_VERSION {
+            return Err(SnapErr::BadVersion { got: version, want: NH_STATE_VERSION }.into());
+        }
+        let pos = u32_at(8)? as usize;
+        let n_layers = u32_at(12)?;
+        if n_layers as usize != self.layers.len() {
+            return Err(SnapErr::ShapeMismatch { field: "num_layers", got: n_layers, want: self.layers.len() as u32 }
+                .into());
+        }
+        if pos > self.n_ctx {
+            return Err(SnapErr::LenOverflow { layer: 0, len: pos as i32, max: self.n_ctx }.into());
+        }
+        let need = state_size_at(pos);
+        if buf.len() < need {
+            return Err(SnapErr::Truncated { layer: 0, need, got: buf.len() }.into());
+        }
+        let c = self.cfg.clone();
+        let mut o = HEADER;
+        let mut take = |n_f32: usize| -> Vec<f32> {
+            let v: Vec<f32> =
+                buf[o..o + 4 * n_f32].chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+            o += 4 * n_f32;
+            v
+        };
+        let mut data = Vec::with_capacity(self.layers.len());
+        for lb in &self.layers {
+            data.push(match lb {
+                LayerBufs::Mamba { .. } => (take(c.conv_state_len()), take(c.ssm_state_len())),
+                LayerBufs::Attn { .. } => (take(pos * c.kv_dim()), take(pos * c.kv_dim())),
+                LayerBufs::Moe => (Vec::new(), Vec::new()),
+            });
+        }
+        for (lb, (x, y)) in self.layers.iter().zip(data) {
+            match *lb {
+                LayerBufs::Mamba { conv, ssm } => {
+                    upload(b, conv, &x)?;
+                    upload(b, ssm, &y)?;
+                }
+                LayerBufs::Attn { k_cache, v_cache } => {
+                    upload(b, k_cache, &x)?;
+                    upload(b, v_cache, &y)?;
+                }
+                LayerBufs::Moe => {}
+            }
+        }
+        self.pos = pos;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The router against mlx-lm's `group_expert_select` by hand: the
+    /// bias changes which experts win, not their weights' source.
+    #[test]
+    fn route_sigmoid_picks_by_biased_score() {
+        let logits = [0.0f32, 2.0, -1.0, 1.0];
+        let bias = [0.0f32, 0.0, 3.0, 0.0];
+        let (mut idx, mut wts) = ([0i32; 2], [0.0f32; 2]);
+        route_sigmoid(&logits, &bias, 1, 2, 2.5, &mut idx, &mut wts);
+        assert_eq!(idx, [2, 1]);
+        let s = |x: f32| 1.0 / (1.0 + (-x).exp());
+        let (a, b) = (s(-1.0), s(2.0));
+        assert!((wts[0] - a / (a + b) * 2.5).abs() < 1e-6);
+        assert!((wts[1] - b / (a + b) * 2.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn state_size_counts_layers() {
+        let c = nh_config();
+        let m = c.count(NhLayer::Mamba) * 4 * (c.conv_state_len() + c.ssm_state_len());
+        assert_eq!(state_size_at(0), HEADER + m);
+        assert_eq!(state_size_at(10) - state_size_at(0), c.count(NhLayer::Attn) * 2 * 4 * 10 * c.kv_dim());
+    }
+}

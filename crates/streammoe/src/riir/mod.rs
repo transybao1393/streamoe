@@ -18,9 +18,13 @@
 //! phase breakdown.
 
 #![allow(missing_docs)] // Phase 3 — types fill in incrementally.
-// Qwen3.8-Flash-Next routes evals to its own engine (`q38_ctx`); the
-// qwen3_5_moe paths it bypasses stay compiled but unused.
-#![cfg_attr(feature = "model-qwen3-8-flash-next", allow(dead_code, unreachable_code, unused_mut))]
+// Qwen3.8-Flash-Next and Nemotron-H route evals to their own engines
+// (`q38_ctx`, `model_layer::nemotron_h::ctx`); the qwen3_5_moe paths
+// they bypass stay compiled but unused.
+#![cfg_attr(
+    any(feature = "model-qwen3-8-flash-next", feature = "model-nemotron-h-30b-a3b"),
+    allow(dead_code, unreachable_code, unused_mut)
+)]
 
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
@@ -500,6 +504,10 @@ pub struct RsCtx<B: Backend = MetalBackend> {
     /// routes to ([`q38_ctx`]); `layer_states` stays empty.
     #[cfg(feature = "model-qwen3-8-flash-next")]
     q38: q38_ctx::Q38Slot,
+    /// Nemotron-H: the family engine every eval and state op routes to
+    /// ([`model_layer::nemotron_h::ctx`]); `layer_states` stays empty.
+    #[cfg(feature = "model-nemotron-h-30b-a3b")]
+    nh: model_layer::nemotron_h::ctx::NhSlot,
     // Future phases populate: vocab.
 }
 
@@ -831,6 +839,8 @@ impl RsCtx<MetalBackend> {
             .map_err(|detail| RsError::InvalidConfig { detail })?;
         #[cfg(feature = "model-qwen3-8-flash-next")]
         q38_ctx::check_config(config)?;
+        #[cfg(feature = "model-nemotron-h-30b-a3b")]
+        model_layer::nemotron_h::ctx::check_config(config)?;
         let baseline_peak = match config.mem_cap {
             Some(_) => budget::footprint().ok_or(RsError::InitFailed)?.peak,
             None => 0,
@@ -841,8 +851,10 @@ impl RsCtx<MetalBackend> {
         // 4-bit or packed 3-bit, from the expert files' size.
         let expert_layout = io::expert_io::detect_layout(experts_dir, layer_range.clone());
         let expert_size = expert_layout.expert_size() as u64;
-        // Experts this context holds: the layer range's only.
-        let range_expert_bytes = layer_range.len() as u64 * VARIANT.num_experts as u64 * expert_size;
+        // Experts this context holds: the layer range's only (its
+        // layers with experts: not every Nemotron-H layer has them).
+        let range_expert_bytes =
+            variants::expert_layers_in(&layer_range) as u64 * VARIANT.num_experts as u64 * expert_size;
         // Under a hard cap, experts are always pread-staged: mmap-direct
         // pages are file-backed and invisible to the cap.
         let expert_io_mode = if config.mem_cap.is_some() {
@@ -898,10 +910,15 @@ impl RsCtx<MetalBackend> {
         }
         // Host structs only (lazily committed); allocated here so the
         // plan can size the checkpoint buffers from them.
-        #[cfg(not(feature = "model-qwen3-8-flash-next"))]
+        #[cfg(not(any(feature = "model-qwen3-8-flash-next", feature = "model-nemotron-h-30b-a3b")))]
         let layer_states = alloc_layer_states_range(n_ctx, layer_range.clone(), config.kv_format);
-        #[cfg(not(feature = "model-qwen3-8-flash-next"))]
+        #[cfg(not(any(feature = "model-qwen3-8-flash-next", feature = "model-nemotron-h-30b-a3b")))]
         let checkpoint_slot_bytes = snapshot::state_snapshot::state_size_full(&layer_states);
+        // Nemotron-H's sequence state lives in its engine too.
+        #[cfg(feature = "model-nemotron-h-30b-a3b")]
+        let layer_states = alloc_layer_states_range(n_ctx, 0..0, config.kv_format);
+        #[cfg(feature = "model-nemotron-h-30b-a3b")]
+        let checkpoint_slot_bytes = model_layer::nemotron_h::engine::state_size_at(n_ctx);
         // This family's sequence state lives in its engine (`q38_ctx`).
         #[cfg(feature = "model-qwen3-8-flash-next")]
         let layer_states = alloc_layer_states_range(n_ctx, 0..0, config.kv_format);
@@ -913,11 +930,14 @@ impl RsCtx<MetalBackend> {
         // The family engine's prefill settings, fitted to the cap.
         #[cfg(feature = "model-qwen3-8-flash-next")]
         let mut q38_io = None;
+        #[cfg(feature = "model-nemotron-h-30b-a3b")]
+        let mut nh_io = None;
         // Layer-major prefill: only where a prompt can span chunks.
         let mut layer_major_chunks = match config.resolved_layer_major_chunks() {
             _ if VARIANT.attn_kind == variants::AttnKind::Mla => 0,
             // This family prefills through its own engine (`q38_ctx`).
             _ if cfg!(feature = "model-qwen3-8-flash-next") => 0,
+            _ if cfg!(feature = "model-nemotron-h-30b-a3b") => 0,
             c => {
                 let fit = n_ctx.div_ceil(prefill_chunk);
                 if fit < 2 { 0 } else { c.min(fit) }
@@ -969,8 +989,13 @@ impl RsCtx<MetalBackend> {
                 let pf = config.resolved_prefetch_experts();
                 q38_io = Some(q38_ctx::plan(&mut plan, n_ctx, expert_size, experts_dir, pf, cap)?);
             }
-            // (Qwen3.8-Flash-Next sizes its own prefill staging above.)
+            #[cfg(feature = "model-nemotron-h-30b-a3b")]
+            {
+                nh_io = Some(model_layer::nemotron_h::ctx::plan(&mut plan, n_ctx, expert_size, cap)?);
+            }
+            // (Qwen3.8-Flash-Next and Nemotron-H size their own staging above.)
             if !cfg!(feature = "model-qwen3-8-flash-next")
+                && !cfg!(feature = "model-nemotron-h-30b-a3b")
                 && config.prefill_staging_experts.is_none()
                 && plan.check(cap).is_err()
             {
@@ -1182,6 +1207,8 @@ impl RsCtx<MetalBackend> {
             parked,
             #[cfg(feature = "model-qwen3-8-flash-next")]
             q38: q38_ctx::Q38Slot::new(experts_dir, q38_io),
+            #[cfg(feature = "model-nemotron-h-30b-a3b")]
+            nh: model_layer::nemotron_h::ctx::NhSlot::new(experts_dir, nh_io),
         };
         if hot_tier_bytes >= expert_size {
             ctx.attach_hot_tier(hot_tier_bytes, config.hot_tier_profile.as_deref())?;
@@ -1314,7 +1341,9 @@ impl RsCtx<MetalBackend> {
     fn reserve_at_open(&mut self, cap: u64) -> Result<(), RsError> {
         #[cfg(feature = "model-qwen3-8-flash-next")]
         self.ensure_q38()?;
-        #[cfg(not(feature = "model-qwen3-8-flash-next"))]
+        #[cfg(feature = "model-nemotron-h-30b-a3b")]
+        self.ensure_nh()?;
+        #[cfg(not(any(feature = "model-qwen3-8-flash-next", feature = "model-nemotron-h-30b-a3b")))]
         match VARIANT.attn_kind {
             variants::AttnKind::Gqa => self.ensure_linear_resources()?,
             // `ensure_mla_resources` allocates every slot's MLA caches.
@@ -2902,6 +2931,8 @@ impl RsCtx<MetalBackend> {
         }
         #[cfg(feature = "model-qwen3-8-flash-next")]
         return self.q38_step(input, start_pos, output);
+        #[cfg(feature = "model-nemotron-h-30b-a3b")]
+        return self.nh_step(input, start_pos, output);
 
         // MLA: tokenwise oracle for now (batched MLA = session-5+).
         if matches!(VARIANT.attn_kind, variants::AttnKind::Mla) {
@@ -3961,7 +3992,9 @@ impl RsCtx<MetalBackend> {
         io::io_trace::mark('T', 0);
         #[cfg(feature = "model-qwen3-8-flash-next")]
         let r = self.q38_step(input, pos, output);
-        #[cfg(not(feature = "model-qwen3-8-flash-next"))]
+        #[cfg(feature = "model-nemotron-h-30b-a3b")]
+        let r = self.nh_step(input, pos, output);
+        #[cfg(not(any(feature = "model-qwen3-8-flash-next", feature = "model-nemotron-h-30b-a3b")))]
         let r = self.step_internal_per_token_inner(input, pos, output);
         io::io_trace::mark('E', 0);
         if r.is_ok() {
@@ -4303,6 +4336,8 @@ impl RsCtx<MetalBackend> {
         self.activate_slot(0);
         #[cfg(feature = "model-qwen3-8-flash-next")]
         self.q38_clear();
+        #[cfg(feature = "model-nemotron-h-30b-a3b")]
+        self.nh_clear();
         clear_all(self.layer_states.as_mut_slice());
         if let (Some(bufs), Some(backend)) = (self.linear_buffers.as_ref(), self.backend.as_ref()) {
             let pool = backend.pool();
@@ -4348,7 +4383,9 @@ impl RsCtx<MetalBackend> {
         self.activate_slot(0);
         #[cfg(feature = "model-qwen3-8-flash-next")]
         return self.q38_seq_rm(p0, p1);
-        #[cfg(not(feature = "model-qwen3-8-flash-next"))]
+        #[cfg(feature = "model-nemotron-h-30b-a3b")]
+        return self.nh_seq_rm(p0, p1);
+        #[cfg(not(any(feature = "model-qwen3-8-flash-next", feature = "model-nemotron-h-30b-a3b")))]
         {
             truncate(self.layer_states.as_mut_slice(), p0, p1);
             true
@@ -4551,7 +4588,9 @@ impl RsCtx<MetalBackend> {
     pub fn memory_seq_pos_max(&self, _seq_id: i32) -> i32 {
         #[cfg(feature = "model-qwen3-8-flash-next")]
         return self.q38_pos_max();
-        #[cfg(not(feature = "model-qwen3-8-flash-next"))]
+        #[cfg(feature = "model-nemotron-h-30b-a3b")]
+        return self.nh_pos_max();
+        #[cfg(not(any(feature = "model-qwen3-8-flash-next", feature = "model-nemotron-h-30b-a3b")))]
         pos_max(self.slot_states(0).as_slice())
     }
 
@@ -4562,7 +4601,9 @@ impl RsCtx<MetalBackend> {
     pub fn state_size(&self) -> usize {
         #[cfg(feature = "model-qwen3-8-flash-next")]
         return self.q38_state_size();
-        #[cfg(not(feature = "model-qwen3-8-flash-next"))]
+        #[cfg(feature = "model-nemotron-h-30b-a3b")]
+        return self.nh_state_size();
+        #[cfg(not(any(feature = "model-qwen3-8-flash-next", feature = "model-nemotron-h-30b-a3b")))]
         snapshot::state_snapshot::state_size(self.slot_states(0))
     }
 
@@ -4589,6 +4630,8 @@ impl RsCtx<MetalBackend> {
     ) -> Result<usize, snapshot::state_snapshot::StateSnapshotError> {
         #[cfg(feature = "model-qwen3-8-flash-next")]
         return self.q38_state_save(buf);
+        #[cfg(feature = "model-nemotron-h-30b-a3b")]
+        return self.nh_state_save(buf);
         // Drain deferred state so the snapshot reflects post-token
         // state, not mid-flight.
         snapshot::state_snapshot::drain_deferred(&mut self.deferred);
@@ -4683,7 +4726,12 @@ impl RsCtx<MetalBackend> {
             let _ = slot; // one request slot (`max_requests` 1)
             Ok(self.q38_state_size())
         };
-        #[cfg(not(feature = "model-qwen3-8-flash-next"))]
+        #[cfg(feature = "model-nemotron-h-30b-a3b")]
+        return {
+            let _ = slot; // one request slot (`max_requests` 1)
+            Ok(self.nh_state_size())
+        };
+        #[cfg(not(any(feature = "model-qwen3-8-flash-next", feature = "model-nemotron-h-30b-a3b")))]
         Ok(snapshot::state_snapshot::state_size(self.slot_states(slot)))
     }
 
@@ -4771,6 +4819,8 @@ impl RsCtx<MetalBackend> {
     ) -> Result<(), snapshot::state_snapshot::StateSnapshotError> {
         #[cfg(feature = "model-qwen3-8-flash-next")]
         return self.q38_state_load(buf);
+        #[cfg(feature = "model-nemotron-h-30b-a3b")]
+        return self.nh_state_load(buf);
         // Drain any pending dispatch — load overwrites the state the
         // dispatch was producing for.
         snapshot::state_snapshot::drain_deferred(&mut self.deferred);
