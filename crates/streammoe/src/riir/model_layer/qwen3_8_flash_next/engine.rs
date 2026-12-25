@@ -127,8 +127,8 @@ use rayon::prelude::*;
 
 use super::config::{
     Q38Config, Q38LayerKind, HC_COUNT, INDEXER_BUDGET, INDEXER_COMPRESS_RATIO, INDEXER_HEAD_DIM, INDEXER_N_HEADS,
-    NGRAM_SEED, NGRAM_SIZE, NGRAM_VOCAB_DIVISIBLE_BY, NGRAM_VOCAB_SIZE_BASE, HEADS_PER_NGRAM, PLE_CONV_KERNEL,
-    PLE_EMBED_DIM,
+    NGRAM_EOS_TOKEN, NGRAM_SEED, NGRAM_SIZE, NGRAM_VOCAB_DIVISIBLE_BY, NGRAM_VOCAB_SIZE_BASE, HEADS_PER_NGRAM,
+    PLE_CONV_KERNEL, PLE_EMBED_DIM, ROUTER_BITS,
 };
 use super::engine_exec::{retag, run_steps, run_steps_nowait, FBuf, FamOp, Q38Exec, Step};
 use super::ngram::{NgramConfig, NgramTable};
@@ -232,8 +232,8 @@ pub fn ngram_config() -> NgramConfig {
         ngram_vocab_size_base: NGRAM_VOCAB_SIZE_BASE as u64,
         make_ngram_vocab_size_divisible_by: NGRAM_VOCAB_DIVISIBLE_BY as u64,
         seed: NGRAM_SEED,
-        // `text_config.eos_token_id`.
-        eos_token_id: VARIANT.eos_token_1 as i32,
+        // `text_config.eos_token_id` (see `NGRAM_EOS_TOKEN`).
+        eos_token_id: NGRAM_EOS_TOKEN,
         ple_layer_index: 0,
     }
 }
@@ -310,6 +310,21 @@ fn qref(wf: &WeightFile, base: &str) -> Result<WeightRef> {
     let b = info(wf, &format!("{base}.biases"))?;
     let bits = if w.bits > 0 { w.bits as u32 } else { 4 };
     Ok(WeightRef { w_off: w.offset, s_off: s.offset, b_off: b.offset, bits })
+}
+
+/// `WeightRef` of the MoE router `base` (`mlp.gate`): a quantized
+/// triple, or with [`ROUTER_BITS`] 16 (Qwen4) an unquantized BF16
+/// `base.weight` `[num_experts, hidden]` (`bits = 16`, no scales or
+/// biases; `MatvecNTokens` runs it as a BF16 matvec).
+fn router_ref(wf: &WeightFile, base: &str) -> Result<WeightRef> {
+    if ROUTER_BITS != 16 {
+        return qref(wf, base);
+    }
+    let w = info(wf, &format!("{base}.weight"))?;
+    if wf.tensor_info(&format!("{base}.scales")).is_some() || w.bits > 0 || w.dtype != "BF16" {
+        return Err(Q38EngineError::Other(format!("{base}: expected an unquantized BF16 router")));
+    }
+    Ok(WeightRef { w_off: w.offset, s_off: 0, b_off: 0, bits: 16 })
 }
 
 fn off(wf: &WeightFile, name: &str) -> Result<u64> {
@@ -439,7 +454,7 @@ impl Q38Weights {
                 mlp_hc: HcRefs::load(wf, &gated_residual_names(l, HcSite::Mlp))?,
                 attn,
                 moe: MoeRefs {
-                    router: qref(wf, &format!("{p}.mlp.gate"))?,
+                    router: router_ref(wf, &format!("{p}.mlp.gate"))?,
                     shared_gate: qref(wf, &format!("{p}.mlp.shared_expert_gate"))?,
                     gate: qref(wf, &format!("{p}.mlp.shared_expert.gate_proj"))?,
                     up: qref(wf, &format!("{p}.mlp.shared_expert.up_proj"))?,
@@ -920,6 +935,14 @@ impl<B: Q38Exec> Q38Engine<B> {
         let expert_bits = ExpertLayout::from_expert_size(expert_size as u64)
             .ok_or_else(|| Q38EngineError::Other(format!("expert size {expert_size} B matches no expert layout")))?
             .bits;
+        // The family's gathered GEMM has packed 3-bit at group 32 only
+        // (`GatherQmmCall`); Qwen4 (group 64) runs 4-bit experts.
+        if expert_bits == 3 && crate::riir::variants::GROUP_SIZE != 32 {
+            return Err(Q38EngineError::Other(format!(
+                "packed 3-bit experts need group size 32 on this path; this build is group {}",
+                crate::riir::variants::GROUP_SIZE
+            )));
+        }
         let cfg = q38_config();
         let qsa = qsa_shape();
         let w = Q38Weights::load(wf)?;

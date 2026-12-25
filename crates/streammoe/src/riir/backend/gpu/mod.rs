@@ -25,7 +25,7 @@ use metal::{CommandBufferRef, ComputePipelineState, Device, MTLResourceOptions, 
 
 use crate::riir::attn::gpu_linear_attn::LinearAttnPipelines;
 use crate::riir::backend::gpu::gpu_matvec::{
-    BfMatvecPipelines, MatvecPipelines, encode_matvec_n_tokens,
+    BfMatvecPipelines, MatvecPipelines, encode_bf16_matmul_n_tokens_at, encode_matvec_n_tokens,
 };
 use crate::riir::backend::gpu::gpu_norm::{
     RmsNormBf16FusedNTokensPipeline, RmsNormBf16Pipelines, encode_embed_gather_4bit_into,
@@ -918,7 +918,22 @@ impl Backend for MetalBackend {
                 // for A/B work without a rebuild). See the field doc
                 // for full rationale + session-17/18 history.
                 let force_qmm_at_m1 = !self.matvec_m1_v3;
-                if weight.bits == 4 && (*n_tokens > 1 || force_qmm_at_m1) {
+                if weight.bits == 16 {
+                    // Unquantized BF16 weights (Qwen4's router).
+                    encode_bf16_matmul_n_tokens_at(
+                        cmd,
+                        &self.bf_matvec_pipes,
+                        self.wf_buf.buffer(),
+                        weight.w_off,
+                        self.pool.handle(*input),
+                        *input_off,
+                        self.pool.handle(*output),
+                        *output_off,
+                        *in_dim,
+                        *out_dim,
+                        *n_tokens,
+                    );
+                } else if weight.bits == 4 && (*n_tokens > 1 || force_qmm_at_m1) {
                     self.metal.kernels().encode(
                         cmd,
                         &QmmCall {

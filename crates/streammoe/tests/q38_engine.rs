@@ -265,6 +265,22 @@ fn ctx_packed_3bit_matches_nibbles_under_cap() {
         std::fs::copy(m.join("root/ngram.mfng"), d.join("ngram.mfng")).unwrap();
     }
     let cap = 2 * GIB;
+    // Qwen4 (group 64): the family's gathered GEMM has packed 3-bit at
+    // group 32 only, so the packed copy is refused at open.
+    #[cfg(feature = "model-qwen4-35b-a3b")]
+    {
+        let cfg = OpenConfig { n_ctx: 576, mem_cap: Some(cap), ..OpenConfig::default() };
+        let open = |root: &Path| {
+            Ctx::open_with(&a.join("model_weights.bin"), &a.join("model_weights.json"), &a.join("vocab.bin"), root,
+                false, &cfg)
+        };
+        assert!(open(&packed).is_err(), "packed 3-bit at group 64 must be refused");
+        assert!(open(&nib).is_ok(), "3-bit codes in the 4-bit layout open");
+        eprintln!("[q38_engine] group 64: packed 3-bit refused at open");
+        let _ = std::fs::remove_dir_all(&tmp);
+        return;
+    }
+    #[allow(unreachable_code)]
     let run = |root: &Path| {
         let cfg = OpenConfig { n_ctx: 576, mem_cap: Some(cap), ..OpenConfig::default() };
         let mut ctx = Ctx::open_with(

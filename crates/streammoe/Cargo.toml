@@ -27,6 +27,15 @@ model-qwen3-8-flash-next = []
 # tools/model_layer/qwen3_8_flash_next/make_tiny.py --shapes engine
 # (hidden 256), for the engine integration tests. Not a model.
 model-qwen3-8-flash-next-tiny = ["model-qwen3-8-flash-next"]
+# Qwen4-35B-A3B (qwen4_moe): the Flash-Next architecture at the 35B-A3B
+# size, MLX 4-bit group 64 with a BF16 router; converted by
+# tools/model_layer/qwen4/convert.py into the Flash-Next layout, so it
+# runs the Flash-Next code path (and turns its feature on).
+model-qwen4-35b-a3b = ["model-qwen3-8-flash-next"]
+# Test only: Qwen4 at the tiny random-weight shapes of
+# tools/model_layer/qwen4/make_tiny.py (the Flash-Next tiny engine
+# shapes with group 64, hc_lowrank 64, ple_embed_dim 256). Not a model.
+model-qwen4-tiny = ["model-qwen4-35b-a3b", "model-qwen3-8-flash-next-tiny"]
 # Qwen3-Next-80B-A3B (qwen3_next): the qwen3_5_moe code path, converted
 # by tools/model_layer/qwen3_next/convert.py.
 model-qwen3-next-80b-a3b = []

@@ -82,7 +82,8 @@ mod prefetch_tests;
 pub mod prefill_io;
 #[cfg(all(test, feature = "model-qwen3-8-flash-next-tiny"))]
 mod prefill_io_tests;
-#[cfg(all(test, feature = "model-qwen3-8-flash-next-tiny"))]
+// Packed 3-bit runs at group 32 only on this path: not for the Qwen4 tiny build.
+#[cfg(all(test, feature = "model-qwen3-8-flash-next-tiny", not(feature = "model-qwen4-35b-a3b")))]
 mod packed3_tests;
 pub mod qsa;
 pub mod tiny;

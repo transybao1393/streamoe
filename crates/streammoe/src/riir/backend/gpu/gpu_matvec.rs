@@ -367,14 +367,34 @@ pub fn encode_bf16_matmul_n_tokens(
     out_dim: u32,
     n_tokens: u32,
 ) {
+    encode_bf16_matmul_n_tokens_at(cmdbuf, pipes, w_buf, w_off, input, 0, output, 0, in_dim, out_dim, n_tokens);
+}
+
+/// [`encode_bf16_matmul_n_tokens`] reading `input` from byte
+/// `input_off` and writing `output` from byte `output_off` (the graph's
+/// `Op::MatvecNTokens` with `bits == 16`: Qwen4's BF16 router).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_bf16_matmul_n_tokens_at(
+    cmdbuf: &CommandBufferRef,
+    pipes: &BfMatvecPipelines,
+    w_buf: &Buffer,
+    w_off: u64,
+    input: &Buffer,
+    input_off: u64,
+    output: &Buffer,
+    output_off: u64,
+    in_dim: u32,
+    out_dim: u32,
+    n_tokens: u32,
+) {
     if n_tokens == 0 {
         return;
     }
     let enc = cmdbuf.new_compute_command_encoder();
     enc.set_compute_pipeline_state(&pipes.bf16_n);
     enc.set_buffer(0, Some(w_buf), w_off as NSUInteger);
-    enc.set_buffer(1, Some(input), 0);
-    enc.set_buffer(2, Some(output), 0);
+    enc.set_buffer(1, Some(input), input_off as NSUInteger);
+    enc.set_buffer(2, Some(output), output_off as NSUInteger);
     enc.set_bytes(3, 4, (&in_dim as *const u32).cast());
     enc.set_bytes(4, 4, (&out_dim as *const u32).cast());
     enc.set_bytes(5, 4, (&n_tokens as *const u32).cast());

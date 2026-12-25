@@ -17,7 +17,7 @@ use std::cell::{Ref, RefCell, RefMut};
 use crate::riir::attn::linear_attn::{
     compute_decay_beta_cpu, conv1d_step, gated_delta_chunkwise, gated_delta_recurrence_supplied,
 };
-use crate::riir::backend::cpu::cpu_matvec::{dequant_matvec_4bit_cpu, dequant_matvec_8bit_v3_cpu};
+use crate::riir::backend::cpu::cpu_matvec::{bf16_matvec_cpu, dequant_matvec_4bit_cpu, dequant_matvec_8bit_v3_cpu};
 use crate::riir::backend::cpu::cpu_ops::{
     cpu_sigmoid_scalar, residual_add_n_tokens_cpu, rope_n_tokens_cpu,
 };
@@ -968,6 +968,22 @@ impl Backend for CpuBackend {
                 let mut output_buf = self.write_f32(*output);
                 let in_skip = (*input_off as usize) / 4;
                 let out_skip = (*output_off as usize) / 4;
+                if bits == 16 {
+                    // Unquantized BF16 `[out_dim, in_dim]` (Qwen4's
+                    // router); no scales / biases.
+                    let w_bytes = self
+                        .wf
+                        .bytes_at(weight.w_off, in_dim * out_dim * 2)
+                        .expect("weight.w_off out of mmap");
+                    let w = bytes_as::<u16>(w_bytes);
+                    for t in 0..n_tokens {
+                        let x_t = &input_buf[in_skip + t * in_dim..in_skip + (t + 1) * in_dim];
+                        let out_t =
+                            &mut output_buf[out_skip + t * out_dim..out_skip + (t + 1) * out_dim];
+                        bf16_matvec_cpu(w, in_dim, out_dim, x_t, out_t).expect("bf16 matvec");
+                    }
+                    return;
+                }
                 let in_packed_words = in_dim * out_dim / (if bits == 4 { 8 } else { 4 });
                 let in_scales = out_dim * (in_dim / group_size_for_bits(bits));
                 let w_bytes = self

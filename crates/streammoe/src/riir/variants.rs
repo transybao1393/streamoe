@@ -497,11 +497,12 @@ pub const RMS_NORM_EPS: f32 = 1e-5;
 /// Quantization group size of the variant's 4-bit (and packed 3-bit)
 /// weights: experts, projections, embedding, LM head. Per-variant:
 /// 64 for every MLX build so far, 32 for Qwen3.8-Flash-Next (its MLX
-/// 4-bit build uses `group_size = 32`). Scales and biases are
+/// 4-bit build uses `group_size = 32`; Qwen4-35B-A3B, which runs the
+/// Flash-Next path, is back at 64). Scales and biases are
 /// `[out_dim, in_dim / GROUP_SIZE]` bf16.
-#[cfg(not(feature = "model-qwen3-8-flash-next"))]
+#[cfg(any(not(feature = "model-qwen3-8-flash-next"), feature = "model-qwen4-35b-a3b"))]
 pub const GROUP_SIZE: usize = 64;
-#[cfg(feature = "model-qwen3-8-flash-next")]
+#[cfg(all(feature = "model-qwen3-8-flash-next", not(feature = "model-qwen4-35b-a3b")))]
 pub const GROUP_SIZE: usize = 32;
 /// Quantization group size of 8-bit weights (the MoE router gate and
 /// `shared_expert_gate`). 64 for every variant; differs from
@@ -853,7 +854,11 @@ pub const VARIANT: Variant = Variant {
 /// quantization — lives in `model_layer::qwen3_8_flash_next::config`.
 /// `num_attn_heads * head_dim` (6144) is not a multiple of
 /// `hidden_dim` (2560); that static check is skipped for this variant.
-#[cfg(all(feature = "model-qwen3-8-flash-next", not(feature = "model-qwen3-8-flash-next-tiny")))]
+#[cfg(all(
+    feature = "model-qwen3-8-flash-next",
+    not(feature = "model-qwen3-8-flash-next-tiny"),
+    not(feature = "model-qwen4-35b-a3b"),
+))]
 pub const VARIANT: Variant = Variant {
     name: "Qwen3.8-Flash-Next-4bit",
     hidden_dim: 2560,
@@ -873,6 +878,71 @@ pub const VARIANT: Variant = Variant {
     eos_token_2: 248044,
     // Same vocabulary and eos ids as Qwen3.5 / 3.6; the think ids are
     // assumed equal (no tokenizer.json on this host to check).
+    think_start_token: 248068,
+    think_end_token: 248069,
+    attn_kind: AttnKind::Gqa,
+    rope_kind: RopeKind::Vanilla,
+    router_kind: RouterKind::Softmax,
+    shared_expert_gate: SharedExpertGate::SigmoidGate,
+    attn_output_gate: true,
+    qk_norm: QkNorm::PerHead,
+    gqa_rotary_dim: 64, // head_dim / 4 (partial_rotary_factor 0.25)
+    norm_topk_prob: true,
+    q_lora_rank: 0,
+    kv_lora_rank: 0,
+    qk_nope_head_dim: 0,
+    qk_rope_head_dim: 0,
+    v_head_dim: 0,
+    n_group: 0,
+    topk_group: 0,
+    routed_scaling_factor: 1.0,
+    first_k_dense_replace: 0,
+    dense_intermediate: 0,
+    yarn_factor: 1.0,
+    yarn_original_max_pos: 0,
+    yarn_beta_fast: 0.0,
+    yarn_beta_slow: 0.0,
+    yarn_mscale: 1.0,
+    yarn_mscale_all_dim: 1.0,
+};
+
+/// Qwen4-35B-A3B (`model_type: qwen4_moe`), MLX 4-bit
+/// (`mlx-community/Qwen4-35B-A3B-4bit`, group size 64, BF16 router).
+/// Source: `text_config` of its `config.json`.
+///
+/// The Qwen3.8-Flash-Next architecture (transformers' `qwen4_moe`
+/// classes are `qwen4_exp`'s) at the A3B size: 10 × (3 Gated DeltaNet
+/// + 1 QSA) layers, hidden 2048, 16 Q / 2 KV heads of 256, linear
+/// attention 16 key / 32 value heads of 128, 256 experts top-8 plus a
+/// sigmoid-gated shared expert, intermediate 512. Turns on
+/// `model-qwen3-8-flash-next` and runs that code path; the family
+/// consts that differ (`hc_lowrank` 256, `ple_embed_dim` 2048, the
+/// n-gram vocabulary, group 64, the BF16 router) are in
+/// `model_layer::qwen3_8_flash_next::config`. The MLX layout differs
+/// from Flash-Next's (block-inject rows fused into the mix-down
+/// projection, `1 + w` norms stored with the 1 added, per-head n-gram
+/// tables); `tools/model_layer/qwen4/convert.py` writes the
+/// Flash-Next engine layout.
+#[cfg(all(feature = "model-qwen4-35b-a3b", not(feature = "model-qwen3-8-flash-next-tiny")))]
+pub const VARIANT: Variant = Variant {
+    name: "Qwen4-35B-A3B-4bit",
+    hidden_dim: 2048,
+    num_layers: 40,
+    num_attn_heads: 16,
+    num_kv_heads: 2,
+    head_dim: 256,
+    vocab_size: 248320,
+    num_experts: 256,
+    num_experts_per_tok: 8,
+    moe_intermediate: 512,
+    shared_intermediate: 512,
+    full_attn_interval: 4,
+    linear_num_v_heads: 32,
+    linear_num_k_heads: 16,
+    // `<|im_end|>`, `<|endoftext|>` (the MLX config's eos list); the
+    // same tokenizer ids as Qwen3.5 / 3.6 / 3.8.
+    eos_token_1: 248046,
+    eos_token_2: 248044,
     think_start_token: 248068,
     think_end_token: 248069,
     attn_kind: AttnKind::Gqa,
@@ -1263,9 +1333,9 @@ mod tests {
         assert_eq!(group_size_for_bits(8), GROUP_SIZE_8BIT);
         assert_eq!(group_size_for_bits(4), GROUP_SIZE);
         assert_eq!(group_size_for_bits(3), GROUP_SIZE);
-        #[cfg(not(feature = "model-qwen3-8-flash-next"))]
+        #[cfg(any(not(feature = "model-qwen3-8-flash-next"), feature = "model-qwen4-35b-a3b"))]
         assert_eq!(GROUP_SIZE, 64);
-        #[cfg(feature = "model-qwen3-8-flash-next")]
+        #[cfg(all(feature = "model-qwen3-8-flash-next", not(feature = "model-qwen4-35b-a3b")))]
         assert_eq!(GROUP_SIZE, 32);
         assert_eq!(expert_bytes(2560, 640, 4, 64), 2_764_800);
         assert_eq!(expert_bytes(2560, 640, 4, 32), 3_072_000);
