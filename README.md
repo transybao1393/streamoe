@@ -228,12 +228,15 @@ cargo install --path tools/serve --locked --no-default-features --features qnext
 called `streammoe-serve`. The chat page takes the same features:
 `cd tools/chat && cargo run --release --no-default-features --features qnext -- …`.
 
-| Model | Feature | Disk | Suggested cap | Images |
-| --- | --- | --- | --- | --- |
-| Qwen3.6-35B-A3B | `a3b` (default) | 38 GiB (+13.1 for 3-bit) | 3–6 GiB | yes |
-| Qwen3-Next-80B-A3B | `qnext` | 42 GiB (+31.5 for 3-bit) | 6–9 GiB | no |
-| Qwen3.8-Flash-Next | `q38` | 103 GiB (+56 for 3-bit) | 6–7 GiB | not yet |
-| Qwen3.5-397B-A17B | `a17b` | 208 GiB | 9 GiB or more | not yet |
+| Model | Feature | Disk | Suggested cap | Speed | Images |
+| --- | --- | --- | --- | --- | --- |
+| Qwen3.6-35B-A3B | `a3b` (default) | 38 GiB (+13.1 for 3-bit) | 3–6 GiB | 10–14 tok/s at 4–6 GiB | yes |
+| Qwen3-Coder-Next | `qcn` | 42 GiB (+31.5 for 3-bit) | 4–9 GiB | 8.7 tok/s at 6 GiB (3-bit) | no |
+| Qwen3-Next-80B-A3B | `qnext` | 42 GiB (+31.5 for 3-bit) | 6–9 GiB | 6.3 tok/s at 6 GiB, 8.5 at 9 GiB (3-bit, external SSD) | no |
+| Qwen3.8-Flash-Next | `q38` | 103 GiB (+56 for 3-bit) | 6–7 GiB | 1.5 tok/s at 6 GiB (3-bit, external SSD) | not yet |
+| Qwen3.5-397B-A17B | `a17b` | 208 GiB | 9 GiB or more | 0.5 tok/s at 9 GiB (external SSD) | not yet |
+
+Speeds are decode tokens per second on an M3 Pro with 18 GB of RAM and other apps open, model on the internal SSD unless noted. A bigger cap, a faster disk or a faster Mac is faster. Every run, with its setup: [Technical details](docs/technical.md#models).
 
 Qwen3-30B-A3B is not supported yet (it needs its own variant).
 
@@ -256,6 +259,28 @@ If `hf` stalls after the last byte or leaves a corrupt partial file,
 download each shard with `curl -C -` and check its SHA-256 against the
 `x-linked-etag` header. This is the Instruct build: it has no images
 and no thinking mode.
+
+</details>
+
+<details>
+<summary><b>Qwen3-Coder-Next</b>: download and convert</summary>
+
+The coding model of the Qwen3-Next family: the same shapes and converter as Qwen3-Next-80B-A3B, with its own RoPE base, so it needs its own build (`--features qcn`). A build for another model refuses to open it.
+
+```bash
+M=~/models/qwen3-coder-next
+hf download mlx-community/Qwen3-Coder-Next-4bit --local-dir "$M/mlx-4bit"   # 44.8 GB
+python3 -I tools/model_layer/qwen3_next/convert.py --source "$M/mlx-4bit" --out "$M"
+
+# optional: packed 3-bit experts (31.5 GiB more disk)
+python3 -I tools/requant_experts.py "$M/root" --layers 48 --out 3="$M/root-3bit-nibble"
+python3 -I tools/pack_experts.py "$M/root-3bit-nibble" "$M/root-3bit" && rm -r "$M/root-3bit-nibble"
+
+cargo install --path tools/serve --locked --no-default-features --features qcn --root ~/.streammoe/qcn
+~/.streammoe/qcn/bin/streammoe-serve --model "$M" --cap-gib 6
+```
+
+After converting, the `*.safetensors` shards in `mlx-4bit/` can be deleted; keep `tokenizer.json` and the config there. On a tight disk, run the two 3-bit steps one layer at a time with `--only N`. Tool calls are not supported by the server yet, so agent tools get plain chat only.
 
 </details>
 

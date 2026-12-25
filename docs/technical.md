@@ -14,6 +14,7 @@ in the README.
   - [Qwen3.5-397B-A17B in 9 GiB](#running-qwen35-397b-a17b-in-9-gib)
   - [Qwen3.8-Flash-Next in 6 GiB](#running-qwen38-flash-next-in-6-gib)
   - [Qwen3-Next-80B-A3B in 6 GiB](#running-qwen3-next-80b-a3b-in-6-gib)
+  - [Qwen3-Coder-Next in 4–6 GiB](#running-qwen3-coder-next-in-46-gib)
 - [Roadmap](#roadmap)
 
 More depth: [`architecture.md`](architecture.md) (the memory plan, hot
@@ -88,7 +89,7 @@ still change before 0.2.0; changes are listed in
 | Vision for Qwen3.5 / 3.6 | Implemented; matches transformers (cosine 1.000000) |
 | Packed 3-bit experts | Implemented; KL 0.048 vs 4-bit, 10/10 scored tasks |
 | Several tokens per pass (parallel requests, speculative checks) | Implemented; 1.3× throughput with 4 requests |
-| Models | Qwen3.6-35B-A3B tested; Qwen3.5-397B-A17B runs in 9 GiB (0.53 tok/s, [below](#running-qwen35-397b-a17b-in-9-gib)); Qwen3.8-Flash-Next runs in 6 GiB (1.41 tok/s; 1.55 with packed 3-bit experts, [below](#running-qwen38-flash-next-in-6-gib)); Qwen3-Next-80B-A3B runs in 6 GiB (4.6 tok/s; 6.3 with packed 3-bit experts, [below](#running-qwen3-next-80b-a3b-in-6-gib)); Cogito-V2, OLMoE-1B-7B variants build |
+| Models | Qwen3.6-35B-A3B tested; Qwen3.5-397B-A17B runs in 9 GiB (0.53 tok/s, [below](#running-qwen35-397b-a17b-in-9-gib)); Qwen3.8-Flash-Next runs in 6 GiB (1.41 tok/s; 1.55 with packed 3-bit experts, [below](#running-qwen38-flash-next-in-6-gib)); Qwen3-Next-80B-A3B runs in 6 GiB (4.6 tok/s; 6.3 with packed 3-bit experts, [below](#running-qwen3-next-80b-a3b-in-6-gib)); Qwen3-Coder-Next runs in 6 GiB (5.9 tok/s; 8.7 with packed 3-bit experts, [below](#running-qwen3-coder-next-in-46-gib)); Cogito-V2, OLMoE-1B-7B variants build |
 | Router policy, per-expert precision | Planned |
 
 The full table, how each part was tested, and the last test run are in
@@ -650,6 +651,28 @@ gives 1.28, so the test catches a wrong split.
 thinking mode (this is the Instruct build; the chat page leaves out the
 empty think block for it).
 
+
+### Running Qwen3-Coder-Next in 4–6 GiB
+
+**Qwen3-Coder-Next**: 3B active of 80B, 42 GiB on disk, runs in 4–6 GiB from the internal SSD: **5.9 tok/s** in 6 GiB with 4-bit experts, **8.7 tok/s** with packed 3-bit experts (2026-12-25)
+
+Qwen3-Coder-Next (`qwen3_next`, feature `model-qwen3-coder-next`, `--features qcn` in the tools) is the coding model of the Qwen3-Next family. Every shape and tensor name is Qwen3-Next-80B-A3B's, so it converts with `tools/model_layer/qwen3_next/convert.py` (1,891 tensors, none missing or unexpected) and runs on the same code path. The one difference is the RoPE base: `rope_theta` 5e6 instead of 1e7. The feature turns on `model-qwen3-next-80b-a3b` and sets `ROPE_THETA` to 5e6, and `RsCtx::open` now compares the manifest's `config.rope_theta` with the build: the `qnext` build refuses this model with `ModelMismatch` ("weights have rope_theta 5000000, this binary expects 10000000") instead of decoding with the wrong positions. Requested in issue #1.
+
+Conversion: 42 GiB download (`mlx-community/Qwen3-Coder-Next-4bit`), 249 s on the internal SSD with every tensor read back; packed 3-bit experts one layer at a time (`--only N`), ~13 s a layer, 10.5 min, 31.5 GiB.
+
+*Setup: standard (M3 Pro 18 GB, other apps open), except: model on the internal SSD, `streammoe-serve` with one slot, n_ctx 4096, F32 KV, prompt checkpoint on, cross-layer guess with 4 read ahead, greedy (`temperature` 0), a fresh server per row with an empty hot tier, four prompts in order (a fact, a Python function, a bug fix, a Rust function with tests), one run each, 2026-12-25, main at `344ac65` plus the Coder-Next feature.* Decode tok/s per prompt (fact / fizzbuzz / bug fix / Rust):
+
+| Experts, cap | Hot tier | tok/s per prompt | Prompt speed | Hot-tier hits | Disk / token | Peak at open |
+| --- | --- | --- | --- | --- | --- | --- |
+| 4-bit, 4 GiB | 361 experts, 0.59 GiB | 5.35 / 4.91 / 4.80 / 5.15 | 9.7–13.9 tok/s | 35–51% | 495–583 MiB | 3.58 GiB |
+| 4-bit, 6 GiB | 1,575 experts, 2.60 GiB | 6.23 / 5.73 / 5.60 / 6.11 | 9.8–14.1 tok/s | 51–66% | 397–483 MiB | 5.60 GiB |
+| **Packed 3-bit, 6 GiB** | 2,171 experts, 2.78 GiB | **9.09 / 8.64 / 8.51 / 8.64** | 15.2–22.8 tok/s | 62–73% | 277–326 MiB | 5.57 GiB |
+
+- **Output is identical across caps**: with 4-bit experts all four answers at 6 GiB match the 4 GiB ones token for token.
+- **Packed 3-bit is ~50% faster** at 6 GiB (8.6–9.1 vs 5.6–6.2 tok/s) and processes prompts ~60% faster, for the reasons it helps Qwen3-Next: each read is 22% smaller and the same cap holds 38% more experts.
+- **3-bit answers differ in wording, not in correctness**: the fact answer is identical; fizzbuzz returns `"FizzBuzz"` instead of `"fizzbuzz"`; the bug fix finds the same bug and adds `sum(xs) / len(xs)`; the Rust function is the same, with a third test, and reaches the 400-token limit. The KL check against 4-bit (`tools/chat` `quality`) has not been run for this model yet.
+- **These are cold-start numbers.** Each server started with an empty hot tier and decoded under 600 tokens, so the hit rates (35–73%) are below what a longer session reaches; Qwen3-Next's hot tier settles near 80% at 6 GiB.
+- Faster than Qwen3-Next's 6 GiB rows above (4-bit 3.70–4.64, 3-bit 6.32 tok/s) because the model is on the internal SSD here, not the external one.
 
 ## Roadmap
 
