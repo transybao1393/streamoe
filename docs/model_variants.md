@@ -16,6 +16,7 @@ cargo build --features model-qwen3-6-35b-a3b   # smaller test target
 cargo build --features model-cogito-v2-671b    # DeepSeek-V3 architecture
 cargo build --features model-olmoe-1b-7b       # OLMoE, small all-full-attn MoE
 cargo build --features model-qwen3-next-80b-a3b  # Qwen3-Next, the qwen3_5_moe path
+cargo build --features model-qwen3-coder-next   # Qwen3-Coder-Next: Qwen3-Next with rope_theta 5e6
 ```
 
 The feature gates the shape constants in `src/riir/variants.rs`.
@@ -30,6 +31,7 @@ Selecting no feature, or more than one, is a build error.
 | Cogito-V2-Preview-671B | `model-cogito-v2-671b`  | DeepSeek-V3 architecture                      |
 | OLMoE-1B-7B-0125-Instruct-4bit | `model-olmoe-1b-7b` | `allenai/OLMoE-1B-7B-0125-Instruct` (MLX 4-bit) |
 | Qwen3-Next-80B-A3B-Instruct-4bit | `model-qwen3-next-80b-a3b` | `mlx-community/Qwen3-Next-80B-A3B-Instruct-4bit` (convert with `tools/model_layer/qwen3_next/`) |
+| Qwen3-Coder-Next-4bit | `model-qwen3-coder-next` | `mlx-community/Qwen3-Coder-Next-4bit` (the same converter; turns on `model-qwen3-next-80b-a3b` and sets `ROPE_THETA` to 5e6) |
 
 ### Shape table — Qwen variants
 

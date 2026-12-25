@@ -94,16 +94,19 @@ pub struct WeightFile {
 
 /// Shape facts read from the whole manifest at open, before a tensor
 /// filter drops anything.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ManifestProbe {
     /// Highest `model.layers.{N}` index, if any layer tensor exists.
     pub top_layer: Option<usize>,
     /// Element count of `model.layers.0.input_layernorm.weight`.
     pub hidden_dim: Option<usize>,
+    /// `config.rope_theta`, which every converter writes (older or
+    /// hand-made manifests may not).
+    pub rope_theta: Option<f32>,
 }
 
 impl ManifestProbe {
-    fn of(tensors: &HashMap<String, TensorInfo>) -> Self {
+    fn of(tensors: &HashMap<String, TensorInfo>, rope_theta: Option<f32>) -> Self {
         let top_layer = tensors
             .keys()
             .filter_map(|name| {
@@ -117,7 +120,7 @@ impl ManifestProbe {
         let hidden_dim = tensors
             .get("model.layers.0.input_layernorm.weight")
             .map(|info| info.shape.iter().product::<usize>());
-        Self { top_layer, hidden_dim }
+        Self { top_layer, hidden_dim, rope_theta }
     }
 }
 
@@ -308,8 +311,8 @@ impl WeightFile {
     ) -> Result<Self, WeightFileError> {
         let file = File::open(bin_path)?;
         let file_len = file.metadata()?.len() as usize;
-        let mut tensors = parse_manifest(manifest_path)?;
-        let probe = ManifestProbe::of(&tensors);
+        let (mut tensors, rope_theta) = parse_manifest_with_theta(manifest_path)?;
+        let probe = ManifestProbe::of(&tensors, rope_theta);
         // Bounds-check the whole manifest against the file first, so a
         // compacted layout is built from valid spans.
         check_bounds(&tensors, file_len as u64)?;
@@ -464,6 +467,15 @@ impl std::fmt::Debug for WeightFile {
 #[derive(Debug, Deserialize)]
 struct RawManifest {
     tensors: HashMap<String, RawTensor>,
+    #[serde(default)]
+    config: Option<RawConfig>,
+}
+
+/// The part of the manifest's `config` block the variant guard reads.
+#[derive(Debug, Deserialize)]
+struct RawConfig {
+    #[serde(default)]
+    rope_theta: Option<f64>,
 }
 
 /// Mirrors the per-tensor shape `extract_weights.py` emits. `bits`
@@ -479,6 +491,13 @@ struct RawTensor {
 }
 
 pub(crate) fn parse_manifest(path: &Path) -> Result<HashMap<String, TensorInfo>, WeightFileError> {
+    Ok(parse_manifest_with_theta(path)?.0)
+}
+
+/// [`parse_manifest`], plus `config.rope_theta` if the manifest has one.
+fn parse_manifest_with_theta(
+    path: &Path,
+) -> Result<(HashMap<String, TensorInfo>, Option<f32>), WeightFileError> {
     let bytes = std::fs::read(path)?;
     let raw: RawManifest = serde_json::from_slice(&bytes)?;
     let mut out = HashMap::with_capacity(raw.tensors.len());
@@ -500,7 +519,7 @@ pub(crate) fn parse_manifest(path: &Path) -> Result<HashMap<String, TensorInfo>,
             },
         );
     }
-    Ok(out)
+    Ok((out, raw.config.and_then(|c| c.rope_theta).map(|t| t as f32)))
 }
 
 #[cfg(test)]

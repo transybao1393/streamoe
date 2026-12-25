@@ -107,6 +107,13 @@ history of `.claude/memory/`, which is no longer tracked.
 
 ### Correctness
 
+- **A model with another RoPE base opened silently** (issue #1):
+  Qwen3-Coder-Next has Qwen3-Next's shapes but `rope_theta` 5e6, not
+  1e7, so the `qnext` build passed the layer-count and hidden-dim guard
+  and would have decoded with the wrong positions (no error, worse
+  output). `RsCtx::open` now compares the manifest's
+  `config.rope_theta` with `ROPE_THETA` and returns `ModelMismatch`;
+  Coder-Next has its own feature, `model-qwen3-coder-next`.
 - **`extract_weights.py` broke on Qwen3-MoE configs** (`7466141`): no
   linear-attn / shared-expert keys and no `rope_parameters`; now
   defaulted.

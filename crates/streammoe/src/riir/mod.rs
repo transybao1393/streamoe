@@ -714,7 +714,8 @@ fn probe_variant_match(wf: &WeightFile) -> Result<(), RsError> {
     // storage variant). Both are read from the whole manifest, before
     // a layer-range filter drops tensors.
     let probe = wf.probe();
-    check_variant_dims(probe.top_layer, probe.hidden_dim)
+    check_variant_dims(probe.top_layer, probe.hidden_dim)?;
+    check_rope_theta(probe.rope_theta)
 }
 
 /// Decision half of [`probe_variant_match`]: compare the manifest's
@@ -726,6 +727,27 @@ fn probe_variant_match(wf: &WeightFile) -> Result<(), RsError> {
 /// layer tensors at all. `hidden_dim` is the layer-0
 /// `input_layernorm.weight` length; `None` means that tensor was
 /// absent and the dim check is skipped.
+/// Compare the manifest's `config.rope_theta` with [`ROPE_THETA`].
+/// Models that share every shape but not the RoPE base (Qwen3-Next and
+/// Qwen3-Coder-Next) pass [`check_variant_dims`] and would otherwise
+/// decode with the wrong positions, which is not an error but quietly
+/// worse output. `None` (a manifest without it) skips the check.
+///
+/// [`ROPE_THETA`]: variants::ROPE_THETA
+fn check_rope_theta(found: Option<f32>) -> Result<(), RsError> {
+    let want = variants::ROPE_THETA;
+    match found {
+        Some(t) if (t - want).abs() > want * 1e-6 => Err(RsError::ModelMismatch {
+            expected: VARIANT.name,
+            detail: format!(
+                "weights have rope_theta {t}, this binary expects {want}. \
+                 Rebuild with the matching `--features model-…`."
+            ),
+        }),
+        _ => Ok(()),
+    }
+}
+
 fn check_variant_dims(top_layer: Option<usize>, hidden_dim: Option<usize>) -> Result<(), RsError> {
     let mismatch = |detail: String| RsError::ModelMismatch {
         expected: VARIANT.name,
@@ -4896,7 +4918,7 @@ pub enum RsError {
 
 #[cfg(test)]
 mod variant_guard_tests {
-    use super::{RsError, VARIANT, check_variant_dims};
+    use super::{RsError, VARIANT, check_rope_theta, check_variant_dims, variants::ROPE_THETA};
 
     /// The dims this binary was actually built for pass cleanly.
     #[test]
@@ -4938,5 +4960,16 @@ mod variant_guard_tests {
     #[test]
     fn absent_hidden_dim_tensor_skips_check() {
         assert!(check_variant_dims(Some(VARIANT.num_layers - 1), None).is_ok());
+    }
+
+    /// The build's own RoPE base passes; another one (Qwen3-Next's 1e7
+    /// under a Qwen3-Coder-Next build, or the reverse) is rejected; a
+    /// manifest without one is not checked.
+    #[test]
+    fn rope_theta_checked() {
+        assert!(check_rope_theta(Some(ROPE_THETA)).is_ok());
+        assert!(check_rope_theta(None).is_ok());
+        assert!(matches!(check_rope_theta(Some(ROPE_THETA * 2.0)), Err(RsError::ModelMismatch { .. })));
+        assert!(matches!(check_rope_theta(Some(ROPE_THETA / 2.0)), Err(RsError::ModelMismatch { .. })));
     }
 }

@@ -532,14 +532,23 @@ pub const BITS: usize = 4;
 
 /// RoPE base frequency. Per-variant: Qwen3 family uses 1e7 (much
 /// higher than the 1e4 default); DeepSeek-V3 / Cogito-V2 uses 1e4
-/// (the YaRN scaling layers on top of this base); OLMoE uses 1e4.
-#[cfg(any(
-    feature = "model-qwen3-5-a17b",
-    feature = "model-qwen3-6-35b-a3b",
-    feature = "model-qwen3-8-flash-next",
-    feature = "model-qwen3-next-80b-a3b",
+/// (the YaRN scaling layers on top of this base); OLMoE uses 1e4;
+/// Qwen3-Coder-Next uses 5e6. [`RsCtx::open`] checks it against the
+/// manifest's `config.rope_theta`.
+///
+/// [`RsCtx::open`]: crate::riir::RsCtx::open
+#[cfg(all(
+    any(
+        feature = "model-qwen3-5-a17b",
+        feature = "model-qwen3-6-35b-a3b",
+        feature = "model-qwen3-8-flash-next",
+        feature = "model-qwen3-next-80b-a3b",
+    ),
+    not(feature = "model-qwen3-coder-next"),
 ))]
 pub const ROPE_THETA: f32 = 10_000_000.0;
+#[cfg(feature = "model-qwen3-coder-next")]
+pub const ROPE_THETA: f32 = 5_000_000.0;
 #[cfg(any(feature = "model-cogito-v2-671b", feature = "model-olmoe-1b-7b"))]
 pub const ROPE_THETA: f32 = 10_000.0;
 
@@ -963,7 +972,7 @@ pub const VARIANT: Variant = Variant {
 /// M-RoPE.
 #[cfg(all(feature = "model-qwen3-next-80b-a3b", not(feature = "model-qwen3-next-tiny")))]
 pub const VARIANT: Variant = Variant {
-    name: "Qwen3-Next-80B-A3B-Instruct-4bit",
+    name: if cfg!(feature = "model-qwen3-coder-next") { "Qwen3-Coder-Next-4bit" } else { "Qwen3-Next-80B-A3B-Instruct-4bit" },
     hidden_dim: 2048,
     num_layers: 48,
     num_attn_heads: 16,
@@ -1345,7 +1354,8 @@ mod tests {
         assert_eq!((v.eos_token_1, v.eos_token_2), (151645, 151643));
         assert_eq!(v.expert_size_4bit(), 1_769_472);
         assert_eq!(GROUP_SIZE, 64);
-        assert_eq!(ROPE_THETA, 10_000_000.0);
+        let theta = if cfg!(feature = "model-qwen3-coder-next") { 5_000_000.0 } else { 10_000_000.0 };
+        assert_eq!(ROPE_THETA, theta);
         assert!(MROPE_SECTION.is_none());
         assert_eq!((0..v.num_layers).filter(|&i| v.layer_kind(i) == LayerKind::FullAttn).count(), 12);
     }
