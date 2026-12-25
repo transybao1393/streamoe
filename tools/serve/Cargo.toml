@@ -23,6 +23,9 @@ default = ["a3b"]
 a3b = ["streammoe/model-qwen3-6-35b-a3b"]
 a17b = ["streammoe/model-qwen3-5-a17b"]
 q38 = ["streammoe/model-qwen3-8-flash-next"]
+# Qwen4-35B-A3B: the Flash-Next path at the 35B-A3B size (group 64,
+# BF16 router); converted by tools/model_layer/qwen4/convert.py.
+q4 = ["q38", "streammoe/model-qwen4-35b-a3b"]
 qnext = ["streammoe/model-qwen3-next-80b-a3b"]
 # Qwen3-Coder-Next: the Qwen3-Next build with its RoPE base.
 qcn = ["qnext", "streammoe/model-qwen3-coder-next"]
