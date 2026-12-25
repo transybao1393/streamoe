@@ -68,32 +68,49 @@ and cap, comparisons with MLX and llama.cpp, quality of 3-bit experts):
 - Free disk: about 40 GiB for Qwen3.6-35B-A3B (the download plus the
   converted copy; the download can be deleted afterwards). The larger
   models are in [Other models](#other-models); an external SSD works.
-- [Rust](https://rustup.rs) 1.89 or newer.
-- Python 3 with NumPy and the Hugging Face CLI (`hf`), to convert a
-  model once.
+- Python 3 with NumPy, to download and convert a model once.
+- [Rust](https://rustup.rs) 1.89 or newer, only to build the server
+  yourself; releases from 0.2.0-beta.5 on have prebuilt servers.
 
 ## Install
 
 ```bash
 git clone https://github.com/transybao1393/streamoe && cd streamoe
-pip3 install numpy "huggingface_hub[cli]"
+pip3 install numpy
 scripts/check_test_host.sh        # CPU, RAM, free memory and disk on this Mac
 
-cargo install --path tools/serve --locked
+python3 -I tools/get_model.py a3b --bin
+~/.streammoe/a3b/bin/streammoe-serve --model ~/models/qwen3-6-35b-a3b --cap-gib 4
 ```
 
-This builds `streammoe-serve` for Qwen3.6-35B-A3B and puts it in
-`~/.cargo/bin` (on your `PATH` if you installed Rust with rustup).
+`tools/get_model.py` checks the free disk, downloads Qwen3.6-35B-A3B
+(19 GiB, every file checked against Hugging Face's SHA-256), converts
+it into `~/models/qwen3-6-35b-a3b` and deletes the download, keeping
+the tokenizer. `--bin` installs the prebuilt `streammoe-serve` for
+that model from the latest release. If you stop it, run it again: it
+continues where it stopped. Options: `--3bit` (packed 3-bit experts:
+faster, 13.1 GiB more disk), `--vision` (images on the chat page),
+`--dir` (another disk), `--dry-run` (show the plan), `--list` (the
+models).
+
+To build the server yourself instead of `--bin` (needs Rust):
+
+```bash
+cargo install --path tools/serve --locked     # into ~/.cargo/bin
+```
+
 Each build serves one model family; for the others see
 [Other models](#other-models).
 
 ## Get a model
 
-Download Qwen3.6-35B-A3B (19 GiB) and convert it. Conversion takes
-about 20 seconds and under 0.3 GiB of RAM:
+`tools/get_model.py` above does all of this. By hand: download
+Qwen3.6-35B-A3B (19 GiB) and convert it. Conversion takes about 20
+seconds and under 0.3 GiB of RAM:
 
 ```bash
 M=~/models/qwen3-6-35b-a3b
+pip3 install "huggingface_hub[cli]"
 hf download mlx-community/Qwen3.6-35B-A3B-4bit --local-dir $M/mlx-4bit
 
 python3 -I scripts/extract_weights.py --model $M/mlx-4bit --output $M/artifacts
@@ -217,7 +234,20 @@ question; attach a photo (after the optional image step); switch to
 ## Other models
 
 The larger models stream most of their experts from disk, so an
-external SSD works. Build the server for a model with its feature:
+external SSD works. `tools/get_model.py` sets up each of them in one
+command, with the feature name from the table below:
+
+```bash
+python3 -I tools/get_model.py qcn --3bit --bin            # download, convert, 3-bit, prebuilt server
+~/.streammoe/qcn/bin/streammoe-serve --model ~/models/qwen3-coder-next --cap-gib 6 --precision 3
+python3 -I tools/get_model.py qnext --dir "/Volumes/YourSSD/models/qwen3-next-80b-a3b"   # on an external SSD
+```
+
+The Qwen3-Next, Qwen4 and Flash-Next downloads are converted one
+shard at a time, so the peak disk is the converted model plus one
+shard. `--3bit` is available for `a3b`, `qcn` and `qnext`. The steps
+it runs are in the blocks below. To build the server for a model
+yourself, use its feature:
 
 ```bash
 cargo install --path tools/serve --locked --no-default-features --features qnext --root ~/.streammoe/qnext

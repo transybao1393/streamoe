@@ -6,6 +6,8 @@
 
 - **Qwen4-35B-A3B (experimental)**: feature `model-qwen4-35b-a3b`, `q4` in `tools/chat` and `tools/serve`, and a converter (`tools/model_layer/qwen4/convert.py`). It runs the Qwen3.8-Flash-Next code path with group-64 quantization and a BF16 router: 3.0–3.5 tok/s in 4–6 GiB on an 18 GB M3 Pro. Packed 3-bit experts are not supported for it yet.
 - A BF16 matvec for unquantized router weights, on both backends.
+- **`tools/get_model.py`: a model in one command.** `python3 -I tools/get_model.py qcn --3bit` checks the free disk, downloads the MLX build (resumable, every file's SHA-256 checked), converts it (one shard at a time where the converter allows, so peak disk is the model plus one shard), makes packed 3-bit experts one layer at a time and deletes the download, keeping the tokenizer. Rerunning continues where it stopped. No Hugging Face CLI needed.
+- **Prebuilt `streammoe-serve` for each model** on GitHub Releases (`streammoe-serve-<model>-macos-arm64.tar.gz` with a `.sha256`), built by `.github/workflows/release-binaries.yml` when a release is published. `tools/get_model.py --bin` installs the right one into `~/.streammoe/<model>/bin`; Rust is only needed to build it yourself.
 
 ## 0.2.0-beta.4 — 2026-12-25
 
