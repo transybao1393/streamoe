@@ -17,10 +17,13 @@
 //! logits = lm_head(rms_norm(h_last) · w_f)
 //! ```
 //!
-//! A MoE layer waits twice: once for the router logits (read back and
-//! routed on the host), once per batch of staged experts (the staging
-//! buffer holds [`staging_slots`] experts; a prefill chunk that routes
-//! to more runs in several batches). The Mamba conv / scan state and
+//! A MoE layer waits once, for the router logits (read back and routed
+//! on the host); the shared expert and the experts the hot tier holds
+//! (bound in place) then run on the GPU while the rest are read into
+//! the staging, and those run with the next layer's command buffer
+//! ([`NhEngine::moe_layer`]). The staging holds [`staging_slots`]
+//! experts; a prefill chunk that misses more waits once per extra
+//! batch. The Mamba conv / scan state and
 //! the attention K / V caches are the sequence state
 //! ([`NhEngine::state_save`], format `NHS1`).
 
@@ -29,7 +32,7 @@ use std::path::Path;
 use rayon::prelude::*;
 
 use super::config::{nh_config, NhConfig, NhLayer};
-use super::engine_exec::{retag, run_steps, FBuf, FamOp, NhExec, Step};
+use super::engine_exec::{retag, run_steps, run_steps_nowait, ExpertSrc, FBuf, FamOp, NhExec, Step};
 use crate::riir::backend::buftype::Buf;
 use crate::riir::backend::{BufId, BufferPool, GraphError, Op, WeightRef};
 use crate::riir::io::embedding::embed_lookup;
@@ -82,6 +85,20 @@ pub fn staging_slots() -> usize {
     let c = nh_config();
     let want = std::env::var("STREAMMOE_NH_STAGING_EXPERTS").ok().and_then(|v| v.parse().ok()).unwrap_or(32);
     want.clamp(c.top_k, c.num_experts)
+}
+
+/// `STREAMMOE_NH_STAGE_SPLIT=1`: each MoE layer's experts run in their
+/// own waited command buffer (`nh.moe.experts`), so
+/// `STREAMMOE_GPU_TIMING` shows their GPU time apart from the next
+/// layer's. Instrumentation only: the extra wait slows decode.
+fn stage_split() -> bool {
+    static S: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *S.get_or_init(|| std::env::var("STREAMMOE_NH_STAGE_SPLIT").is_ok_and(|v| v == "1"))
+}
+
+/// Host mark on the `STREAMMOE_GPU_TIMING` timeline (no-op when off).
+fn tmark(label: &str) {
+    crate::riir::backend::gpu::gpu_timing::mark(label);
 }
 
 // --- Weights ---------------------------------------------------------------
@@ -502,7 +519,9 @@ impl<B: NhExec> NhEngine<B> {
         }
         let r = run_steps(b, &self.fam, steps, label);
         steps.clear();
-        r.map_err(Into::into)
+        r?;
+        // Everything committed earlier has completed: drain the list.
+        b.wait_pending(0).map_err(Into::into)
     }
 
     /// `tokens` in chunks of [`Self::prefill_chunk`]; the last token's
@@ -561,6 +580,10 @@ impl<B: NhExec> NhEngine<B> {
         if self.pos + n > self.n_ctx {
             return Err(NhEngineError::Other(format!("context full ({} tokens)", self.n_ctx)));
         }
+        tmark("nh.pass");
+        // The last pass ended waiting on the queue: no GPU work reads a
+        // hot slot bound before this point.
+        experts.begin_epoch();
         let c = self.cfg.clone();
         let (nt, hd) = (n as u32, c.hidden);
         let mut emb = vec![0.0f32; n * hd];
@@ -703,8 +726,15 @@ impl<B: NhExec> NhEngine<B> {
         steps.push(Step::F(FamOp::Add { dst: bu.h, src: bu.block, n: nt * c.hidden as u32 }));
     }
 
-    /// The MoE block of layer `l` on `n` rows of `normed` into `h`
-    /// (the steps queued so far run with the router).
+    /// The MoE block of layer `l` on `n` rows of `normed` into `h`.
+    ///
+    /// One wait per layer: the router logits (the steps queued so far
+    /// run with the router). Then, not waited, the shared expert, the
+    /// rows gathered and the experts the hot tier holds (bound in place
+    /// on Metal) run while the other experts are read into the staging;
+    /// those, the scatter-add and the residual stay queued and run with
+    /// the next layer's command buffer. A chunk that misses more experts
+    /// than the staging holds waits once more per extra batch.
     fn moe_layer(
         &mut self,
         b: &mut B,
@@ -715,14 +745,11 @@ impl<B: NhExec> NhEngine<B> {
         steps: &mut Vec<Step>,
     ) -> Result<()> {
         let c = self.cfg.clone();
-        let (h, mi, k, ne) = (c.hidden, c.moe_intermediate, c.top_k, c.num_experts);
+        let (h, k, ne, si) = (c.hidden, c.top_k, c.num_experts, c.shared_intermediate);
         let nt = n as u32;
         let Mixer::Moe(m) = &self.w.layers[l].mixer else { unreachable!("layer {l} is MoE") };
         let bu = &self.bufs;
         steps.push(matvec("nh.moe.router", m.router, bu.normed, bu.router, h, ne, nt));
-        steps.push(matvec("nh.moe.shared_up", m.up, bu.normed, bu.s_up, h, c.shared_intermediate, nt));
-        steps.push(Step::F(FamOp::Relu2 { v: bu.s_up, n: nt * c.shared_intermediate as u32 }));
-        steps.push(matvec("nh.moe.shared_down", m.down, bu.s_up, bu.s_down, c.shared_intermediate, h, nt));
         steps.push(Step::G(Op::ZeroBuffer { label: "nh.moe.out_sum_zero", buf: t(bu.out_sum), n_bytes: nt * h as u32 * 4 }));
         self.flush(b, steps, "nh.moe.router")?;
         let logits = download(b, self.bufs.router, n * ne)?;
@@ -735,84 +762,123 @@ impl<B: NhExec> NhEngine<B> {
             experts.record_pick(l, bk.expert_ids[bi] as usize, bk.offsets[bi + 1] - bk.offsets[bi]);
         }
         let kind = if n > 1 { ReadKind::Prefill } else { ReadKind::Demand };
+        // Each bucket's weights: a hot-tier slot bound in place (looked
+        // up before any read below can admit over it; the lookup pins
+        // the slot for this pass), else a staging slot.
+        let mut hot_at: Vec<Option<(u32, u64)>> = vec![None; nb];
+        let hot = if B::BINDS_EXT { experts.hot_tier() } else { None };
+        if let Some(hot) = hot {
+            for (bi, at) in hot_at.iter_mut().enumerate() {
+                if let Some((buf, off)) = hot.lookup(l, bk.expert_ids[bi] as usize) {
+                    *at = Some((b.fam_ext(&self.fam, buf), off));
+                    if kind == ReadKind::Prefill {
+                        experts.counters().record_prefill_hot(l, 1);
+                    }
+                }
+            }
+        }
+        let rows = bk.offsets[nb];
+        upload(b, self.bufs.b_tok, &bk.token_idx[..rows as usize])?;
+        upload(b, self.bufs.b_wts, &bk.weights[..rows as usize])?;
+        let Mixer::Moe(m) = &self.w.layers[l].mixer else { unreachable!() };
+        let bu = &self.bufs;
+        steps.push(matvec("nh.moe.shared_up", m.up, bu.normed, bu.s_up, h, si, nt));
+        steps.push(Step::F(FamOp::Relu2 { v: bu.s_up, off: 0, n: nt * si as u32 }));
+        steps.push(matvec("nh.moe.shared_down", m.down, bu.s_up, bu.s_down, si, h, nt));
+        steps.push(Step::F(FamOp::GatherRows { src: bu.normed, idx: bu.b_tok, dst: bu.b_in, width: h as u32, n_rows: rows }));
+        for (bi, at) in hot_at.iter().enumerate() {
+            if let Some((x, off)) = *at {
+                self.expert_steps(&bk.offsets, bi, ExpertSrc::Ext(x), off, steps);
+            }
+        }
+        run_steps_nowait(b, &self.fam, steps, "nh.moe.early")?;
+        steps.clear();
         let es = self.expert_size;
-        let lay = self.layout;
-        let (up, down) = (lay.offsets(0), lay.offsets(1));
-        let mut b0 = 0;
-        while b0 < nb {
-            let b1 = (b0 + self.slots).min(nb);
-            let ids: Vec<usize> = bk.expert_ids[b0..b1].iter().map(|&e| e as usize).collect();
-            // Every pass that read the staging has completed (flushes wait).
+        let misses: Vec<usize> = (0..nb).filter(|&bi| hot_at[bi].is_none()).collect();
+        for (i, batch) in misses.chunks(self.slots).enumerate() {
+            if i > 0 {
+                // The previous batch reads the staging.
+                self.flush(b, steps, "nh.moe.experts")?;
+            }
+            let ids: Vec<usize> = batch.iter().map(|&bi| bk.expert_ids[bi] as usize).collect();
             let staging = self.bufs.staging;
+            tmark("io_start");
             let read = b
                 .pool_mut()
                 .with_bytes_mut(staging, |s: &mut [u8]| -> std::result::Result<(), ExpertIoError> {
                     io_pool.install(|| {
-                        s[..ids.len() * es]
-                            .par_chunks_mut(es)
-                            .zip(ids.par_iter())
-                            .try_for_each(|(dst, &e)| experts.read_expert_as(kind, l, e, dst))
+                        s[..ids.len() * es].par_chunks_mut(es).zip(ids.par_iter()).try_for_each(|(dst, &e)| {
+                            if hot.is_some() {
+                                // Looked up above: a miss.
+                                experts.read_expert_disk_as(kind, l, e, dst)
+                            } else {
+                                experts.read_expert_as(kind, l, e, dst)
+                            }
+                        })
                     })
                 })
                 .map_err(|e| NhEngineError::Other(format!("staging: {e}")))?;
             read?;
-            let (r0, r1) = (bk.offsets[b0] as usize, bk.offsets[b1] as usize);
-            let rows = (r1 - r0) as u32;
-            upload(b, self.bufs.b_tok, &bk.token_idx[r0..r1])?;
-            upload(b, self.bufs.b_wts, &bk.weights[r0..r1])?;
-            let bu = &self.bufs;
-            steps.push(Step::F(FamOp::GatherRows { src: bu.normed, idx: bu.b_tok, dst: bu.b_in, width: h as u32, n_rows: rows }));
-            for (slot, bi) in (b0..b1).enumerate() {
-                let (a0, a1) = (bk.offsets[bi] as usize - r0, bk.offsets[bi + 1] as usize - r0);
-                let base = (slot * es) as u64;
-                steps.push(Step::F(FamOp::ExpertMatvec {
-                    base: bu.staging,
-                    w_off: base + up.0 as u64,
-                    s_off: base + up.1 as u64,
-                    b_off: base + up.2 as u64,
-                    input: bu.b_in,
-                    input_off: (a0 * h * 4) as u64,
-                    output: bu.b_mid,
-                    output_off: (a0 * mi * 4) as u64,
-                    in_dim: h as u32,
-                    out_dim: mi as u32,
-                    n_tokens: (a1 - a0) as u32,
-                }));
+            tmark("io_end");
+            let staging = ExpertSrc::Pool(self.bufs.staging);
+            for (slot, &bi) in batch.iter().enumerate() {
+                self.expert_steps(&bk.offsets, bi, staging, (slot * es) as u64, steps);
             }
-            steps.push(Step::F(FamOp::Relu2 { v: bu.b_mid, n: rows * mi as u32 }));
-            for (slot, bi) in (b0..b1).enumerate() {
-                let (a0, a1) = (bk.offsets[bi] as usize - r0, bk.offsets[bi + 1] as usize - r0);
-                let base = (slot * es) as u64;
-                steps.push(Step::F(FamOp::ExpertMatvec {
-                    base: bu.staging,
-                    w_off: base + down.0 as u64,
-                    s_off: base + down.1 as u64,
-                    b_off: base + down.2 as u64,
-                    input: bu.b_mid,
-                    input_off: (a0 * mi * 4) as u64,
-                    output: bu.b_out,
-                    output_off: (a0 * h * 4) as u64,
-                    in_dim: mi as u32,
-                    out_dim: h as u32,
-                    n_tokens: (a1 - a0) as u32,
-                }));
-            }
-            steps.push(Step::F(FamOp::ScatterAdd {
-                src: bu.b_out,
-                idx: bu.b_tok,
-                wts: bu.b_wts,
-                dst: bu.out_sum,
-                width: h as u32,
-                n_rows: rows,
-            }));
-            self.flush(b, steps, "nh.moe.experts")?;
-            b0 = b1;
         }
         let bu = &self.bufs;
         let nh = nt * h as u32;
+        steps.push(Step::F(FamOp::ScatterAdd {
+            src: bu.b_out,
+            idx: bu.b_tok,
+            wts: bu.b_wts,
+            dst: bu.out_sum,
+            width: h as u32,
+            n_rows: rows,
+        }));
         steps.push(Step::F(FamOp::Add { dst: bu.out_sum, src: bu.s_down, n: nh }));
         steps.push(Step::F(FamOp::Add { dst: bu.h, src: bu.out_sum, n: nh }));
+        if stage_split() {
+            self.flush(b, steps, "nh.moe.experts")?;
+        }
         Ok(())
+    }
+
+    /// `down(relu²(up(rows)))` of bucket `bi` (rows `offsets[bi] ..
+    /// offsets[bi + 1]` of `b_in` into `b_out`), its weights at byte
+    /// `base` of `src`.
+    fn expert_steps(&self, offsets: &[u32], bi: usize, src: ExpertSrc, base: u64, steps: &mut Vec<Step>) {
+        let (h, mi) = (self.cfg.hidden, self.cfg.moe_intermediate);
+        let (up, down) = (self.layout.offsets(0), self.layout.offsets(1));
+        let bu = &self.bufs;
+        let (a0, a1) = (offsets[bi] as usize, offsets[bi + 1] as usize);
+        let rows = (a1 - a0) as u32;
+        steps.push(Step::F(FamOp::ExpertMatvec {
+            base: src,
+            w_off: base + up.0 as u64,
+            s_off: base + up.1 as u64,
+            b_off: base + up.2 as u64,
+            input: bu.b_in,
+            input_off: (a0 * h * 4) as u64,
+            output: bu.b_mid,
+            output_off: (a0 * mi * 4) as u64,
+            in_dim: h as u32,
+            out_dim: mi as u32,
+            n_tokens: rows,
+        }));
+        steps.push(Step::F(FamOp::Relu2 { v: bu.b_mid, off: (a0 * mi) as u32, n: rows * mi as u32 }));
+        steps.push(Step::F(FamOp::ExpertMatvec {
+            base: src,
+            w_off: base + down.0 as u64,
+            s_off: base + down.1 as u64,
+            b_off: base + down.2 as u64,
+            input: bu.b_mid,
+            input_off: (a0 * mi * 4) as u64,
+            output: bu.b_out,
+            output_off: (a0 * h * 4) as u64,
+            in_dim: mi as u32,
+            out_dim: h as u32,
+            n_tokens: rows,
+        }));
     }
 
     // --- Snapshots -----------------------------------------------------------

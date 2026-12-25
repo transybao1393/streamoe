@@ -215,9 +215,9 @@ fn seq_rm_only_whole_sequence() {
     assert!(rel_err(&logits, &g.rows[g.ids.len() - 1]) <= TOL);
 }
 
-/// A hot tier only changes where an expert's bytes come from: with and
-/// without one the logits are identical over the 40-token prompt and
-/// its decode tokens.
+/// A hot tier only changes where an expert's bytes come from (a hot
+/// expert is bound in place, not copied): with and without one the
+/// logits are identical over the 40-token prompt and its decode tokens.
 #[test]
 fn hot_tier_does_not_change_logits() {
     let Some(dir) = tiny_dir() else {
@@ -239,6 +239,12 @@ fn hot_tier_does_not_change_logits() {
         for (k, &t) in g.decode.iter().enumerate() {
             ctx.eval_token(t, g.ids.len() + k, 0, &mut l).unwrap();
             rows.push(l.clone());
+        }
+        if hot > 0 {
+            // The decode tokens hit (bound in place on Metal).
+            let hits = ctx.expert_io_stats().hot.map_or(0, |h| h.hits);
+            eprintln!("[nemotron_h_engine] hot tier {hot} B: {hits} hits");
+            assert!(hits > 0, "the hot tier was never hit");
         }
         match &base {
             None => base = Some(rows),

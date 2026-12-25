@@ -17,7 +17,9 @@
 //!   expert staging buffer, not the weight file
 //!   ([`FamOp::ExpertMatvec`]), and the weighted scatter-add back to
 //!   the token rows ([`FamOp::ScatterAdd`]; one thread per column
-//!   walks the rows in order, so the sum order is fixed). The graph's
+//!   walks the rows in order, so the sum order is fixed). An expert's
+//!   weights are bound where they are ([`ExpertSrc`]): the staging, or
+//!   in place in a hot-tier slot on Metal ([`NhExec::fam_ext`]). The graph's
 //!   `MoeBatchedPermuteFuse` is SwiGLU-only and its gather-id GEMM has
 //!   top-8 / top-10 instances only.
 //!
@@ -77,8 +79,8 @@ pub enum FamOp {
     /// `dim` (groups of `group`); `z` row `t` at `z[t · z_stride ..]`;
     /// `w` BF16 `[dim]`.
     GatedNorm { y: FBuf, z: FBuf, z_stride: u32, w_off: u64, out: FBuf, dim: u32, group: u32, n_tokens: u32, eps: f32 },
-    /// `v = max(v, 0)²`, `n` values.
-    Relu2 { v: FBuf, n: u32 },
+    /// `v = max(v, 0)²`, `n` values from value `off`.
+    Relu2 { v: FBuf, off: u32, n: u32 },
     /// `dst[i] += src[i]`, `n` values.
     Add { dst: FBuf, src: FBuf, n: u32 },
     /// `dst[r, :] = src[idx[r], :]`, `n_rows` rows of `width` (`idx` i32).
@@ -88,10 +90,10 @@ pub enum FamOp {
     ScatterAdd { src: FBuf, idx: FBuf, wts: FBuf, dst: FBuf, width: u32, n_rows: u32 },
     /// A 4-bit (group [`GROUP_SIZE`]) matvec over `n_tokens` rows whose
     /// packed weights / scales / biases are at byte offsets of `base`
-    /// (the expert staging); input / output byte offsets as
-    /// `Op::MatvecNTokens`.
+    /// (the expert staging, or a hot-tier buffer); input / output byte
+    /// offsets as `Op::MatvecNTokens`.
     ExpertMatvec {
-        base: FBuf,
+        base: ExpertSrc,
         w_off: u64,
         s_off: u64,
         b_off: u64,
@@ -103,6 +105,16 @@ pub enum FamOp {
         out_dim: u32,
         n_tokens: u32,
     },
+}
+
+/// The buffer an [`FamOp::ExpertMatvec`] reads its weights from.
+#[derive(Debug, Clone, Copy)]
+pub enum ExpertSrc {
+    /// A pool buffer (the expert staging).
+    Pool(FBuf),
+    /// Entry `i` of the family's table of outside buffers
+    /// ([`NhExec::fam_ext`]): a hot-tier chunk, bound in place.
+    Ext(u32),
 }
 
 /// One entry of a pass.
@@ -118,6 +130,13 @@ pub trait NhExec: Backend<Error = GraphError> {
     type Fam;
     fn fam_new(&self) -> Result<Self::Fam, String>;
     fn encode_fam(&self, fam: &Self::Fam, op: &FamOp, ctx: &mut Self::EncodeCtx);
+    /// Whether [`Self::fam_ext`] binds hot-tier buffers in place (Metal);
+    /// the CPU backend copies hot experts into the staging instead.
+    const BINDS_EXT: bool;
+    /// The [`ExpertSrc::Ext`] index of `buf` (a hot-tier chunk), added
+    /// to the family's table on first use. Only called when
+    /// [`Self::BINDS_EXT`].
+    fn fam_ext(&self, fam: &Self::Fam, buf: &metal::Buffer) -> u32;
 }
 
 /// Encode `steps` into one command buffer and wait for it.
@@ -130,6 +149,20 @@ pub fn run_steps<B: NhExec>(b: &B, fam: &B::Fam, steps: &[Step], label: &'static
         }
     }
     b.submit_and_wait(ctx, label)
+}
+
+/// [`run_steps`] without waiting: committed behind every earlier
+/// command buffer (Metal; [`Backend::wait_pending`] waits), run inline
+/// on the CPU backend.
+pub fn run_steps_nowait<B: NhExec>(b: &B, fam: &B::Fam, steps: &[Step], label: &'static str) -> Result<(), GraphError> {
+    let mut ctx = b.begin_encoding();
+    for s in steps {
+        match s {
+            Step::G(op) => b.encode_op(op, &mut ctx),
+            Step::F(f) => b.encode_fam(fam, f, &mut ctx),
+        }
+    }
+    b.submit_nowait(ctx, label)
 }
 
 // --- Metal -------------------------------------------------------------
@@ -340,6 +373,9 @@ pub struct NhKernels {
     add: ComputePipelineState,
     gather_rows: ComputePipelineState,
     scatter_add: ComputePipelineState,
+    /// Outside buffers [`ExpertSrc::Ext`] indexes (hot-tier chunks: a
+    /// handful, fixed for the tier's life).
+    ext: RefCell<Vec<metal::Buffer>>,
 }
 
 fn grid1(n: u32, tg: u32) -> (MTLSize, MTLSize) {
@@ -371,6 +407,7 @@ impl NhKernels {
             add: p("nh_add")?,
             gather_rows: p("nh_gather_rows")?,
             scatter_add: p("nh_scatter_add")?,
+            ext: RefCell::new(Vec::new()),
         })
     }
 
@@ -478,14 +515,14 @@ impl NhKernels {
         enc.end_encoding();
     }
 
-    fn encode_flat(&self, cmd: &CommandBufferRef, pso: &ComputePipelineState, bufs: &[&BufferRef], n: u32) {
+    fn encode_flat(&self, cmd: &CommandBufferRef, pso: &ComputePipelineState, bufs: &[(&BufferRef, u64)], n: u32) {
         if n == 0 {
             return;
         }
         let enc = cmd.new_compute_command_encoder();
         enc.set_compute_pipeline_state(pso);
-        for (i, b) in bufs.iter().enumerate() {
-            enc.set_buffer(i as u64, Some(b), 0);
+        for (i, &(b, off)) in bufs.iter().enumerate() {
+            enc.set_buffer(i as u64, Some(b), off as NSUInteger);
         }
         set_u32(enc, bufs.len() as u64, n);
         let (g, t) = grid1(n, 256);
@@ -493,12 +530,13 @@ impl NhKernels {
         enc.end_encoding();
     }
 
-    pub fn encode_relu2(&self, cmd: &CommandBufferRef, v: &BufferRef, n: u32) {
-        self.encode_flat(cmd, &self.relu2, &[v], n);
+    /// ReLU² of `n` values from value `off` of `v`.
+    pub fn encode_relu2(&self, cmd: &CommandBufferRef, v: &BufferRef, off: u32, n: u32) {
+        self.encode_flat(cmd, &self.relu2, &[(v, off as u64 * 4)], n);
     }
 
     pub fn encode_add(&self, cmd: &CommandBufferRef, dst: &BufferRef, src: &BufferRef, n: u32) {
-        self.encode_flat(cmd, &self.add, &[dst, src], n);
+        self.encode_flat(cmd, &self.add, &[(dst, 0), (src, 0)], n);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -562,6 +600,20 @@ impl NhExec for MetalBackend {
         NhKernels::new(self.metal().device())
     }
 
+    const BINDS_EXT: bool = true;
+
+    fn fam_ext(&self, k: &NhKernels, buf: &metal::Buffer) -> u32 {
+        let mut ext = k.ext.borrow_mut();
+        let i = match ext.iter().position(|b| std::ptr::eq::<BufferRef>(&**b, &**buf)) {
+            Some(i) => i,
+            None => {
+                ext.push(buf.to_owned());
+                ext.len() - 1
+            }
+        };
+        i as u32
+    }
+
     fn encode_fam(&self, k: &NhKernels, op: &FamOp, ctx: &mut Self::EncodeCtx) {
         let cmd = ctx.cmdbuf();
         let pool = self.pool();
@@ -599,7 +651,7 @@ impl NhExec for MetalBackend {
             FamOp::GatedNorm { y, z, z_stride, w_off, out, dim, group, n_tokens, eps } => {
                 k.encode_gated_norm(cmd, h(y), h(z), z_stride, wbuf, w_off, h(out), dim, group, n_tokens, eps)
             }
-            FamOp::Relu2 { v, n } => k.encode_relu2(cmd, h(v), n),
+            FamOp::Relu2 { v, off, n } => k.encode_relu2(cmd, h(v), off, n),
             FamOp::Add { dst, src, n } => k.encode_add(cmd, h(dst), h(src), n),
             FamOp::GatherRows { src, idx, dst, width, n_rows } => {
                 k.encode_gather_rows(cmd, h(src), h(idx), h(dst), width, n_rows)
@@ -608,10 +660,15 @@ impl NhExec for MetalBackend {
                 k.encode_scatter_add(cmd, h(src), h(idx), h(wts), h(dst), width, n_rows)
             }
             FamOp::ExpertMatvec { base, w_off, s_off, b_off, input, input_off, output, output_off, in_dim, out_dim, n_tokens } => {
+                let ext = k.ext.borrow();
+                let wb: &metal::Buffer = match base {
+                    ExpertSrc::Pool(id) => pool.handle(id),
+                    ExpertSrc::Ext(i) => &ext[i as usize],
+                };
                 encode_matvec_n_tokens(
                     cmd,
                     self.matvec_pipes(),
-                    pool.handle(base),
+                    wb,
                     w_off,
                     s_off,
                     b_off,
@@ -682,6 +739,12 @@ impl NhExec for CpuBackend {
         Ok(())
     }
 
+    const BINDS_EXT: bool = false;
+
+    fn fam_ext(&self, _fam: &(), _buf: &metal::Buffer) -> u32 {
+        unreachable!("the CPU backend copies hot experts into the staging")
+    }
+
     fn encode_fam(&self, _fam: &(), op: &FamOp, _ctx: &mut ()) {
         let pool = self.pool();
         match *op {
@@ -729,9 +792,9 @@ impl NhExec for CpuBackend {
                 let mut ov = f32s_mut(pool.handle(out));
                 mamba::gated_norm(&yv, &zv, z_stride as usize, &w, &mut ov, dim as usize, group as usize, n_tokens as usize, eps);
             }
-            FamOp::Relu2 { v, n } => {
+            FamOp::Relu2 { v, off, n } => {
                 let mut vv = f32s_mut(pool.handle(v));
-                for x in vv[..n as usize].iter_mut() {
+                for x in vv[off as usize..(off + n) as usize].iter_mut() {
                     let r = x.max(0.0);
                     *x = r * r;
                 }
@@ -766,6 +829,7 @@ impl NhExec for CpuBackend {
             }
             FamOp::ExpertMatvec { base, w_off, s_off, b_off, input, input_off, output, output_off, in_dim, out_dim, n_tokens } => {
                 let (id, od, n) = (in_dim as usize, out_dim as usize, n_tokens as usize);
+                let ExpertSrc::Pool(base) = base else { unreachable!("the CPU backend binds the staging only") };
                 let bytes = pool.handle(base).borrow();
                 let xv = f32s(pool.handle(input));
                 let mut ov = f32s_mut(pool.handle(output));
