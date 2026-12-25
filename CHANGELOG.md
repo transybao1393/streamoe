@@ -6,6 +6,7 @@
 
 - **Qwen4-35B-A3B (experimental)**: feature `model-qwen4-35b-a3b`, `q4` in `tools/chat` and `tools/serve`, and a converter (`tools/model_layer/qwen4/convert.py`). It runs the Qwen3.8-Flash-Next code path with group-64 quantization and a BF16 router: 4.9–6.6 tok/s in 4–6 GiB on an 18 GB M3 Pro. Packed 3-bit experts are not supported for it yet.
 - A BF16 matvec for unquantized router weights, on both backends.
+- **NVIDIA-Nemotron-3-Nano-30B-A3B (experimental)**: Nemotron-H (`nemotron_h`), NVIDIA's hybrid of Mamba-2, MoE and attention layers. Feature `model-nemotron-h-30b-a3b`, `nh` in `tools/chat`, `tools/serve` and `tools/get_model.py`, and a converter, an MLX reference and a tiny test model in `tools/model_layer/nemotron_h/`. Its own engine in `model_layer/nemotron_h/` adds the Mamba-2 conv and scan, the gated group norm, ReLU² experts and the sigmoid router with a correction bias, on Metal and on the CPU backend. On the tiny model it matches MLX within 3.2e-6 (relative), prefill and decode, with state save / load and checkpoints. The real model has not been run yet, so its speed is not measured. Packed 3-bit experts, several requests at once and expert prefetch are not supported for it yet.
 
 ### Changed
 

@@ -18,6 +18,7 @@ cargo build --features model-olmoe-1b-7b       # OLMoE, small all-full-attn MoE
 cargo build --features model-qwen3-next-80b-a3b  # Qwen3-Next, the qwen3_5_moe path
 cargo build --features model-qwen3-coder-next   # Qwen3-Coder-Next: Qwen3-Next with rope_theta 5e6
 cargo build --features model-qwen4-35b-a3b      # Qwen4-35B-A3B: the Flash-Next path, group 64, BF16 router
+cargo build --features model-nemotron-h-30b-a3b # Nemotron-H 30B-A3B: Mamba-2 / MoE / attention, its own engine
 ```
 
 The feature gates the shape constants in `src/riir/variants.rs`.
@@ -34,6 +35,7 @@ Selecting no feature, or more than one, is a build error.
 | Qwen3-Next-80B-A3B-Instruct-4bit | `model-qwen3-next-80b-a3b` | `mlx-community/Qwen3-Next-80B-A3B-Instruct-4bit` (convert with `tools/model_layer/qwen3_next/`) |
 | Qwen3-Coder-Next-4bit | `model-qwen3-coder-next` | `mlx-community/Qwen3-Coder-Next-4bit` (the same converter; turns on `model-qwen3-next-80b-a3b` and sets `ROPE_THETA` to 5e6) |
 | Qwen4-35B-A3B-4bit | `model-qwen4-35b-a3b` | `mlx-community/Qwen4-35B-A3B-4bit` (`tools/model_layer/qwen4/convert.py`; turns on `model-qwen3-8-flash-next`) |
+| NVIDIA-Nemotron-3-Nano-30B-A3B-4bit (experimental) | `model-nemotron-h-30b-a3b` | `mlx-community/NVIDIA-Nemotron-3-Nano-30B-A3B-4bit` (`tools/model_layer/nemotron_h/convert.py`); `model-nemotron-h-tiny` is the test build |
 
 ### Shape table — Qwen variants
 
@@ -92,6 +94,46 @@ layout against a pure-torch port of the transformers model
 
 Converted size: `model_weights.bin` 1.26 GiB, experts 48 × 512 ×
 1,769,472 B = 40.5 GiB (the same 1.77 MB expert as the 35B-A3B).
+
+### Nemotron-H (NVIDIA-Nemotron-3-Nano-30B-A3B)
+
+`nemotron_h` is NVIDIA's hybrid stack, a separate family with its own
+engine in `src/riir/model_layer/nemotron_h/` (`NhEngine`; `RsCtx`
+routes every eval and state op to it, like Qwen3.8-Flash-Next). Stage 1
+is the 30B-A3B layout, which Nemotron-3-Nano, Nemotron-Cascade and
+Nemotron 3.5 Lightning-30B-A3B share; the latent-MoE Super / Ultra
+(stage 2) go in the same folder. Reference: mlx-lm 0.32.2
+`models/nemotron_h.py` and `models/ssm.py`.
+
+Each of the 52 layers is `x + mixer(rms_norm(x))` (eps 1e-5), its kind
+from `hybrid_override_pattern` (`LAYER_PATTERN` in `variants.rs`):
+
+| Kind | Layers | Mixer |
+| --- | --- | --- |
+| `M` Mamba-2 | 23 | `in_proj` → `[z (4096) \| xBC (6144) \| dt (64)]`; depthwise causal conv (4 taps, bias) + SiLU; selective scan, 64 heads × 64, 8 groups of B / C, state 128, `dt = softplus(dt + dt_bias)`, `dA = exp(-exp(A_log) · dt)`, `+ D · x`; gated norm `rms_norm_groups(silu(z) · y) · w` (8 groups of 512); `out_proj` |
+| `E` MoE | 23 | 128 experts top-6, each `fc2(relu²(fc1(x)))` (1856 wide, no gate projection); shared expert `down(relu²(up(x)))` (3712); BF16 router: `sigmoid(x · Wᵀ) + e_score_correction_bias` picks the experts, the plain sigmoids renormalized (`Σ + 1e-20`) × 2.5 weight them (one group) |
+| `*` attention | 6 | 32 query / 2 KV heads of 128, no RoPE (NoPE), no bias, no Q/K norm, no output gate, scale `128^-0.5` |
+
+Hidden 2688, vocab 131072 (`lm_head` untied), group-64 4-bit
+everywhere except the BF16 router and norms (the converter stores the
+conv weight `[C, 4]`, conv bias, A_log, D, dt_bias and the correction
+bias as F32). The experts are two blocks (`EXPERT_BLOCKS` = 2,
+`[fc1 w|s|b, fc2 w|s|b]`): 5,612,544 B; only the 23 `E` layers have
+`packed_experts/layer_XX.bin` files (XX the absolute layer index;
+`layer_has_experts` / `expert_layers_in`). Converted size:
+`model_weights.bin` 1.17 GiB, experts 23 × 128 × 5.61 MB = 15.4 GiB.
+
+The engine prefills token-parallel through every op except the conv
+and scan, which walk the chunk's tokens in order (the step form; MLX
+prefills with the chunked SSD form — the two agree within 3.2e-6 on
+the tiny model, and `mamba.rs` checks them against each other). Its
+sequence state is per Mamba layer the conv's last 3 inputs and the
+`[64, 64, 128]` scan state (2.1 MB a layer, 47.6 MiB for the 23) plus the 6
+attention layers' f32 K / V (12 KiB per token); `state_save` writes it
+as `NHS1`. A middle `memory_seq_rm` is refused (the scan state cannot
+be cut); checkpoints work. The `model-nemotron-h-tiny` build runs a
+tiny random model of the same design (`MEM*EM*E`, hidden 256, 16
+experts top-6) against MLX goldens (`tools/model_layer/nemotron_h/`).
 
 Cogito-V2-671B is a separate (DeepSeek-V3) architecture — MLA
 attention, not the qwen3_5_moe linear/full mix. Its shape lives in
