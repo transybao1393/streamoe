@@ -17,8 +17,23 @@
 //! only delay reads; they never change which bytes are read, so the
 //! math is unaffected.
 
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
+
+// Under `cfg(loom)` the atomics and the wait loop's spin/yield come
+// from loom, so its model checker can explore every interleaving
+// (`loom_tests`); normal builds use std.
+#[cfg(loom)]
+use loom::{
+    hint::spin_loop,
+    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
+    thread::yield_now,
+};
+#[cfg(not(loom))]
+use std::{
+    hint::spin_loop,
+    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
+    thread::yield_now,
+};
 
 /// Burst the rate limiter lets through without delay, as time at the
 /// configured rate.
@@ -83,9 +98,9 @@ impl IoGate {
             }
             if spins < SPINS_BEFORE_YIELD {
                 spins += 1;
-                std::hint::spin_loop();
+                spin_loop();
             } else {
-                std::thread::yield_now();
+                yield_now();
             }
         }
     }
@@ -99,10 +114,29 @@ impl IoGate {
 /// GCRA step: with theoretical arrival time `tat`, a request at `now`
 /// costing `cost` (all ns) may start after `wait` ns; returns
 /// `(new_tat, wait)`. Up to `burst` ns of debt passes immediately.
+/// Saturating, so no input overflows (`proofs::gcra_is_total`).
 pub fn gcra(tat: u64, now: u64, cost: u64, burst: u64) -> (u64, u64) {
     let start = tat.max(now);
     let wait = start.saturating_sub(burst).saturating_sub(now);
-    (start + cost, wait)
+    (start.saturating_add(cost), wait)
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// No overflow, the wait never exceeds the debt beyond the burst,
+    /// nothing waits within the burst, and time never runs backwards.
+    #[kani::proof]
+    fn gcra_is_total() {
+        let (tat, now, cost, burst): (u64, u64, u64, u64) = (kani::any(), kani::any(), kani::any(), kani::any());
+        let (next, wait) = gcra(tat, now, cost, burst);
+        assert!(next >= tat.max(now));
+        assert!(wait <= tat.saturating_sub(now));
+        if tat <= now.saturating_add(burst) {
+            assert!(wait == 0);
+        }
+    }
 }
 
 /// Bytes/s limit. See the module docs.
@@ -128,7 +162,7 @@ impl RateLimiter {
 
     /// Time `bytes` take at the configured rate, in ns.
     pub fn cost_ns(&self, bytes: u64) -> u64 {
-        ((bytes as u128 * 1_000_000_000) / self.bytes_per_sec as u128) as u64
+        ((bytes as u128 * 1_000_000_000) / self.bytes_per_sec as u128).min(u64::MAX as u128) as u64
     }
 
     /// Reserve `bytes` at `now_ns` (since this limiter's origin);
@@ -193,7 +227,7 @@ impl IoLimits {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(loom)))]
 mod tests {
     use super::*;
     use std::sync::Arc;
@@ -273,5 +307,128 @@ mod tests {
         assert_eq!(l.gate().unwrap().in_flight(), 1);
         drop(p);
         assert_eq!(l.gate().unwrap().in_flight(), 0);
+    }
+}
+
+/// Model-checked with loom: every interleaving of 2–3 threads, up to
+/// loom's preemption bound. Run with
+/// `RUSTFLAGS="--cfg loom" cargo test --lib --release io_limit`
+/// (see docs/known-issues.md, "Tests and tooling").
+#[cfg(all(test, loom))]
+mod loom_tests {
+    use super::*;
+    use loom::cell::UnsafeCell;
+    use loom::sync::Arc;
+    use loom::thread;
+
+    /// Up to 3 preemptions per execution: enough to interleave every
+    /// CAS retry, small enough for the spin-then-yield waits.
+    fn model(f: impl Fn() + Sync + Send + 'static) {
+        let mut b = loom::model::Builder::new();
+        b.preemption_bound = Some(3);
+        b.check(f);
+    }
+
+    /// Limit 1 is a mutex: the permit's Acquire/Release must order the
+    /// holders' accesses, or loom reports a data race on the cell.
+    #[test]
+    fn gate_of_one_excludes_and_orders() {
+        model(|| {
+            let g = Arc::new(IoGate::new(1));
+            let cell = Arc::new(UnsafeCell::new(0u32));
+            let ts: Vec<_> = (0..2)
+                .map(|_| {
+                    let (g, cell) = (g.clone(), cell.clone());
+                    thread::spawn(move || {
+                        let _p = g.acquire();
+                        cell.with_mut(|v| unsafe { *v += 1 });
+                    })
+                })
+                .collect();
+            for t in ts {
+                t.join().unwrap();
+            }
+            assert_eq!(cell.with(|v| unsafe { *v }), 2);
+            assert_eq!(g.in_flight(), 0);
+        });
+    }
+
+    /// Three threads, limit 2: never more than 2 holders, no deadlock
+    /// (every thread finishes), every permit released.
+    #[test]
+    fn gate_never_exceeds_limit_and_releases_all() {
+        model(|| {
+            let g = Arc::new(IoGate::new(2));
+            let holders = Arc::new(AtomicUsize::new(0));
+            let ts: Vec<_> = (0..3)
+                .map(|_| {
+                    let (g, holders) = (g.clone(), holders.clone());
+                    thread::spawn(move || {
+                        let _p = g.acquire();
+                        let now = holders.fetch_add(1, Ordering::SeqCst) + 1;
+                        assert!(now <= 2, "{now} holders under a limit of 2");
+                        assert!(g.in_flight() <= 2);
+                        holders.fetch_sub(1, Ordering::SeqCst);
+                    })
+                })
+                .collect();
+            for t in ts {
+                t.join().unwrap();
+            }
+            assert_eq!(g.in_flight(), 0);
+        });
+    }
+
+    /// `try_acquire` never hands out more than the limit, even when
+    /// its CAS races.
+    #[test]
+    fn try_acquire_admits_at_most_limit() {
+        model(|| {
+            let g = Arc::new(IoGate::new(1));
+            let ts: Vec<_> = (0..2)
+                .map(|_| {
+                    let g = g.clone();
+                    thread::spawn(move || g.try_acquire().map(std::mem::forget).is_some())
+                })
+                .collect();
+            let got = ts.into_iter().map(|t| t.join().unwrap()).filter(|&ok| ok).count();
+            assert_eq!(got, 1);
+            assert_eq!(g.in_flight(), 1);
+        });
+    }
+
+    /// Concurrent reservations serialize: the final `tat` is the sum of
+    /// the costs (none lost), and with no burst each caller's wait is
+    /// the total cost of the callers ordered before it, so the waits
+    /// form one chain of prefix sums.
+    #[test]
+    fn reservations_are_never_lost() {
+        model(|| {
+            // 1 byte per ns; no burst, so a wait is the debt ahead of it.
+            let r = Arc::new(RateLimiter {
+                bytes_per_sec: 1_000_000_000,
+                burst_ns: 0,
+                origin: Instant::now(),
+                tat: AtomicU64::new(0),
+            });
+            let costs = [3u64, 5, 7];
+            let ts: Vec<_> = costs
+                .iter()
+                .map(|&c| {
+                    let r = r.clone();
+                    thread::spawn(move || (r.reserve_at(0, c).as_nanos() as u64, c))
+                })
+                .collect();
+            let mut got: Vec<(u64, u64)> = ts.into_iter().map(|t| t.join().unwrap()).collect();
+            let total: u64 = costs.iter().sum();
+            assert_eq!(r.tat.load(Ordering::SeqCst), total);
+            got.sort();
+            let mut at = 0;
+            for (wait, cost) in got {
+                assert_eq!(wait, at, "a reservation saw a stale or lost tat");
+                at += cost;
+            }
+            assert_eq!(at, total);
+        });
     }
 }

@@ -34,6 +34,12 @@ model-qwen3-next-80b-a3b = []
 # tools/model_layer/qwen3_next/make_tiny.py (hidden 512). Not a model.
 model-qwen3-next-tiny = ["model-qwen3-next-80b-a3b"]
 
+# `cfg(kani)`: Kani proofs (`cargo kani`); `cfg(loom)`: loom
+# concurrency tests (`RUSTFLAGS="--cfg loom"`). Neither is set in
+# normal builds.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)', 'cfg(loom)'] }
+
 [dependencies]
 thiserror   = { workspace = true }
 memmap2     = { workspace = true }
@@ -51,3 +57,8 @@ sysinfo     = { workspace = true }
 streammoe-metal = { version = "=0.2.0-beta.3", path = "../streammoe-metal" }
 
 [dev-dependencies]
+
+# Model checker for the lock-free I/O limits (`riir::io::io_limit`);
+# only built with `RUSTFLAGS="--cfg loom"`.
+[target.'cfg(loom)'.dev-dependencies]
+loom = "0.7"
