@@ -29,6 +29,9 @@ jobs:
     runs-on: macos-15
     strategy:
       fail-fast: false
+      # One Mac at a time: free macOS arm64 runners are scarce and a
+      # parallel job can wait 15 min and be cancelled unassigned.
+      max-parallel: 1
       matrix:
         model: [a3b, qcn, qnext, q4, q38, a17b]
     env:
