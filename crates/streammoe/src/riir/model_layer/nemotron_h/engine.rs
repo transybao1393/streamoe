@@ -299,6 +299,15 @@ impl NhWeights {
 // --- Buffers ---------------------------------------------------------------
 
 /// Pass buffers, `chunk` rows each (all persistent).
+///
+/// The Mamba, attention and MoE layers never run at once and each
+/// finishes with its scratch before the next layer starts (every step
+/// runs in order on one queue), so their scratch shares four buffers
+/// ([`shared_sizes`]): A = `proj` | `q` | `b_in`, B = `conv_out` and
+/// `yn` (the scan has read `conv_out` before the gated norm writes
+/// `yn`) | `k` | `b_out`, C = `y` | `attn` | `b_mid`, D = `v` |
+/// `out_sum`. Work that keeps a MoE layer's `b_*` rows across the next
+/// layer's steps would need its own buffers.
 struct Bufs {
     h: FBuf,
     normed: FBuf,
@@ -389,6 +398,17 @@ fn matvec(label: &'static str, w: WeightRef, input: FBuf, output: FBuf, in_dim: 
     })
 }
 
+/// Floats of the four shared pass buffers A–D ([`Bufs`]) at `n` rows.
+fn shared_sizes(c: &NhConfig, n: usize) -> [usize; 4] {
+    let (h, rows) = (c.hidden, n * c.top_k);
+    [
+        (n * c.proj_dim()).max(n * c.q_dim()).max(rows * h),
+        (n * c.conv_dim()).max(n * c.inner()).max(n * c.kv_dim()).max(rows * h),
+        (n * c.inner()).max(n * c.q_dim()).max(rows * c.moe_intermediate),
+        (n * c.kv_dim()).max(n * h),
+    ]
+}
+
 /// Bytes the engine allocates, by budget account.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct NhPlanBytes {
@@ -424,16 +444,11 @@ pub fn plan_bytes_fmt(n_ctx: usize, chunk: usize, slots: usize, expert_size: usi
     let c = nh_config();
     let (n, h) = (chunk as u64, c.hidden as u64);
     let rows = n * c.top_k as u64;
-    let per_row = 3 * h
-        + c.proj_dim() as u64
-        + c.conv_dim() as u64
-        + 2 * c.inner() as u64
-        + 2 * c.q_dim() as u64
-        + 2 * c.kv_dim() as u64
-        + c.num_experts as u64
-        + c.shared_intermediate as u64
-        + 2 * h;
-    let scratch = 4 * (n * per_row + rows * (2 * h + c.moe_intermediate as u64 + 2) + c.vocab as u64);
+    // h, normed, block, s_down; router, s_up; the shared A–D; b_tok,
+    // b_wts; the logits row.
+    let shared: u64 = shared_sizes(&c, chunk).iter().map(|&x| x as u64).sum();
+    let per_row = 4 * h + c.num_experts as u64 + c.shared_intermediate as u64;
+    let scratch = 4 * (n * per_row + shared + 2 * rows + c.vocab as u64);
     // Host rows a pass holds while it runs: the embedded tokens, one
     // MoE layer's router logits, the logits row read back.
     let host = 4 * (n * (h + c.num_experts as u64) + c.vocab as u64);
@@ -602,25 +617,34 @@ impl<B: NhExec> NhEngine<B> {
         let slots = slots.clamp(cfg.top_k, cfg.num_experts);
         let (n, h) = (chunk, cfg.hidden);
         let rows = n * cfg.top_k;
+        // Four buffers serve the three layer kinds, which never run at
+        // once ([`Bufs`]): sized for the largest user of each.
+        let sh = shared_sizes(&cfg, n);
+        let (sa, sb, sc, sd) = (
+            alloc(b, sh[0], "nh.shared_a")?,
+            alloc(b, sh[1], "nh.shared_b")?,
+            alloc(b, sh[2], "nh.shared_c")?,
+            alloc(b, sh[3], "nh.shared_d")?,
+        );
         let bufs = Bufs {
             h: alloc(b, n * h, "nh.h")?,
             normed: alloc(b, n * h, "nh.normed")?,
-            proj: alloc(b, n * cfg.proj_dim(), "nh.proj")?,
-            conv_out: alloc(b, n * cfg.conv_dim(), "nh.conv_out")?,
-            y: alloc(b, n * cfg.inner(), "nh.y")?,
-            yn: alloc(b, n * cfg.inner(), "nh.yn")?,
+            proj: sa,
+            conv_out: sb,
+            y: sc,
+            yn: sb,
             block: alloc(b, n * h, "nh.block")?,
-            q: alloc(b, n * cfg.q_dim(), "nh.q")?,
-            k: alloc(b, n * cfg.kv_dim(), "nh.k")?,
-            v: alloc(b, n * cfg.kv_dim(), "nh.v")?,
-            attn: alloc(b, n * cfg.q_dim(), "nh.attn")?,
+            q: sa,
+            k: sb,
+            v: sd,
+            attn: sc,
             router: alloc(b, n * cfg.num_experts, "nh.router")?,
             s_up: alloc(b, n * cfg.shared_intermediate, "nh.s_up")?,
             s_down: alloc(b, n * h, "nh.s_down")?,
-            out_sum: alloc(b, n * h, "nh.out_sum")?,
-            b_in: alloc(b, rows * h, "nh.b_in")?,
-            b_mid: alloc(b, rows * cfg.moe_intermediate, "nh.b_mid")?,
-            b_out: alloc(b, rows * h, "nh.b_out")?,
+            out_sum: sd,
+            b_in: sa,
+            b_mid: sc,
+            b_out: sb,
             b_tok: alloc(b, rows, "nh.b_tok")?,
             b_wts: alloc(b, rows, "nh.b_wts")?,
             staging: alloc(b, (slots * expert_size).div_ceil(4), "nh.staging")?,
