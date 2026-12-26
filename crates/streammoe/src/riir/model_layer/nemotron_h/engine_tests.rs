@@ -17,7 +17,7 @@ use crate::riir::backend::gpu::MetalBackend;
 use crate::riir::io::expert_io::ExpertFiles;
 use crate::riir::io::weight_file::WeightFile;
 use crate::riir::variants::VARIANT;
-use crate::riir::{MetalContext, MtlWeightBuf};
+use crate::riir::{KvFormat, MetalContext, MtlWeightBuf};
 
 /// Logits against the goldens: `max |Δ| ≤ TOL · max |golden|` per row.
 /// The reference runs the same 4-bit weights in f32 (MLX); the engine
@@ -277,4 +277,168 @@ fn state_save_load_round_trip() {
     assert_eq!(e.pos(), cut);
     assert_eq!(run(&mut e, &mut b), first, "state_load");
     assert_eq!(e.pos(), end);
+}
+
+fn engine_fmt<B: NhExec>(b: &mut B, m: &Model, chunk: usize, slots: usize, fmt: KvFormat) -> NhEngine<B> {
+    NhEngine::with_kv_format(b, &m.wf, 512, m.experts.expert_size(), chunk, slots, fmt).expect("engine")
+}
+
+fn cosine(a: &[f32], b: &[f32]) -> f64 {
+    let (mut ab, mut aa, mut bb) = (0.0f64, 0.0f64, 0.0f64);
+    for (&x, &y) in a.iter().zip(b) {
+        ab += x as f64 * y as f64;
+        aa += x as f64 * x as f64;
+        bb += y as f64 * y as f64;
+    }
+    ab / (aa.sqrt() * bb.sqrt()).max(1e-30)
+}
+
+/// Bounds of one compact KV format against the f32 engine.
+struct FmtBounds {
+    /// Worst row's `max |Δ| / max |f32|` (the goldens' metric).
+    rel_f32: f32,
+    /// Worst row's logits cosine with f32.
+    cos_f32: f64,
+    /// CPU backend vs Metal, same format.
+    cpu: f32,
+    /// Chunked prefill vs token by token, same format.
+    chunk: f32,
+}
+
+/// Measured on the tiny model (2026-12-26), worst row over 365:
+/// F16 rel 1.4e-4, cosine 1.000000, CPU 4.5e-5, chunked 3.7e-6; Turbo4
+/// rel 0.31, cosine 0.963, CPU 3.4e-6, chunked 6.8e-5; Turbo3 rel
+/// 0.40, cosine 0.921, CPU 3.1e-6, chunked 2.2e-6. F16 rounds each
+/// K / V value once; the Turbo formats are lossy by design, more so on
+/// random weights than on a real model (the qwen3_5_moe path's logits
+/// cosine on OLMoE is 0.993 / 0.978), and a batched prefill's slightly
+/// different K / V can put a coordinate on the other side of a level.
+fn fmt_bounds(fmt: KvFormat) -> FmtBounds {
+    match fmt {
+        KvFormat::F16 => FmtBounds { rel_f32: 5e-4, cos_f32: 0.99999, cpu: 1e-4, chunk: TOL_CPU_METAL },
+        KvFormat::Turbo4 => FmtBounds { rel_f32: 0.6, cos_f32: 0.94, cpu: 1e-4, chunk: 1e-3 },
+        KvFormat::Turbo3 => FmtBounds { rel_f32: 0.8, cos_f32: 0.88, cpu: 1e-4, chunk: 1e-3 },
+        KvFormat::F32 => FmtBounds { rel_f32: 0.0, cos_f32: 1.0, cpu: TOL_CPU_METAL, chunk: TOL_CPU_METAL },
+    }
+}
+
+/// Each compact KV format against the f32 engine, token by token on
+/// Metal over every golden prompt and decode row; the CPU backend vs
+/// Metal in the same format; chunked prefill (chunks 64 and 37) vs
+/// token by token in the same format. Bounds in [`fmt_bounds`];
+/// greedy agreement with f32 is printed, asserted for F16 only.
+#[test]
+fn kv_formats_match_f32_within_bounds() {
+    let Some(dir) = tiny_dir() else {
+        eprintln!("[nh engine] STREAMMOE_NH_TINY unset: skipped");
+        return;
+    };
+    let gs = goldens(&dir);
+    let m = open_model(&dir);
+    let pool = io_pool();
+    let mut gb = metal(&dir);
+    let mut cb = cpu(&dir);
+    let v = VARIANT.vocab_size;
+    let mut base = engine(&mut gb, &m, 64, 16);
+    let want: Vec<Vec<Vec<f32>>> = gs.iter().map(|g| per_token(&mut base, &mut gb, &m, &pool, g)).collect();
+    drop(base);
+    for fmt in [KvFormat::F16, KvFormat::Turbo4, KvFormat::Turbo3] {
+        let bd = fmt_bounds(fmt);
+        let mut ge = engine_fmt(&mut gb, &m, 64, 16, fmt);
+        let mut ce = engine_fmt(&mut cb, &m, 64, 16, fmt);
+        let (mut w_f32, mut w_cpu, mut min_cos) = (0.0f32, 0.0f32, 1.0f64);
+        let (mut agree, mut rows) = (0usize, 0usize);
+        let mut pts = Vec::new();
+        for (pi, g) in gs.iter().enumerate() {
+            let got = per_token(&mut ge, &mut gb, &m, &pool, g);
+            let gotc = per_token(&mut ce, &mut cb, &m, &pool, g);
+            for r in 0..got.len() {
+                w_f32 = w_f32.max(rel_err(&got[r], &want[pi][r]));
+                w_cpu = w_cpu.max(rel_err(&gotc[r], &got[r]));
+                min_cos = min_cos.min(cosine(&got[r], &want[pi][r]));
+                agree += (argmax(&got[r]) == argmax(&want[pi][r])) as usize;
+                rows += 1;
+            }
+            pts.push(got);
+        }
+        // Chunked prefill of the longest prompt, then its decode rows.
+        let (pi, g) = gs.iter().enumerate().max_by_key(|(_, g)| g.ids.len()).unwrap();
+        let pt = &pts[pi];
+        let mut w_chunk = 0.0f32;
+        for chunk in [64, 37] {
+            ge.set_prefill_chunk(chunk);
+            ge.reset(&mut gb).unwrap();
+            let mut l = vec![0.0f32; v];
+            ge.eval(&mut gb, &m.wf, &m.experts, &pool, &g.ids, Some(&mut l)).unwrap();
+            w_chunk = w_chunk.max(rel_err(&l, &pt[g.ids.len() - 1]));
+            for (k, &tok) in g.decode.iter().enumerate() {
+                ge.step(&mut gb, &m.wf, &m.experts, &pool, tok, Some(&mut l)).unwrap();
+                w_chunk = w_chunk.max(rel_err(&l, &pt[g.ids.len() + k]));
+            }
+        }
+        eprintln!(
+            "[nh engine] kv {fmt:?}: vs f32 rel {w_f32:.3e} (min cosine {min_cos:.6}, argmax {agree}/{rows}), \
+             cpu vs metal {w_cpu:.3e}, chunked vs per-token {w_chunk:.3e}"
+        );
+        assert!(w_f32 <= bd.rel_f32, "{fmt:?}: vs f32 {w_f32}");
+        assert!(min_cos >= bd.cos_f32, "{fmt:?}: cosine vs f32 {min_cos}");
+        assert!(w_cpu <= bd.cpu, "{fmt:?}: cpu vs metal {w_cpu}");
+        assert!(w_chunk <= bd.chunk, "{fmt:?}: chunked vs per-token {w_chunk}");
+        if fmt == KvFormat::F16 {
+            assert_eq!(agree, rows, "F16 greedy picks");
+        }
+    }
+}
+
+/// A compact format's snapshot (`NHS1` v2): its K / V part smaller by
+/// the format's ratio, bit-identical after a load, refused by an engine
+/// of another format (and an f32 snapshot by a compact engine).
+#[test]
+fn kv_format_state_round_trip() {
+    let Some(dir) = tiny_dir() else {
+        eprintln!("[nh engine] STREAMMOE_NH_TINY unset: skipped");
+        return;
+    };
+    let gs = goldens(&dir);
+    let m = open_model(&dir);
+    let pool = io_pool();
+    let mut b = metal(&dir);
+    let v = VARIANT.vocab_size;
+    let g = &gs[1];
+    let cut = 23;
+    let mut f32e = engine(&mut b, &m, 64, 16);
+    let mut l = vec![0.0f32; v];
+    f32e.eval(&mut b, &m.wf, &m.experts, &pool, &g.ids[..cut], Some(&mut l)).unwrap();
+    let mut f32snap = vec![0u8; f32e.state_size()];
+    f32e.state_save(&b, &mut f32snap).unwrap();
+    drop(f32e);
+    let f32_kv = f32snap.len() - super::engine::state_size_at(0);
+    for fmt in [KvFormat::F16, KvFormat::Turbo4, KvFormat::Turbo3] {
+        let mut e = engine_fmt(&mut b, &m, 64, 16, fmt);
+        assert!(e.state_load(&mut b, &f32snap).is_err(), "{fmt:?} loaded an f32 snapshot");
+        e.eval(&mut b, &m.wf, &m.experts, &pool, &g.ids[..cut], Some(&mut l)).unwrap();
+        let mut snap = vec![0u8; e.state_size()];
+        assert_eq!(e.state_save(&b, &mut snap).unwrap(), snap.len());
+        let kv = snap.len() - super::engine::state_size_fmt(0, fmt);
+        assert_eq!(kv * 4 * VARIANT.head_dim, f32_kv * fmt.head_bytes(VARIANT.head_dim), "{fmt:?} K / V bytes");
+        let tail: Vec<i32> = g.ids[cut..].iter().chain(&g.decode).copied().collect();
+        let run = |e: &mut NhEngine<MetalBackend>, b: &mut MetalBackend| -> Vec<Vec<f32>> {
+            tail.iter()
+                .map(|&tok| {
+                    let mut l = vec![0.0f32; v];
+                    e.step(b, &m.wf, &m.experts, &pool, tok, Some(&mut l)).unwrap();
+                    l
+                })
+                .collect()
+        };
+        let first = run(&mut e, &mut b);
+        e.reset(&mut b).unwrap();
+        e.state_load(&mut b, &snap).unwrap();
+        assert_eq!(e.pos(), cut);
+        assert_eq!(run(&mut e, &mut b), first, "{fmt:?} state_load");
+        drop(e);
+        let other = if fmt == KvFormat::F16 { KvFormat::Turbo4 } else { KvFormat::F16 };
+        let mut o = engine_fmt(&mut b, &m, 64, 16, other);
+        assert!(o.state_load(&mut b, &snap).is_err(), "{other:?} loaded a {fmt:?} snapshot");
+    }
 }

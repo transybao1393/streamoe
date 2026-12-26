@@ -41,6 +41,7 @@ use crate::riir::io::io_stats::ReadKind;
 use crate::riir::io::weight_file::WeightFile;
 use crate::riir::moe::moe_router::build_expert_buckets;
 use crate::riir::snapshot::state_snapshot::StateSnapshotError as SnapErr;
+use crate::riir::KvFormat;
 use crate::riir::variants::ExpertLayout;
 
 /// Errors of the family engine.
@@ -64,10 +65,32 @@ pub enum NhEngineError {
 
 type Result<T> = std::result::Result<T, NhEngineError>;
 
-/// Snapshot magic `NHS1` and version.
+/// Snapshot magic `NHS1` and version: v1 is the f32 KV layout; v2
+/// (any other [`KvFormat`]) adds the format's code after the 16-byte
+/// header and stores the K / V rows as the cache holds them.
 pub const NH_STATE_MAGIC: u32 = u32::from_le_bytes(*b"NHS1");
 pub const NH_STATE_VERSION: u32 = 1;
+pub const NH_STATE_VERSION_FMT: u32 = 2;
 const HEADER: usize = 16;
+
+/// Snapshot header bytes for `fmt` (v1 f32: 16, v2: 20).
+fn state_header(fmt: KvFormat) -> usize {
+    if fmt == KvFormat::F32 { HEADER } else { HEADER + 4 }
+}
+
+/// Bytes one token's K or V row takes in the cache for `fmt`
+/// (`kv_heads` head vectors; f32: `4 · kv_dim`).
+pub fn kv_row_bytes(fmt: KvFormat) -> usize {
+    let c = nh_config();
+    c.kv_heads * fmt.head_bytes(c.head_dim)
+}
+
+/// K + V cache bytes per token over the attention layers (30B-A3B:
+/// f32 12 KiB, F16 6 KiB, Turbo4 1.6 KiB, Turbo3 1.2 KiB), without the
+/// shared f32 scratch of a compact format ([`NhPlanBytes::kv_scratch`]).
+pub fn kv_bytes_per_token(fmt: KvFormat) -> usize {
+    2 * nh_config().count(NhLayer::Attn) * kv_row_bytes(fmt)
+}
 
 /// Default prefill chunk (tokens per pass); `STREAMMOE_NH_CHUNK`
 /// overrides it. At most `n_ctx`; the budget plan halves it while it
@@ -310,6 +333,10 @@ fn matvec(label: &'static str, w: WeightRef, input: FBuf, output: FBuf, in_dim: 
 pub struct NhPlanBytes {
     /// Attention K / V caches at `n_ctx`.
     pub kv: u64,
+    /// A compact [`KvFormat`]'s f32 K / V scratch at `n_ctx`, one for
+    /// all attention layers (the attended prefix is dequantized into it
+    /// before each SDPA); 0 for f32.
+    pub kv_scratch: u64,
     /// Mamba conv + scan state.
     pub state: u64,
     /// The expert staging.
@@ -320,13 +347,19 @@ pub struct NhPlanBytes {
 
 impl NhPlanBytes {
     pub fn total(&self) -> u64 {
-        self.kv + self.state + self.expert_slots + self.scratch
+        self.kv + self.kv_scratch + self.state + self.expert_slots + self.scratch
     }
 }
 
 /// [`NhPlanBytes`] of an engine at `n_ctx` with a prefill chunk of
-/// `chunk` tokens and `slots` staged experts of `expert_size` bytes.
+/// `chunk` tokens and `slots` staged experts of `expert_size` bytes,
+/// f32 KV.
 pub fn plan_bytes(n_ctx: usize, chunk: usize, slots: usize, expert_size: usize) -> NhPlanBytes {
+    plan_bytes_fmt(n_ctx, chunk, slots, expert_size, KvFormat::F32)
+}
+
+/// [`plan_bytes`] with the K / V caches in `fmt`.
+pub fn plan_bytes_fmt(n_ctx: usize, chunk: usize, slots: usize, expert_size: usize, fmt: KvFormat) -> NhPlanBytes {
     let c = nh_config();
     let (n, h) = (chunk as u64, c.hidden as u64);
     let rows = n * c.top_k as u64;
@@ -345,26 +378,32 @@ pub fn plan_bytes(n_ctx: usize, chunk: usize, slots: usize, expert_size: usize) 
     let host = 4 * (n * (h + c.num_experts as u64) + c.vocab as u64);
     let scratch = scratch + host;
     NhPlanBytes {
-        kv: 2 * 4 * (c.count(NhLayer::Attn) * c.kv_dim() * n_ctx) as u64,
+        kv: (kv_bytes_per_token(fmt) * n_ctx) as u64,
+        kv_scratch: if fmt == KvFormat::F32 { 0 } else { 2 * 4 * (c.kv_dim() * n_ctx) as u64 },
         state: 4 * (c.count(NhLayer::Mamba) * (c.conv_state_len() + c.ssm_state_len())) as u64,
         expert_slots: (slots * expert_size) as u64,
         scratch,
     }
 }
 
-/// Bytes of a snapshot at position `pos`.
+/// Bytes of an f32-KV snapshot at position `pos`.
 pub fn state_size_at(pos: usize) -> usize {
+    state_size_fmt(pos, KvFormat::F32)
+}
+
+/// Bytes of a snapshot at position `pos` with the K / V rows in `fmt`.
+pub fn state_size_fmt(pos: usize, fmt: KvFormat) -> usize {
     let c = nh_config();
     let per: usize = c
         .layers
         .iter()
         .map(|k| match k {
             NhLayer::Mamba => 4 * (c.conv_state_len() + c.ssm_state_len()),
-            NhLayer::Attn => 2 * 4 * pos * c.kv_dim(),
+            NhLayer::Attn => 2 * pos * kv_row_bytes(fmt),
             NhLayer::Moe => 0,
         })
         .sum();
-    HEADER + per
+    state_header(fmt) + per
 }
 
 /// The routed experts of `n` token rows from their router logits
@@ -398,6 +437,11 @@ pub struct NhEngine<B: NhExec> {
     w: NhWeights,
     bufs: Bufs,
     layers: Vec<LayerBufs>,
+    /// The K / V caches' format; a compact one stores the rows in
+    /// `k_cache` / `v_cache` and attends through `kv_scratch` (f32
+    /// `[n_ctx, kv_dim]` K and V shared by the attention layers).
+    kv_fmt: KvFormat,
+    kv_scratch: Option<(FBuf, FBuf)>,
     n_ctx: usize,
     pos: usize,
     /// Rows the pass buffers hold, and the chunk [`Self::eval`] uses.
@@ -434,7 +478,22 @@ impl<B: NhExec> NhEngine<B> {
         chunk: usize,
         slots: usize,
     ) -> Result<Self> {
+        Self::with_kv_format(b, wf, n_ctx, expert_size, chunk, slots, KvFormat::F32)
+    }
+
+    /// [`Self::with_options`] with the K / V caches in `fmt` (F16 and
+    /// the Turbo formats of [`crate::riir::attn::kv_quant`]).
+    pub fn with_kv_format(
+        b: &mut B,
+        wf: &WeightFile,
+        n_ctx: usize,
+        expert_size: usize,
+        chunk: usize,
+        slots: usize,
+        fmt: KvFormat,
+    ) -> Result<Self> {
         let cfg = nh_config();
+        fmt.validate(&crate::riir::variants::VARIANT).map_err(NhEngineError::Other)?;
         let layout = ExpertLayout::Q4;
         if expert_size != layout.expert_size() {
             return Err(NhEngineError::Other(format!(
@@ -480,18 +539,25 @@ impl<B: NhExec> NhEngine<B> {
                     ssm: alloc(b, cfg.ssm_state_len(), "nh.ssm_state")?,
                 },
                 NhLayer::Attn => LayerBufs::Attn {
-                    k_cache: alloc(b, n_ctx * cfg.kv_dim(), "nh.k_cache")?,
-                    v_cache: alloc(b, n_ctx * cfg.kv_dim(), "nh.v_cache")?,
+                    k_cache: alloc(b, (n_ctx * kv_row_bytes(fmt)).div_ceil(4), "nh.k_cache")?,
+                    v_cache: alloc(b, (n_ctx * kv_row_bytes(fmt)).div_ceil(4), "nh.v_cache")?,
                 },
                 NhLayer::Moe => LayerBufs::Moe,
             });
         }
+        let kv_scratch = if fmt == KvFormat::F32 {
+            None
+        } else {
+            Some((alloc(b, n_ctx * cfg.kv_dim(), "nh.k_scratch")?, alloc(b, n_ctx * cfg.kv_dim(), "nh.v_scratch")?))
+        };
         let mut e = Self {
             fam,
             cfg,
             w,
             bufs,
             layers,
+            kv_fmt: fmt,
+            kv_scratch,
             n_ctx,
             pos: 0,
             max_chunk: chunk,
@@ -530,6 +596,10 @@ impl<B: NhExec> NhEngine<B> {
 
     pub fn staging_slots(&self) -> usize {
         self.slots
+    }
+
+    pub fn kv_format(&self) -> KvFormat {
+        self.kv_fmt
     }
 
     /// Empty sequence: Mamba state zeroed, position 0 (the K / V rows
@@ -752,7 +822,15 @@ impl<B: NhExec> NhEngine<B> {
     fn attn_steps(&self, a: &AttnW, l: usize, nt: u32, steps: &mut Vec<Step>) {
         let c = &self.cfg;
         let bu = &self.bufs;
-        let LayerBufs::Attn { k_cache, v_cache } = self.layers[l] else { unreachable!("layer {l} is attention") };
+        let LayerBufs::Attn { k_cache: k_store, v_cache: v_store } = self.layers[l] else {
+            unreachable!("layer {l} is attention")
+        };
+        // A compact format appends to the shared f32 scratch, quantizes
+        // the new rows into the layer's store, then dequantizes every
+        // row up to the pass's end back into the scratch for the SDPA
+        // (the new rows too, so a row reads the same whatever the chunk
+        // — the qwen3_5_moe full-attention path's order).
+        let (k_cache, v_cache) = self.kv_scratch.unwrap_or((k_store, v_store));
         let (qd, kvd) = (c.q_dim(), c.kv_dim());
         steps.push(matvec("nh.attn.q_proj", a.q, bu.normed, bu.q, c.hidden, qd, nt));
         steps.push(matvec("nh.attn.k_proj", a.k, bu.normed, bu.k, c.hidden, kvd, nt));
@@ -767,6 +845,24 @@ impl<B: NhExec> NhEngine<B> {
             n_tokens: nt,
             kv_start: self.pos as u32,
         }));
+        if self.kv_scratch.is_some() {
+            for (label, quantize, row_start, n_rows) in [
+                ("nh.attn.kv_quant", true, self.pos as u32, nt),
+                ("nh.attn.kv_dequant", false, 0, self.pos as u32 + nt),
+            ] {
+                steps.push(Step::G(Op::KvConvertRows {
+                    label,
+                    quantize,
+                    fmt: self.kv_fmt,
+                    k_f32: t(k_cache),
+                    v_f32: t(v_cache),
+                    k_store: t(k_store),
+                    v_store: t(v_store),
+                    row_start,
+                    n_rows,
+                }));
+            }
+        }
         steps.push(Step::G(Op::SdpaCausalTiled {
             label: "nh.attn.sdpa",
             q: t(bu.q),
@@ -944,7 +1040,7 @@ impl<B: NhExec> NhEngine<B> {
     // --- Snapshots -----------------------------------------------------------
 
     pub fn state_size(&self) -> usize {
-        state_size_at(self.pos)
+        state_size_fmt(self.pos, self.kv_fmt)
     }
 
     /// The sequence state's buffers in snapshot order with their bytes
@@ -961,8 +1057,8 @@ impl<B: NhExec> NhEngine<B> {
                     parts.push((ssm, 4 * c.ssm_state_len()));
                 }
                 LayerBufs::Attn { k_cache, v_cache } if kv => {
-                    parts.push((k_cache, 4 * pos * c.kv_dim()));
-                    parts.push((v_cache, 4 * pos * c.kv_dim()));
+                    parts.push((k_cache, pos * kv_row_bytes(self.kv_fmt)));
+                    parts.push((v_cache, pos * kv_row_bytes(self.kv_fmt)));
                 }
                 LayerBufs::Attn { .. } | LayerBufs::Moe => {}
             }
@@ -990,20 +1086,26 @@ impl<B: NhExec> NhEngine<B> {
         Ok(o)
     }
 
-    /// Serialize the sequence state (`NHS1` v1): magic, version,
-    /// position, layer count, then per layer the Mamba conv + scan
-    /// state, or the attention layer's `pos` K and V rows (MoE layers
-    /// carry none). Written straight into `buf`.
+    /// Serialize the sequence state (`NHS1`): magic, version,
+    /// position, layer count (v2: then the [`KvFormat`] code), then per
+    /// layer the Mamba conv + scan state, or the attention layer's `pos`
+    /// K and V rows as stored (MoE layers carry none). Written straight
+    /// into `buf`. f32 KV writes v1, unchanged.
     pub fn state_save(&self, b: &B, buf: &mut [u8]) -> Result<usize> {
         let need = self.state_size();
         if buf.len() < need {
             return Err(SnapErr::BufferTooSmall { need, got: buf.len() }.into());
         }
         buf[0..4].copy_from_slice(&NH_STATE_MAGIC.to_le_bytes());
-        buf[4..8].copy_from_slice(&NH_STATE_VERSION.to_le_bytes());
+        let hd = state_header(self.kv_fmt);
+        let version = if hd == HEADER { NH_STATE_VERSION } else { NH_STATE_VERSION_FMT };
+        buf[4..8].copy_from_slice(&version.to_le_bytes());
         buf[8..12].copy_from_slice(&(self.pos as u32).to_le_bytes());
         buf[12..16].copy_from_slice(&(self.layers.len() as u32).to_le_bytes());
-        let n = HEADER + Self::download_parts(b, &self.state_parts(self.pos, true), &mut buf[HEADER..need])?;
+        if hd > HEADER {
+            buf[16..20].copy_from_slice(&self.kv_fmt.code().to_le_bytes());
+        }
+        let n = hd + Self::download_parts(b, &self.state_parts(self.pos, true), &mut buf[hd..need])?;
         debug_assert_eq!(n, need);
         Ok(n)
     }
@@ -1022,8 +1124,14 @@ impl<B: NhExec> NhEngine<B> {
             return Err(SnapErr::BadMagic { got: magic, want: NH_STATE_MAGIC }.into());
         }
         let version = u32_at(4)?;
-        if version != NH_STATE_VERSION {
-            return Err(SnapErr::BadVersion { got: version, want: NH_STATE_VERSION }.into());
+        let want_version = if self.kv_fmt == KvFormat::F32 { NH_STATE_VERSION } else { NH_STATE_VERSION_FMT };
+        let snap_fmt = match version {
+            NH_STATE_VERSION => KvFormat::F32.code(),
+            NH_STATE_VERSION_FMT => u32_at(16)?,
+            _ => return Err(SnapErr::BadVersion { got: version, want: want_version }.into()),
+        };
+        if snap_fmt != self.kv_fmt.code() {
+            return Err(SnapErr::ShapeMismatch { field: "kv_format", got: snap_fmt, want: self.kv_fmt.code() }.into());
         }
         let pos = u32_at(8)? as usize;
         let n_layers = u32_at(12)?;
@@ -1034,12 +1142,12 @@ impl<B: NhExec> NhEngine<B> {
         if pos > self.n_ctx {
             return Err(SnapErr::LenOverflow { layer: 0, len: pos as i32, max: self.n_ctx }.into());
         }
-        let need = state_size_at(pos);
+        let need = state_size_fmt(pos, self.kv_fmt);
         if buf.len() < need {
             return Err(SnapErr::Truncated { layer: 0, need, got: buf.len() }.into());
         }
         let parts = self.state_parts(pos, true);
-        Self::upload_parts(b, &parts, &buf[HEADER..need])?;
+        Self::upload_parts(b, &parts, &buf[state_header(self.kv_fmt)..need])?;
         // Every K / V row below `pos` was rewritten.
         self.rewind_pending = false;
         self.kv_written_from(0);
@@ -1162,5 +1270,29 @@ mod tests {
         let m = c.count(NhLayer::Mamba) * 4 * (c.conv_state_len() + c.ssm_state_len());
         assert_eq!(state_size_at(0), HEADER + m);
         assert_eq!(state_size_at(10) - state_size_at(0), c.count(NhLayer::Attn) * 2 * 4 * 10 * c.kv_dim());
+    }
+
+    /// K / V bytes per token by format, and the plan: a compact format
+    /// adds one shared f32 scratch and keeps everything else.
+    #[test]
+    fn kv_formats_plan_bytes() {
+        let c = nh_config();
+        let attn = c.count(NhLayer::Attn);
+        assert_eq!(kv_bytes_per_token(KvFormat::F32), attn * 2 * 4 * c.kv_dim());
+        assert_eq!(kv_bytes_per_token(KvFormat::F16), attn * 2 * 2 * c.kv_dim());
+        assert_eq!(kv_bytes_per_token(KvFormat::Turbo4), attn * 2 * c.kv_heads * (4 + c.head_dim / 2));
+        assert_eq!(kv_bytes_per_token(KvFormat::Turbo3), attn * 2 * c.kv_heads * (4 + c.head_dim * 3 / 8));
+        let f = plan_bytes(4096, 256, 16, 1 << 20);
+        assert_eq!(f, plan_bytes_fmt(4096, 256, 16, 1 << 20, KvFormat::F32));
+        assert_eq!(f.kv_scratch, 0);
+        for fmt in [KvFormat::F16, KvFormat::Turbo4, KvFormat::Turbo3] {
+            let p = plan_bytes_fmt(4096, 256, 16, 1 << 20, fmt);
+            assert_eq!(p.kv, (kv_bytes_per_token(fmt) * 4096) as u64);
+            assert_eq!(p.kv_scratch, (2 * 4 * c.kv_dim() * 4096) as u64);
+            assert_eq!((p.state, p.expert_slots, p.scratch), (f.state, f.expert_slots, f.scratch));
+            // (Equal for F16 with 2 attention layers — the tiny model's.)
+            assert!(p.total() <= f.total());
+            assert_eq!(state_size_fmt(10, fmt) - state_size_fmt(0, fmt), attn * 2 * 10 * kv_row_bytes(fmt));
+        }
     }
 }

@@ -278,9 +278,57 @@ fn unsupported_config_is_refused() {
     for cfg in [
         OpenConfig { n_ctx: 64, max_requests: 2, ..OpenConfig::default() },
         OpenConfig { n_ctx: 64, max_decode_tokens: 4, ..OpenConfig::default() },
-        OpenConfig { n_ctx: 64, kv_format: streammoe::KvFormat::F16, ..OpenConfig::default() },
     ] {
         assert!(open_cfg(&model, &cfg).is_err(), "should refuse {cfg:?}");
+    }
+}
+
+/// `kv_format` through the context, under a cap: F16 / Turbo4 / Turbo3
+/// open, plan their K / V (+ the shared f32 scratch) instead of the
+/// f32 caches, follow the goldens prompt by prompt (F16 within 5e-4,
+/// Turbo4 / Turbo3 within 0.6 / 0.8 — lossy by design, and more so on
+/// random weights; the engine test
+/// `kv_formats_match_f32_within_bounds` has the details), and
+/// `state_save` / `state_load` continues bit-identically.
+#[test]
+fn kv_formats_open_and_follow_goldens() {
+    use streammoe::KvFormat;
+    let _serial = serial();
+    let Some(dir) = tiny_dir() else {
+        eprintln!("[nemotron_h_engine] STREAMMOE_NH_TINY unset: skipped");
+        return;
+    };
+    let gs = goldens(&dir);
+    let model = dir.join("streammoe");
+    for (fmt, tol) in [(KvFormat::F16, 5e-4f32), (KvFormat::Turbo4, 0.6), (KvFormat::Turbo3, 0.8)] {
+        let cfg = OpenConfig { n_ctx: 320, mem_cap: Some(2 * GIB), kv_format: fmt, ..OpenConfig::default() };
+        let mut ctx = open_cfg(&model, &cfg).expect("open");
+        let v = ctx.n_vocab();
+        let mut worst = 0.0f32;
+        for g in &gs {
+            ctx.memory_clear();
+            let mut l = vec![0.0f32; v];
+            ctx.eval_prompt(&g.ids, 0, 0, &mut l).unwrap();
+            worst = worst.max(rel_err(&l, &g.rows[g.ids.len() - 1]));
+            for (k, &tok) in g.decode.iter().enumerate() {
+                ctx.eval_token(tok, g.ids.len() + k, 0, &mut l).unwrap();
+                worst = worst.max(rel_err(&l, &g.rows[g.ids.len() + k]));
+            }
+        }
+        eprintln!("[nemotron_h_engine] kv {fmt:?}: eval_prompt + decode vs goldens rel {worst:.3e}");
+        assert!(worst <= tol, "{fmt:?}: {worst}");
+        let g = &gs[1];
+        ctx.memory_clear();
+        let mut l = vec![0.0f32; v];
+        ctx.eval_prompt(&g.ids[..20], 0, 0, &mut l).unwrap();
+        let mut snap = vec![0u8; ctx.state_size()];
+        ctx.state_save(&mut snap).unwrap();
+        let mut a = vec![0.0f32; v];
+        ctx.eval_token(g.ids[20], 20, 0, &mut a).unwrap();
+        ctx.memory_clear();
+        ctx.state_load(&snap).unwrap();
+        ctx.eval_token(g.ids[20], 20, 0, &mut l).unwrap();
+        assert_eq!(l, a, "{fmt:?} state_load");
     }
 }
 
