@@ -15,7 +15,9 @@
 //! - the routed experts: rows gathered per expert
 //!   ([`FamOp::GatherRows`]), a 4-bit matvec whose weights sit in the
 //!   expert staging buffer, not the weight file
-//!   ([`FamOp::ExpertMatvec`]), and the weighted scatter-add back to
+//!   ([`FamOp::ExpertMatvec`]; a bucket of several rows — prefill — is
+//!   one `qmm_t` GEMM on Metal, which reads the weights once, where the
+//!   matvec read them once per row), and the weighted scatter-add back to
 //!   the token rows ([`FamOp::ScatterAdd`]; one thread per column
 //!   walks the rows in order, so the sum order is fixed). An expert's
 //!   weights are bound where they are ([`ExpertSrc`]): the staging, or
@@ -33,7 +35,7 @@ use metal::{BufferRef, CommandBufferRef, CompileOptions, ComputePipelineState, D
 
 use super::mamba::{self, MambaShape};
 use crate::riir::backend::buftype::{Buf, HiddenBuf};
-use crate::riir::backend::gpu::gpu_matvec::encode_matvec_n_tokens;
+use crate::riir::backend::gpu::gpu_matvec::{encode_dense_matmul_n_tokens, encode_matvec_n_tokens};
 use crate::riir::backend::{Backend, BufId, BufferPool, CpuBackend, GraphError, MetalBackend, Op};
 use crate::riir::io::embedding::bf16_to_f32;
 use crate::riir::variants::GROUP_SIZE;
@@ -166,6 +168,13 @@ pub fn run_steps_nowait<B: NhExec>(b: &B, fam: &B::Fam, steps: &[Step], label: &
 }
 
 // --- Metal -------------------------------------------------------------
+
+/// `STREAMMOE_NH_EXPERT_MATVEC=1`: run every expert bucket as per-row
+/// matvecs (the decode kernel), not the prefill GEMM (A/B only).
+fn expert_matvec_rows() -> bool {
+    static S: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *S.get_or_init(|| std::env::var("STREAMMOE_NH_EXPERT_MATVEC").is_ok_and(|v| v == "1"))
+}
 
 /// The family kernels.
 pub const NH_SHADERS: &str = r#"
@@ -665,6 +674,27 @@ impl NhExec for MetalBackend {
                     ExpertSrc::Pool(id) => pool.handle(id),
                     ExpertSrc::Ext(i) => &ext[i as usize],
                 };
+                if n_tokens > 1 && !expert_matvec_rows() {
+                    // A prefill bucket: one GEMM reads the expert's weights
+                    // once for all its rows (the matvec reads them per row).
+                    return encode_dense_matmul_n_tokens(
+                        cmd,
+                        self.metal().kernels(),
+                        self.matvec_pipes(),
+                        wb,
+                        w_off,
+                        s_off,
+                        b_off,
+                        pool.handle(input),
+                        input_off,
+                        pool.handle(output),
+                        output_off,
+                        in_dim,
+                        out_dim,
+                        n_tokens,
+                        4,
+                    );
+                }
                 encode_matvec_n_tokens(
                     cmd,
                     self.matvec_pipes(),

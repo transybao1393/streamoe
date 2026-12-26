@@ -285,6 +285,32 @@ mod tests {
         }
     }
 
+    /// Over thousands of tokens (MLX's prefill chunk of 128, the tiny
+    /// model's state size) the step form the engine runs stays within
+    /// rounding of the chunked form MLX prefills with: the error does
+    /// not grow with the length (the decay keeps the state bounded).
+    #[test]
+    fn step_matches_chunked_long() {
+        let s = MambaShape { heads: 4, head_dim: 8, groups: 2, state: 128 };
+        let n = 4096;
+        let (xbc, dt, a_log, d, dt_bias, st0) = inputs(&s, n, 5);
+        let mut st_a = st0.clone();
+        let mut ya = vec![0.0f32; n * s.inner()];
+        ssm_step(&s, &xbc, &dt, 0, s.heads, &a_log, &d, &dt_bias, &mut st_a, &mut ya, n);
+        let mut st_b = st0;
+        let mut yb = vec![0.0f32; n * s.inner()];
+        ssm_chunked(&s, &xbc, &dt, 0, s.heads, &a_log, &d, &dt_bias, &mut st_b, &mut yb, n, 128);
+        let i = s.inner();
+        for (lo, hi) in [(0, 256), (n - 256, n)] {
+            let e = rel(&ya[lo * i..hi * i], &yb[lo * i..hi * i]);
+            eprintln!("[mamba] {n} tokens, rows {lo}..{hi}: step vs chunked y rel {e:.2e}");
+            assert!(e < 2e-5, "rows {lo}..{hi}: y rel {e:.2e}");
+        }
+        let es = rel(&st_a, &st_b);
+        eprintln!("[mamba] {n} tokens: final state rel {es:.2e}");
+        assert!(es < 2e-5, "state rel {es:.2e}");
+    }
+
     /// Splitting a sequence and carrying the state gives the same
     /// outputs as one pass (what decode after prefill relies on).
     #[test]

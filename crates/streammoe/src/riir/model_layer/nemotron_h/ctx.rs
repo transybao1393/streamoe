@@ -205,4 +205,24 @@ impl RsCtx<MetalBackend> {
         let e = nh.engine.as_mut().expect("just built");
         e.state_load(backend.as_mut().expect("built"), buf).map_err(snap_err)
     }
+
+    /// `checkpoint_pos` / `restore_to` keep the engine's prefix
+    /// checkpoints ([`NhEngine::checkpoint_save`]: the Mamba state and
+    /// the position, the K / V rows left in the caches), one fixed size
+    /// at any position.
+    pub(crate) fn nh_checkpoint_save(&mut self, buf: &mut [u8]) -> Result<usize, StateSnapshotError> {
+        self.ensure_nh().map_err(|_| StateSnapshotError::BuffersNotReady)?;
+        let Self { backend, nh, .. } = self;
+        let e = nh.engine.as_ref().expect("just built");
+        e.checkpoint_save(backend.as_ref().expect("built"), buf).map_err(snap_err)
+    }
+
+    /// `Ok(false)`: the checkpoint's K / V rows were overwritten since
+    /// (a reset or a restore below it, then new tokens); nothing changed.
+    pub(crate) fn nh_checkpoint_load(&mut self, buf: &[u8]) -> Result<bool, StateSnapshotError> {
+        self.ensure_nh().map_err(|_| StateSnapshotError::BuffersNotReady)?;
+        let Self { backend, nh, .. } = self;
+        let e = nh.engine.as_mut().expect("just built");
+        e.checkpoint_load(backend.as_mut().expect("built"), buf).map_err(snap_err)
+    }
 }

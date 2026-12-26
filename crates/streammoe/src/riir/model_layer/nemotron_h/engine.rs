@@ -70,8 +70,13 @@ pub const NH_STATE_VERSION: u32 = 1;
 const HEADER: usize = 16;
 
 /// Default prefill chunk (tokens per pass); `STREAMMOE_NH_CHUNK`
-/// overrides it. At most `n_ctx`.
-pub const DEFAULT_CHUNK: usize = 256;
+/// overrides it. At most `n_ctx`; the budget plan halves it while it
+/// does not fit the cap. A pass reads nearly every expert of every MoE
+/// layer, so prefill is disk-bound and the chunk sets the reads per
+/// token: 1,058 tokens at 5 GiB prefill at 51 / 73 / 102 tok/s with
+/// chunks of 256 / 512 / 1024 (pass buffers 0.09 / 0.18 / 0.36 GiB,
+/// taken from the hot tier).
+pub const DEFAULT_CHUNK: usize = 1024;
 
 pub fn prefill_chunk(n_ctx: usize) -> usize {
     let c = std::env::var("STREAMMOE_NH_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(DEFAULT_CHUNK);
@@ -335,6 +340,10 @@ pub fn plan_bytes(n_ctx: usize, chunk: usize, slots: usize, expert_size: usize) 
         + c.shared_intermediate as u64
         + 2 * h;
     let scratch = 4 * (n * per_row + rows * (2 * h + c.moe_intermediate as u64 + 2) + c.vocab as u64);
+    // Host rows a pass holds while it runs: the embedded tokens, one
+    // MoE layer's router logits, the logits row read back.
+    let host = 4 * (n * (h + c.num_experts as u64) + c.vocab as u64);
+    let scratch = scratch + host;
     NhPlanBytes {
         kv: 2 * 4 * (c.count(NhLayer::Attn) * c.kv_dim() * n_ctx) as u64,
         state: 4 * (c.count(NhLayer::Mamba) * (c.conv_state_len() + c.ssm_state_len())) as u64,
@@ -397,6 +406,15 @@ pub struct NhEngine<B: NhExec> {
     slots: usize,
     expert_size: usize,
     layout: ExpertLayout,
+    /// Where the K / V rows were first written after each move back
+    /// of the position, oldest first (the last [`MAX_REWINDS`]), and
+    /// how many were dropped before them: what tells a checkpoint
+    /// whether its rows are still there.
+    rewinds: std::collections::VecDeque<usize>,
+    rewind_base: u64,
+    /// The position moved back (a reset, a checkpoint load) and nothing
+    /// was written since: the next pass records where it writes.
+    rewind_pending: bool,
 }
 
 impl<B: NhExec> NhEngine<B> {
@@ -468,7 +486,23 @@ impl<B: NhExec> NhEngine<B> {
                 NhLayer::Moe => LayerBufs::Moe,
             });
         }
-        let mut e = Self { fam, cfg, w, bufs, layers, n_ctx, pos: 0, max_chunk: chunk, chunk, slots, expert_size, layout };
+        let mut e = Self {
+            fam,
+            cfg,
+            w,
+            bufs,
+            layers,
+            n_ctx,
+            pos: 0,
+            max_chunk: chunk,
+            chunk,
+            slots,
+            expert_size,
+            layout,
+            rewinds: Default::default(),
+            rewind_base: 0,
+            rewind_pending: false,
+        };
         e.reset(b)?;
         Ok(e)
     }
@@ -509,6 +543,7 @@ impl<B: NhExec> NhEngine<B> {
                 upload(b, ssm, &zs)?;
             }
         }
+        self.rewind_pending = true;
         self.pos = 0;
         Ok(())
     }
@@ -581,6 +616,9 @@ impl<B: NhExec> NhEngine<B> {
             return Err(NhEngineError::Other(format!("context full ({} tokens)", self.n_ctx)));
         }
         tmark("nh.pass");
+        if std::mem::take(&mut self.rewind_pending) {
+            self.kv_written_from(self.pos);
+        }
         // The last pass ended waiting on the queue: no GPU work reads a
         // hot slot bound before this point.
         experts.begin_epoch();
@@ -604,8 +642,30 @@ impl<B: NhExec> NhEngine<B> {
                 eps: c.eps,
             }));
             match &self.w.layers[l].mixer {
+                Mixer::Mamba(m) if stage_split() => {
+                    // Each Mamba op in its own waited command buffer.
+                    self.flush(b, &mut steps, "nh.split.norm")?;
+                    let mut ms = Vec::new();
+                    self.mamba_steps(m, l, nt, &mut ms);
+                    for s in ms {
+                        let label = match &s {
+                            Step::F(FamOp::Conv { .. }) => "nh.mamba.conv",
+                            Step::F(FamOp::Ssm { .. }) => "nh.mamba.ssm",
+                            Step::F(FamOp::GatedNorm { .. }) => "nh.mamba.gated_norm",
+                            Step::G(_) => "nh.mamba.proj",
+                            _ => "nh.mamba.other",
+                        };
+                        steps.push(s);
+                        self.flush(b, &mut steps, label)?;
+                    }
+                }
                 Mixer::Mamba(m) => self.mamba_steps(m, l, nt, &mut steps),
-                Mixer::Attn(a) => self.attn_steps(a, l, nt, &mut steps),
+                Mixer::Attn(a) => {
+                    self.attn_steps(a, l, nt, &mut steps);
+                    if stage_split() {
+                        self.flush(b, &mut steps, "nh.attn")?;
+                    }
+                }
                 Mixer::Moe(_) => self.moe_layer(b, l, n, experts, io_pool, &mut steps)?,
             }
         }
@@ -887,41 +947,70 @@ impl<B: NhExec> NhEngine<B> {
         state_size_at(self.pos)
     }
 
+    /// The sequence state's buffers in snapshot order with their bytes
+    /// at position `pos`: per layer the Mamba conv + scan state, or the
+    /// attention layer's `pos` K and V rows (MoE layers carry none);
+    /// with `kv` false, the Mamba state only.
+    fn state_parts(&self, pos: usize, kv: bool) -> Vec<(FBuf, usize)> {
+        let c = &self.cfg;
+        let mut parts = Vec::with_capacity(2 * self.layers.len());
+        for lb in &self.layers {
+            match *lb {
+                LayerBufs::Mamba { conv, ssm } => {
+                    parts.push((conv, 4 * c.conv_state_len()));
+                    parts.push((ssm, 4 * c.ssm_state_len()));
+                }
+                LayerBufs::Attn { k_cache, v_cache } if kv => {
+                    parts.push((k_cache, 4 * pos * c.kv_dim()));
+                    parts.push((v_cache, 4 * pos * c.kv_dim()));
+                }
+                LayerBufs::Attn { .. } | LayerBufs::Moe => {}
+            }
+        }
+        parts
+    }
+
+    /// Copy `parts` out of the pool into `buf` in order, in place (no
+    /// host copy of the state: at 32K tokens one is 0.4 GiB).
+    fn download_parts(b: &B, parts: &[(FBuf, usize)], buf: &mut [u8]) -> Result<usize> {
+        let mut o = 0;
+        for &(id, n) in parts {
+            b.pool().download(id, &mut buf[o..o + n]).map_err(|e| NhEngineError::Other(format!("download: {e}")))?;
+            o += n;
+        }
+        Ok(o)
+    }
+
+    fn upload_parts(b: &mut B, parts: &[(FBuf, usize)], buf: &[u8]) -> Result<usize> {
+        let mut o = 0;
+        for &(id, n) in parts {
+            b.pool_mut().upload(id, &buf[o..o + n]).map_err(|e| NhEngineError::Other(format!("upload: {e}")))?;
+            o += n;
+        }
+        Ok(o)
+    }
+
     /// Serialize the sequence state (`NHS1` v1): magic, version,
     /// position, layer count, then per layer the Mamba conv + scan
     /// state, or the attention layer's `pos` K and V rows (MoE layers
-    /// carry none).
+    /// carry none). Written straight into `buf`.
     pub fn state_save(&self, b: &B, buf: &mut [u8]) -> Result<usize> {
         let need = self.state_size();
         if buf.len() < need {
             return Err(SnapErr::BufferTooSmall { need, got: buf.len() }.into());
         }
-        let mut out: Vec<u8> = Vec::with_capacity(need);
-        out.extend_from_slice(&NH_STATE_MAGIC.to_le_bytes());
-        out.extend_from_slice(&NH_STATE_VERSION.to_le_bytes());
-        out.extend_from_slice(&(self.pos as u32).to_le_bytes());
-        out.extend_from_slice(&(self.layers.len() as u32).to_le_bytes());
-        let c = &self.cfg;
-        for lb in &self.layers {
-            match *lb {
-                LayerBufs::Mamba { conv, ssm } => {
-                    out.extend_from_slice(bytemuck::cast_slice(&download(b, conv, c.conv_state_len())?));
-                    out.extend_from_slice(bytemuck::cast_slice(&download(b, ssm, c.ssm_state_len())?));
-                }
-                LayerBufs::Attn { k_cache, v_cache } => {
-                    out.extend_from_slice(bytemuck::cast_slice(&download(b, k_cache, self.pos * c.kv_dim())?));
-                    out.extend_from_slice(bytemuck::cast_slice(&download(b, v_cache, self.pos * c.kv_dim())?));
-                }
-                LayerBufs::Moe => {}
-            }
-        }
-        debug_assert_eq!(out.len(), need);
-        buf[..out.len()].copy_from_slice(&out);
-        Ok(out.len())
+        buf[0..4].copy_from_slice(&NH_STATE_MAGIC.to_le_bytes());
+        buf[4..8].copy_from_slice(&NH_STATE_VERSION.to_le_bytes());
+        buf[8..12].copy_from_slice(&(self.pos as u32).to_le_bytes());
+        buf[12..16].copy_from_slice(&(self.layers.len() as u32).to_le_bytes());
+        let n = HEADER + Self::download_parts(b, &self.state_parts(self.pos, true), &mut buf[HEADER..need])?;
+        debug_assert_eq!(n, need);
+        Ok(n)
     }
 
-    /// Restore a [`Self::state_save`] snapshot. Checks the whole buffer
-    /// before changing anything.
+    /// Restore a [`Self::state_save`] snapshot. Checks the header and
+    /// the length before changing anything, then uploads from `buf` in
+    /// place.
     pub fn state_load(&mut self, b: &mut B, buf: &[u8]) -> Result<()> {
         let u32_at = |o: usize| -> Result<u32> {
             buf.get(o..o + 4)
@@ -949,38 +1038,103 @@ impl<B: NhExec> NhEngine<B> {
         if buf.len() < need {
             return Err(SnapErr::Truncated { layer: 0, need, got: buf.len() }.into());
         }
-        let c = self.cfg.clone();
-        let mut o = HEADER;
-        let mut take = |n_f32: usize| -> Vec<f32> {
-            let v: Vec<f32> =
-                buf[o..o + 4 * n_f32].chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
-            o += 4 * n_f32;
-            v
-        };
-        let mut data = Vec::with_capacity(self.layers.len());
-        for lb in &self.layers {
-            data.push(match lb {
-                LayerBufs::Mamba { .. } => (take(c.conv_state_len()), take(c.ssm_state_len())),
-                LayerBufs::Attn { .. } => (take(pos * c.kv_dim()), take(pos * c.kv_dim())),
-                LayerBufs::Moe => (Vec::new(), Vec::new()),
-            });
-        }
-        for (lb, (x, y)) in self.layers.iter().zip(data) {
-            match *lb {
-                LayerBufs::Mamba { conv, ssm } => {
-                    upload(b, conv, &x)?;
-                    upload(b, ssm, &y)?;
-                }
-                LayerBufs::Attn { k_cache, v_cache } => {
-                    upload(b, k_cache, &x)?;
-                    upload(b, v_cache, &y)?;
-                }
-                LayerBufs::Moe => {}
-            }
-        }
+        let parts = self.state_parts(pos, true);
+        Self::upload_parts(b, &parts, &buf[HEADER..need])?;
+        // Every K / V row below `pos` was rewritten.
+        self.rewind_pending = false;
+        self.kv_written_from(0);
         self.pos = pos;
         Ok(())
     }
+
+    // --- Checkpoints ---------------------------------------------------------
+
+    /// Record that K / V rows from `from` on are rewritten (the first
+    /// write after the position moved back).
+    fn kv_written_from(&mut self, from: usize) {
+        if self.rewinds.len() == MAX_REWINDS {
+            self.rewinds.pop_front();
+            self.rewind_base += 1;
+        }
+        self.rewinds.push_back(from);
+    }
+
+    /// The rewind count so far (a checkpoint's epoch).
+    fn epoch(&self) -> u64 {
+        self.rewind_base + self.rewinds.len() as u64
+    }
+
+    /// Whether the K / V rows `0 .. pos` are those of epoch `epoch`:
+    /// nothing since then wrote below `pos`.
+    fn kv_intact(&self, epoch: u64, pos: usize) -> bool {
+        if epoch < self.rewind_base || epoch > self.epoch() {
+            return false;
+        }
+        self.rewinds.iter().skip((epoch - self.rewind_base) as usize).all(|&to| to >= pos)
+    }
+
+    pub fn checkpoint_size(&self) -> usize {
+        checkpoint_size()
+    }
+
+    /// A prefix checkpoint (`NHC1`): the position, the epoch and the
+    /// Mamba conv + scan state, not the K / V rows — those stay in the
+    /// caches, which only ever append past the position, so they are
+    /// still there when [`Self::checkpoint_load`] goes back to it
+    /// unless a rewind below it rewrote them. ~48 MiB on the 30B-A3B
+    /// at any position (a full [`Self::state_save`] at 32K is 0.42 GiB).
+    pub fn checkpoint_save(&self, b: &B, buf: &mut [u8]) -> Result<usize> {
+        let need = checkpoint_size();
+        if buf.len() < need {
+            return Err(SnapErr::BufferTooSmall { need, got: buf.len() }.into());
+        }
+        buf[0..4].copy_from_slice(&NH_CKPT_MAGIC.to_le_bytes());
+        buf[4..8].copy_from_slice(&(self.pos as u32).to_le_bytes());
+        buf[8..16].copy_from_slice(&self.epoch().to_le_bytes());
+        let n = HEADER + Self::download_parts(b, &self.state_parts(self.pos, false), &mut buf[HEADER..need])?;
+        debug_assert_eq!(n, need);
+        Ok(n)
+    }
+
+    /// Go back to a [`Self::checkpoint_save`] checkpoint. `Ok(false)`
+    /// (nothing changed) if its K / V rows were overwritten since: a
+    /// pass after a reset or a load wrote below its position (a reset
+    /// or load alone does not count).
+    pub fn checkpoint_load(&mut self, b: &mut B, buf: &[u8]) -> Result<bool> {
+        let need = checkpoint_size();
+        if buf.len() < need {
+            return Err(SnapErr::Truncated { layer: 0, need, got: buf.len() }.into());
+        }
+        let magic = u32::from_le_bytes(buf[0..4].try_into().unwrap());
+        if magic != NH_CKPT_MAGIC {
+            return Err(SnapErr::BadMagic { got: magic, want: NH_CKPT_MAGIC }.into());
+        }
+        let pos = u32::from_le_bytes(buf[4..8].try_into().unwrap()) as usize;
+        let epoch = u64::from_le_bytes(buf[8..16].try_into().unwrap());
+        if pos > self.n_ctx {
+            return Err(SnapErr::LenOverflow { layer: 0, len: pos as i32, max: self.n_ctx }.into());
+        }
+        if !self.kv_intact(epoch, pos) {
+            return Ok(false);
+        }
+        Self::upload_parts(b, &self.state_parts(pos, false), &buf[HEADER..need])?;
+        self.rewind_pending = true;
+        self.pos = pos;
+        Ok(true)
+    }
+}
+
+/// Checkpoint magic `NHC1` ([`NhEngine::checkpoint_save`]).
+pub const NH_CKPT_MAGIC: u32 = u32::from_le_bytes(*b"NHC1");
+
+/// Rewinds remembered for [`NhEngine::checkpoint_load`]'s check; a
+/// checkpoint older than that many counts as overwritten.
+const MAX_REWINDS: usize = 4096;
+
+/// Bytes of a [`NhEngine::checkpoint_save`] checkpoint (any position).
+pub fn checkpoint_size() -> usize {
+    let c = nh_config();
+    HEADER + c.count(NhLayer::Mamba) * 4 * (c.conv_state_len() + c.ssm_state_len())
 }
 
 #[cfg(test)]

@@ -917,8 +917,10 @@ impl RsCtx<MetalBackend> {
         // Nemotron-H's sequence state lives in its engine too.
         #[cfg(feature = "model-nemotron-h-30b-a3b")]
         let layer_states = alloc_layer_states_range(n_ctx, 0..0, config.kv_format);
+        // Its checkpoints keep the Mamba state only (the K / V rows stay
+        // in the caches): one size at any position.
         #[cfg(feature = "model-nemotron-h-30b-a3b")]
-        let checkpoint_slot_bytes = model_layer::nemotron_h::engine::state_size_at(n_ctx);
+        let checkpoint_slot_bytes = model_layer::nemotron_h::engine::checkpoint_size();
         // This family's sequence state lives in its engine (`q38_ctx`).
         #[cfg(feature = "model-qwen3-8-flash-next")]
         let layer_states = alloc_layer_states_range(n_ctx, 0..0, config.kv_format);
@@ -4400,7 +4402,11 @@ impl RsCtx<MetalBackend> {
     /// calls [`Self::state_save`] into it — drains pending GPU work
     /// and serializes the full ctx (linear-attn recurrence + full-attn
     /// KV) into the wire format. Bytes-per-snapshot grow with KV
-    /// length at `pos`.
+    /// length at `pos`. Nemotron-H's keep the Mamba state only, one
+    /// size at any position: the K / V rows stay in the caches, and
+    /// `restore_to` returns `NoCheckpoint` once new tokens after a
+    /// rewind below `pos` (`memory_seq_rm(.., 0, -1)`, a restore to an
+    /// earlier checkpoint, a `state_load`) have overwritten them.
     ///
     /// Eviction: if storing this snapshot pushes the count past
     /// `max_checkpoints`, evict from the LRU front while skipping
@@ -4440,16 +4446,42 @@ impl RsCtx<MetalBackend> {
                 .pop()
                 .ok_or(snapshot::state_snapshot::StateSnapshotError::CheckpointsFull { max })?
         };
-        let need = self.state_size();
+        let need = self.checkpoint_bytes();
         debug_assert!(need <= buf.capacity(), "checkpoint {need} B > slot {} B", buf.capacity());
         buf.resize(need, 0);
-        if let Err(e) = self.state_save(&mut buf) {
+        if let Err(e) = self.checkpoint_save(&mut buf) {
             self.checkpoint_spare.push(buf);
             return Err(e);
         }
         self.checkpoints.insert(pos, buf);
         self.checkpoint_order.push_back(pos);
         Ok(())
+    }
+
+    /// Bytes of a checkpoint of the current state: [`Self::state_size`],
+    /// except Nemotron-H's, which leaves its K / V rows in the caches
+    /// (`NhEngine::checkpoint_save`).
+    fn checkpoint_bytes(&self) -> usize {
+        #[cfg(feature = "model-nemotron-h-30b-a3b")]
+        return model_layer::nemotron_h::engine::checkpoint_size();
+        #[cfg(not(feature = "model-nemotron-h-30b-a3b"))]
+        self.state_size()
+    }
+
+    fn checkpoint_save(&mut self, buf: &mut [u8]) -> Result<usize, snapshot::state_snapshot::StateSnapshotError> {
+        #[cfg(feature = "model-nemotron-h-30b-a3b")]
+        return self.nh_checkpoint_save(buf);
+        #[cfg(not(feature = "model-nemotron-h-30b-a3b"))]
+        self.state_save(buf)
+    }
+
+    /// `Ok(false)`: the checkpoint can no longer be restored (nothing
+    /// changed).
+    fn checkpoint_load(&mut self, buf: &[u8]) -> Result<bool, snapshot::state_snapshot::StateSnapshotError> {
+        #[cfg(feature = "model-nemotron-h-30b-a3b")]
+        return self.nh_checkpoint_load(buf);
+        #[cfg(not(feature = "model-nemotron-h-30b-a3b"))]
+        self.state_load(buf).map(|()| true)
     }
 
     /// Evict the oldest checkpoint other than pos 0 and `keep`; its
@@ -4480,8 +4512,8 @@ impl RsCtx<MetalBackend> {
         &mut self,
         pos: i32,
     ) -> Result<(), snapshot::state_snapshot::StateSnapshotError> {
-        let mut buf = vec![0u8; self.state_size()];
-        self.state_save(&mut buf)?;
+        let mut buf = vec![0u8; self.checkpoint_bytes()];
+        self.checkpoint_save(&mut buf)?;
 
         match self.checkpoints.insert(pos, buf) {
             Some(_) => {
@@ -4526,7 +4558,17 @@ impl RsCtx<MetalBackend> {
             .checkpoints
             .remove(&pos)
             .ok_or(CheckpointError::NoCheckpoint { pos })?;
-        let loaded = self.state_load(&buf);
+        let loaded = match self.checkpoint_load(&buf) {
+            Ok(true) => Ok(()),
+            Ok(false) => {
+                // Its K / V rows were overwritten since (Nemotron-H): it
+                // can never be restored again.
+                self.checkpoint_order.retain(|&p| p != pos);
+                self.release_checkpoint(buf);
+                return Err(CheckpointError::NoCheckpoint { pos });
+            }
+            Err(e) => Err(e),
+        };
         self.checkpoints.insert(pos, buf);
         loaded.map_err(CheckpointError::Snapshot)?;
 

@@ -29,6 +29,13 @@ use streammoe::{Ctx, OpenConfig};
 const TOL: f32 = 1e-4;
 const GIB: u64 = 1 << 30;
 
+/// The tests run one at a time: the footprint test reads the process's
+/// lifetime peak, which the others' contexts would raise.
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    static M: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    M.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn tiny_dir() -> Option<PathBuf> {
     let d = PathBuf::from(std::env::var_os("STREAMMOE_NH_TINY")?);
     d.join("goldens.safetensors").is_file().then_some(d)
@@ -98,11 +105,13 @@ fn open(model: &Path, n_ctx: usize, cap: Option<u64>) -> Ctx {
 
 /// Every golden prompt (7, 40 and 300 tokens), under a 2 GiB cap:
 /// `eval_token` row by row over the prompt and the golden decode
-/// tokens, then `eval_prompt` over the whole prompt (300 tokens run as
-/// a 256-token chunk plus 44) for its last row, and decode continuing
-/// from it.
+/// tokens, then `eval_prompt` over the whole prompt (one pass: the
+/// chunk is clamped to `n_ctx`; the engine tests and
+/// `long_prefill_checkpoint_stays_in_plan` cover several) for its last
+/// row, and decode continuing from it.
 #[test]
 fn ctx_matches_goldens_under_cap() {
+    let _serial = serial();
     let Some(dir) = tiny_dir() else {
         eprintln!("[nemotron_h_engine] STREAMMOE_NH_TINY unset: skipped");
         return;
@@ -153,6 +162,7 @@ fn ctx_matches_goldens_under_cap() {
 /// `memory_clear` + `state_load`, against the goldens.
 #[test]
 fn state_save_load_continues_on_goldens() {
+    let _serial = serial();
     let Some(dir) = tiny_dir() else {
         eprintln!("[nemotron_h_engine] STREAMMOE_NH_TINY unset: skipped");
         return;
@@ -194,6 +204,7 @@ fn state_save_load_continues_on_goldens() {
 /// not continue the sequence is an error, not a silent wrong answer.
 #[test]
 fn seq_rm_only_whole_sequence() {
+    let _serial = serial();
     let Some(dir) = tiny_dir() else {
         eprintln!("[nemotron_h_engine] STREAMMOE_NH_TINY unset: skipped");
         return;
@@ -220,6 +231,7 @@ fn seq_rm_only_whole_sequence() {
 /// logits are identical over the 40-token prompt and its decode tokens.
 #[test]
 fn hot_tier_does_not_change_logits() {
+    let _serial = serial();
     let Some(dir) = tiny_dir() else {
         eprintln!("[nemotron_h_engine] STREAMMOE_NH_TINY unset: skipped");
         return;
@@ -257,6 +269,7 @@ fn hot_tier_does_not_change_logits() {
 /// not run wrong.
 #[test]
 fn unsupported_config_is_refused() {
+    let _serial = serial();
     let Some(dir) = tiny_dir() else {
         eprintln!("[nemotron_h_engine] STREAMMOE_NH_TINY unset: skipped");
         return;
@@ -276,6 +289,7 @@ fn unsupported_config_is_refused() {
 /// restore is bit-identical, with the checkpoint inside the cap.
 #[test]
 fn checkpoint_restore_round_trip() {
+    let _serial = serial();
     let Some(dir) = tiny_dir() else {
         eprintln!("[nemotron_h_engine] STREAMMOE_NH_TINY unset: skipped");
         return;
@@ -307,4 +321,97 @@ fn checkpoint_restore_round_trip() {
     ctx.restore_to(cut as i32).unwrap();
     assert_eq!(ctx.memory_seq_pos_max(0), cut as i32 - 1);
     assert_eq!(run(&mut ctx), first, "restore_to");
+}
+
+/// A long prefill, a checkpoint at its end, a restore and a state
+/// save stay inside what the plan committed at open: the checkpoint
+/// buffers are preallocated, so none of these may allocate a copy of
+/// the sequence state (the K / V rows grow with the position — at
+/// 32K tokens on the 30B-A3B a copy is 0.4 GiB, which a 5 GiB cap's
+/// first decode once reported as over the budget). The peak footprint
+/// after open may grow by at most `SLACK` while the state is ~120 MiB.
+#[test]
+fn long_prefill_checkpoint_stays_in_plan() {
+    let _serial = serial();
+    let Some(dir) = tiny_dir() else {
+        eprintln!("[nemotron_h_engine] STREAMMOE_NH_TINY unset: skipped");
+        return;
+    };
+    const SLACK: u64 = 48 << 20;
+    let n_ctx = 32_768;
+    let n = 30_000;
+    let cfg = OpenConfig { n_ctx, mem_cap: Some(2 * GIB), max_checkpoints: 2, ..OpenConfig::default() };
+    let mut ctx = open_cfg(&dir.join("streammoe"), &cfg).expect("open");
+    let v = ctx.n_vocab();
+    let mut logits = vec![0.0f32; v];
+    let ids: Vec<i32> = (0..n).map(|i| ((i * 7919 + 13) % (v - 2)) as i32).collect();
+    let mib = |b: u64| b as f64 / (1u64 << 20) as f64;
+    // The first pass's one-time cost (pipelines, driver state: ~70 MiB
+    // here, flat in the prompt length) is the runtime overhead's.
+    ctx.eval_prompt(&ids[..300], 0, 0, &mut logits).unwrap();
+    ctx.memory_clear();
+    let fp0 = ctx.footprint().expect("footprint");
+    let mark = |what: &str, ctx: &Ctx| {
+        let fp = ctx.footprint().unwrap();
+        eprintln!("[nemotron_h_engine] {what:<16} current {:8.1} MiB  peak {:8.1} MiB  (+{:.1} MiB over the open peak)",
+                  mib(fp.current), mib(fp.peak), mib(fp.peak.saturating_sub(fp0.peak)));
+        fp
+    };
+    mark("open", &ctx);
+    let half = n / 2;
+    ctx.eval_prompt(&ids[..half], 0, 0, &mut logits).unwrap();
+    mark("prefill half", &ctx);
+    ctx.checkpoint_pos(half as i32).unwrap();
+    mark("checkpoint half", &ctx);
+    ctx.eval_prompt(&ids[half..], half, 0, &mut logits).unwrap();
+    mark("prefill all", &ctx);
+    eprintln!("[nemotron_h_engine] state at {n}: {:.1} MiB", mib(ctx.state_size() as u64));
+    ctx.checkpoint_pos(n as i32).unwrap();
+    mark("checkpoint end", &ctx);
+    let mut want = vec![0.0f32; v];
+    ctx.eval_token(ids[0], n, 0, &mut want).unwrap();
+    mark("decode", &ctx);
+    ctx.restore_to(half as i32).unwrap();
+    mark("restore half", &ctx);
+    ctx.eval_prompt(&ids[half..], half, 0, &mut logits).unwrap();
+    ctx.eval_token(ids[0], n, 0, &mut logits).unwrap();
+    assert_eq!(logits, want, "restored at {half}, the same tokens again");
+    let want_end = want.clone();
+    let fp = mark("prefill again", &ctx);
+    assert!(fp.peak <= fp0.peak + SLACK,
+            "peak {:.1} MiB is {:.1} MiB over the open peak", mib(fp.peak), mib(fp.peak - fp0.peak));
+    // `state_save` / `state_load` write and read the caller's buffer in
+    // place: the peak may rise by that buffer only.
+    let mut snap = vec![0u8; ctx.state_size()];
+    ctx.state_save(&mut snap).unwrap();
+    ctx.eval_token(ids[1], n + 1, 0, &mut want).unwrap();
+    // (`memory_clear` would drop the checkpoints; this reset keeps them.)
+    assert!(ctx.memory_seq_rm(0, 0, -1));
+    ctx.state_load(&snap).unwrap();
+    let fp = mark("state save + load", &ctx);
+    assert!(fp.peak <= fp0.peak + snap.len() as u64 + SLACK, "state_save / state_load copied the state");
+    drop(snap);
+    ctx.eval_token(ids[1], n + 1, 0, &mut logits).unwrap();
+    assert_eq!(logits, want, "after state_load");
+    // The checkpoints keep no K / V rows: once something may have
+    // rewritten them (a `state_load`, a reset and new tokens),
+    // restoring is refused, not wrong. `memory_seq_rm(0, 0, -1)`
+    // resets the sequence and keeps the checkpoints.
+    let refused = |ctx: &mut Ctx, p: usize| {
+        matches!(ctx.restore_to(p as i32), Err(streammoe::CheckpointError::NoCheckpoint { .. }))
+    };
+    assert!(refused(&mut ctx, half), "a checkpoint from before a state_load must be refused");
+    assert!(ctx.memory_seq_rm(0, 0, -1));
+    ctx.eval_prompt(&ids[..half], 0, 0, &mut logits).unwrap();
+    ctx.checkpoint_pos(half as i32).unwrap();
+    ctx.restore_to(half as i32).unwrap();
+    // A reset alone writes no K / V row.
+    assert!(ctx.memory_seq_rm(0, 0, -1));
+    ctx.restore_to(half as i32).unwrap();
+    ctx.eval_prompt(&ids[half..], half, 0, &mut logits).unwrap();
+    ctx.eval_token(ids[0], n, 0, &mut logits).unwrap();
+    assert_eq!(logits, want_end, "restored after a reset");
+    assert!(ctx.memory_seq_rm(0, 0, -1));
+    ctx.eval_prompt(&ids[1..200], 0, 0, &mut logits).unwrap();
+    assert!(refused(&mut ctx, half), "a checkpoint whose K / V rows were overwritten must be refused");
 }
