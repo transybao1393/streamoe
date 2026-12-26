@@ -77,7 +77,7 @@ streammoe-serve: OpenAI-compatible server for a streammoe model (docs/serve.md)
   --api-key KEY        require `Authorization: Bearer KEY`
   --alias NAME         model name the API reports                    [folder name]
   --kv f32|f16|turbo4|turbo3   KV cache format                       [f32]
-  --prefetch N         experts read ahead per layer                  [6; 4 for q38/qnext]
+  --prefetch N         experts read ahead per layer                  [6; 4 q38/qnext; 2 nh]
   --guess cross|prev   prefetch guess                                [cross]
   --spec               speculative decoding for greedy requests (-np 1)
   --spec-min-match N   lookup match needed to draft                  [8]
@@ -675,8 +675,15 @@ fn main() {
     if let Some(n) = o.attn_threads {
         cfg.attn_threads = n;
     }
-    // Qwen3-Next and Qwen3.8-Flash-Next read 4 ahead (docs/design-notes.md).
-    let prefetch_default = if cfg!(any(feature = "qnext", feature = "q38")) { 4 } else { 6 };
+    // Qwen3-Next and Qwen3.8-Flash-Next read 4 ahead (docs/design-notes.md);
+    // Nemotron-H 2 (its MoE layer's guess for the next one, docs/technical.md).
+    let prefetch_default = if cfg!(feature = "nh") {
+        2
+    } else if cfg!(any(feature = "qnext", feature = "q38")) {
+        4
+    } else {
+        6
+    };
     cfg.prefetch_experts = Some(o.prefetch.unwrap_or(prefetch_default));
     let fast_dir = o.fast_dir.as_ref()
         .map(|d| d.join(root.file_name().expect("root dir name")))
