@@ -33,11 +33,12 @@ use rayon::prelude::*;
 
 use super::config::{nh_config, NhConfig, NhLayer};
 use super::engine_exec::{retag, run_steps, run_steps_nowait, ExpertSrc, FBuf, FamOp, NhExec, Step};
+use super::prefetch::{Ahead, NhPrefetch};
 use crate::riir::backend::buftype::Buf;
 use crate::riir::backend::{BufId, BufferPool, GraphError, Op, WeightRef};
 use crate::riir::io::embedding::embed_lookup;
 use crate::riir::io::expert_io::{ExpertFiles, ExpertIoError};
-use crate::riir::io::io_stats::ReadKind;
+use crate::riir::io::io_stats::{guess_overlap, Guesser, ReadKind};
 use crate::riir::io::weight_file::WeightFile;
 use crate::riir::moe::moe_router::build_expert_buckets;
 use crate::riir::snapshot::state_snapshot::StateSnapshotError as SnapErr;
@@ -258,6 +259,10 @@ struct Bufs {
     /// [`staging_slots`] experts of `expert_size` bytes.
     staging: FBuf,
     logits: FBuf,
+    /// Decode's cross-layer guess: the next MoE layer's norm and router
+    /// logits on this MoE layer's input (one row).
+    g_normed: FBuf,
+    g_router: FBuf,
 }
 
 /// Per-layer sequence state.
@@ -415,6 +420,12 @@ pub struct NhEngine<B: NhExec> {
     /// The position moved back (a reset, a checkpoint load) and nothing
     /// was written since: the next pass records where it writes.
     rewind_pending: bool,
+    /// Decode's cross-layer expert prefetch ([`Self::set_prefetch`]).
+    pf: NhPrefetch,
+    /// Per layer: the next MoE layer after it, and each MoE layer's
+    /// ordinal (its read-ahead set is the ordinal's parity).
+    next_moe: Vec<Option<usize>>,
+    moe_ord: Vec<usize>,
 }
 
 impl<B: NhExec> NhEngine<B> {
@@ -471,6 +482,8 @@ impl<B: NhExec> NhEngine<B> {
             b_wts: alloc(b, rows, "nh.b_wts")?,
             staging: alloc(b, (slots * expert_size).div_ceil(4), "nh.staging")?,
             logits: alloc(b, cfg.vocab, "nh.logits")?,
+            g_normed: alloc(b, h, "nh.guess_normed")?,
+            g_router: alloc(b, cfg.num_experts, "nh.guess_router")?,
         };
         let mut layers = Vec::with_capacity(cfg.layers.len());
         for kind in &cfg.layers {
@@ -486,6 +499,9 @@ impl<B: NhExec> NhEngine<B> {
                 NhLayer::Moe => LayerBufs::Moe,
             });
         }
+        let moe: Vec<usize> = (0..cfg.layers.len()).filter(|&l| cfg.layers[l] == NhLayer::Moe).collect();
+        let next_moe = (0..cfg.layers.len()).map(|l| moe.iter().copied().find(|&m| m > l)).collect();
+        let moe_ord = (0..cfg.layers.len()).map(|l| moe.iter().filter(|&&m| m < l).count()).collect();
         let mut e = Self {
             fam,
             cfg,
@@ -502,6 +518,9 @@ impl<B: NhExec> NhEngine<B> {
             rewinds: Default::default(),
             rewind_base: 0,
             rewind_pending: false,
+            pf: NhPrefetch::new(0),
+            next_moe,
+            moe_ord,
         };
         e.reset(b)?;
         Ok(e)
@@ -526,6 +545,22 @@ impl<B: NhExec> NhEngine<B> {
 
     pub fn prefill_chunk(&self) -> usize {
         self.chunk
+    }
+
+    /// Read ahead up to `n` experts per MoE layer in decode (0 = off),
+    /// bounded by the staging: two sets of read-ahead slots after the
+    /// top-k a token's misses use. Returns the number in effect.
+    pub fn set_prefetch(&mut self, n: usize) -> usize {
+        self.pf.drain_all();
+        let k = self.cfg.top_k;
+        self.pf.max = n.min(k).min(self.slots.saturating_sub(k) / 2);
+        self.pf.guess = None;
+        self.pf.max
+    }
+
+    /// Experts per MoE layer decode reads ahead.
+    pub fn prefetch(&self) -> usize {
+        self.pf.max
     }
 
     pub fn staging_slots(&self) -> usize {
@@ -597,6 +632,21 @@ impl<B: NhExec> NhEngine<B> {
 
     /// One pass of `tokens` (at most the buffers' rows).
     pub fn forward_chunk(
+        &mut self,
+        b: &mut B,
+        wf: &WeightFile,
+        experts: &ExpertFiles,
+        io_pool: &rayon::ThreadPool,
+        tokens: &[i32],
+        logits: Option<&mut [f32]>,
+    ) -> Result<()> {
+        let r = self.forward_pass(b, wf, experts, io_pool, tokens, logits);
+        // No read ahead outlives the pass (`prefetch` module docs).
+        self.pf.drain_all();
+        r
+    }
+
+    fn forward_pass(
         &mut self,
         b: &mut B,
         wf: &WeightFile,
@@ -807,21 +857,65 @@ impl<B: NhExec> NhEngine<B> {
         let c = self.cfg.clone();
         let (h, k, ne, si) = (c.hidden, c.top_k, c.num_experts, c.shared_intermediate);
         let nt = n as u32;
+        // Decode reads the next MoE layer's guessed experts ahead.
+        let ahead = n == 1 && self.pf.max > 0;
+        let next = if ahead { self.next_moe[l] } else { None };
         let Mixer::Moe(m) = &self.w.layers[l].mixer else { unreachable!("layer {l} is MoE") };
         let bu = &self.bufs;
         steps.push(matvec("nh.moe.router", m.router, bu.normed, bu.router, h, ne, nt));
         steps.push(Step::G(Op::ZeroBuffer { label: "nh.moe.out_sum_zero", buf: t(bu.out_sum), n_bytes: nt * h as u32 * 4 }));
+        if let Some(ln) = next {
+            // The next MoE layer's norm and router on this layer's input.
+            let Mixer::Moe(mn) = &self.w.layers[ln].mixer else { unreachable!("layer {ln} is MoE") };
+            steps.push(Step::G(Op::RmsNormBf16NTokens {
+                label: "nh.moe.guess_norm",
+                x: t(bu.h),
+                weight_off: self.w.layers[ln].norm,
+                out: t(bu.g_normed),
+                dim: h as u32,
+                n_tokens: 1,
+                eps: c.eps,
+            }));
+            steps.push(matvec("nh.moe.guess_router", mn.router, bu.g_normed, bu.g_router, h, ne, 1));
+        }
         self.flush(b, steps, "nh.moe.router")?;
         let logits = download(b, self.bufs.router, n * ne)?;
         let (mut idx, mut wts) = (vec![0i32; n * k], vec![0.0f32; n * k]);
         let Mixer::Moe(m) = &self.w.layers[l].mixer else { unreachable!() };
         route_sigmoid(&logits, &m.bias, n, k, c.routed_scaling, &mut idx, &mut wts);
+        if ahead {
+            if let Some((gl, g)) = self.pf.guess.take() {
+                if gl == l {
+                    experts.counters().record_guess(Guesser::CrossLayer, k as u64, guess_overlap(&g, &idx));
+                }
+            }
+        }
+        // The next layer's guess: its top-k, the strongest not in the
+        // hot tier read ahead.
+        let mut ahead_read: Option<(usize, Vec<usize>)> = None;
+        if let Some(ln) = next {
+            let gl = download(b, self.bufs.g_router, ne)?;
+            let Mixer::Moe(mn) = &self.w.layers[ln].mixer else { unreachable!() };
+            let (mut gi, mut gw) = (vec![0i32; k], vec![0.0f32; k]);
+            route_sigmoid(&gl, &mn.bias, 1, k, c.routed_scaling, &mut gi, &mut gw);
+            let hot = experts.hot_tier();
+            let read: Vec<usize> = gi
+                .iter()
+                .map(|&e| e as usize)
+                .filter(|&e| !hot.is_some_and(|t| t.contains(ln, e)))
+                .take(self.pf.max)
+                .collect();
+            self.pf.guess = Some((ln, gi));
+            ahead_read = Some((ln, read));
+        }
         let bk = build_expert_buckets(&idx, &wts, n, k, ne);
         let nb = bk.expert_ids.len();
         for bi in 0..nb {
             experts.record_pick(l, bk.expert_ids[bi] as usize, bk.offsets[bi + 1] - bk.offsets[bi]);
         }
         let kind = if n > 1 { ReadKind::Prefill } else { ReadKind::Demand };
+        let es = self.expert_size;
+        let sp = self.staging_ptr(b)?;
         // Each bucket's weights: a hot-tier slot bound in place (looked
         // up before any read below can admit over it; the lookup pins
         // the slot for this pass), else a staging slot.
@@ -834,6 +928,20 @@ impl<B: NhExec> NhEngine<B> {
                     if kind == ReadKind::Prefill {
                         experts.counters().record_prefill_hot(l, 1);
                     }
+                }
+            }
+        }
+        // Experts read ahead for this layer: done ones run early, the
+        // ones still in flight after this layer's own reads.
+        let set = self.moe_ord[l] % 2;
+        let mut ready: Vec<(usize, usize)> = Vec::new();
+        let mut pending: Vec<(usize, usize)> = Vec::new();
+        if ahead {
+            for bi in (0..nb).filter(|&bi| hot_at[bi].is_none()) {
+                match self.pf.lookup(set, l, bk.expert_ids[bi] as usize) {
+                    Ahead::Ready(s) => ready.push((bi, s)),
+                    Ahead::Pending(i) => pending.push((bi, i)),
+                    Ahead::No => {}
                 }
             }
         }
@@ -851,39 +959,52 @@ impl<B: NhExec> NhEngine<B> {
                 self.expert_steps(&bk.offsets, bi, ExpertSrc::Ext(x), off, steps);
             }
         }
+        let staging = ExpertSrc::Pool(self.bufs.staging);
+        for &(bi, s) in &ready {
+            self.expert_steps(&bk.offsets, bi, staging, (s * es) as u64, steps);
+        }
         run_steps_nowait(b, &self.fam, steps, "nh.moe.early")?;
         steps.clear();
-        let es = self.expert_size;
-        let misses: Vec<usize> = (0..nb).filter(|&bi| hot_at[bi].is_none()).collect();
+        let is_ahead = |bi: usize| ready.iter().chain(&pending).any(|&(x, _)| x == bi);
+        let misses: Vec<usize> = (0..nb).filter(|&bi| hot_at[bi].is_none() && !is_ahead(bi)).collect();
         for (i, batch) in misses.chunks(self.slots).enumerate() {
             if i > 0 {
                 // The previous batch reads the staging.
                 self.flush(b, steps, "nh.moe.experts")?;
             }
             let ids: Vec<usize> = batch.iter().map(|&bi| bk.expert_ids[bi] as usize).collect();
-            let staging = self.bufs.staging;
             tmark("io_start");
-            let read = b
-                .pool_mut()
-                .with_bytes_mut(staging, |s: &mut [u8]| -> std::result::Result<(), ExpertIoError> {
-                    io_pool.install(|| {
-                        s[..ids.len() * es].par_chunks_mut(es).zip(ids.par_iter()).try_for_each(|(dst, &e)| {
-                            if hot.is_some() {
-                                // Looked up above: a miss.
-                                experts.read_expert_disk_as(kind, l, e, dst)
-                            } else {
-                                experts.read_expert_as(kind, l, e, dst)
-                            }
-                        })
-                    })
+            // SAFETY: the staging's first `ids.len()` slots (at most
+            // top-k in decode, below every read-ahead slot); no GPU work
+            // in flight reads them (the last wait was this layer's
+            // router or the previous batch).
+            let s = unsafe { std::slice::from_raw_parts_mut(sp, ids.len() * es) };
+            io_pool.install(|| {
+                s.par_chunks_mut(es).zip(ids.par_iter()).try_for_each(|(dst, &e)| {
+                    if hot.is_some() {
+                        // Looked up above: a miss.
+                        experts.read_expert_disk_as(kind, l, e, dst)
+                    } else {
+                        experts.read_expert_as(kind, l, e, dst)
+                    }
                 })
-                .map_err(|e| NhEngineError::Other(format!("staging: {e}")))?;
-            read?;
+            })?;
             tmark("io_end");
-            let staging = ExpertSrc::Pool(self.bufs.staging);
             for (slot, &bi) in batch.iter().enumerate() {
                 self.expert_steps(&bk.offsets, bi, staging, (slot * es) as u64, steps);
             }
+        }
+        // This layer's own reads are done: start the next layer's, then
+        // take the read ahead still in flight.
+        self.issue_ahead(ahead_read.take(), sp, experts, io_pool);
+        for &(bi, e) in &pending {
+            let Some(s) = self.pf.wait(set, e) else {
+                return Err(NhEngineError::Other(format!("layer {l}: read ahead of expert {} failed", bk.expert_ids[bi])));
+            };
+            self.expert_steps(&bk.offsets, bi, staging, (s * es) as u64, steps);
+        }
+        if ahead {
+            experts.counters().record_decode_layer(l, 0, (ready.len() + pending.len()) as u64);
         }
         let bu = &self.bufs;
         let nh = nt * h as u32;
@@ -901,6 +1022,24 @@ impl<B: NhExec> NhEngine<B> {
             self.flush(b, steps, "nh.moe.experts")?;
         }
         Ok(())
+    }
+
+    /// The staging's bytes (a pool buffer allocated with the engine:
+    /// the address holds for its life).
+    fn staging_ptr(&self, b: &mut B) -> Result<*mut u8> {
+        b.pool_mut()
+            .with_bytes_mut(self.bufs.staging, |s: &mut [u8]| s.as_mut_ptr())
+            .map_err(|e| NhEngineError::Other(format!("staging: {e}")))
+    }
+
+    /// Start reading `read` = `(layer, experts)` ahead into that layer's
+    /// set of slots (after the top-k demand slots).
+    fn issue_ahead(&mut self, read: Option<(usize, Vec<usize>)>, sp: *mut u8, experts: &ExpertFiles, io_pool: &rayon::ThreadPool) {
+        let Some((ln, ids)) = read else { return };
+        let set = self.moe_ord[ln] % 2;
+        let base = self.cfg.top_k + set * self.pf.max;
+        // The CPU backend's buffers are no shared memory: wait here.
+        self.pf.issue(set, ln, ids, base, sp, self.expert_size, experts, io_pool, !B::BINDS_EXT);
     }
 
     /// `down(relu²(up(rows)))` of bucket `bi` (rows `offsets[bi] ..
