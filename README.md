@@ -191,7 +191,9 @@ the base URL `http://127.0.0.1:8080/v1` and any key (or your
 
 Supported: chat and text completions, streaming, temperature, top-p,
 top-k, min-p, seed, stop strings, presence and frequency penalties,
-thinking on or off per request, `/v1/models`, `/health`, `/tokenize`,
+thinking on or off per request, JSON output that follows a schema
+(`response_format`, [structured output](docs/serve.md#structured-output)),
+`/v1/models`, `/health`, `/tokenize`,
 `/slots` and Prometheus `/metrics`. A continued conversation reuses
 what the server already computed, so only the new message is
 processed. Not supported yet: JSON mode and grammars, tool calls,
