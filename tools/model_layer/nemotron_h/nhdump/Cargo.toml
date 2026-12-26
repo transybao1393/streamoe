@@ -1,0 +1,17 @@
+# nhdump: the engine's logits for a token list, for compare_layerwise.py.
+#   cargo build --release --manifest-path tools/model_layer/nemotron_h/nhdump/Cargo.toml
+[package]
+name = "nhdump"
+version = "0.0.0"
+edition = "2021"
+publish = false
+license = "MIT AND LicenseRef-PolyForm-Noncommercial-1.0.0"
+
+[dependencies]
+streammoe = { path = "../../../../crates/streammoe", features = ["model-nemotron-h-30b-a3b"] }
+
+# Standalone, like tools/serve: not a workspace member.
+[workspace]
+
+[profile.release]
+debug = false
