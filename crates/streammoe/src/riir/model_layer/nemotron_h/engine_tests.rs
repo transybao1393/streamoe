@@ -448,3 +448,52 @@ fn kv_format_state_round_trip() {
         assert!(o.state_load(&mut b, &snap).is_err(), "{other:?} loaded a {fmt:?} snapshot");
     }
 }
+
+/// Layer-major prefill (`NhEngine::with_window`) vs chunk by chunk over
+/// the same chunks, on Metal and on the CPU backend: the last prompt
+/// row and the decode rows after it bit-identical (the same GEMMs and
+/// the same sum order), over windows that hold the whole prompt or cut
+/// it (a short last window, one of a single chunk), and staging slots
+/// that split each layer's experts into many groups (odd, and fewer
+/// than a chunk routes to).
+#[test]
+fn layer_major_window_matches_chunked_bit_for_bit() {
+    let Some(dir) = tiny_dir() else {
+        eprintln!("[nh engine] STREAMMOE_NH_TINY unset: skipped");
+        return;
+    };
+    let gs = goldens(&dir);
+    let m = open_model(&dir);
+    let pool = io_pool();
+    let g = gs.iter().max_by_key(|g| g.ids.len()).unwrap();
+    fn rows<B: NhExec>(b: &mut B, m: &Model, pool: &rayon::ThreadPool, g: &Golden, chunk: usize, slots: usize, window: usize) -> Vec<Vec<f32>> {
+        let v = VARIANT.vocab_size;
+        let mut e = NhEngine::with_window(b, &m.wf, 512, m.experts.expert_size(), chunk, slots, window).expect("engine");
+        assert_eq!(e.prefill_window() > 0, window > chunk, "window {window}, chunk {chunk}");
+        let mut l = vec![0.0f32; v];
+        e.eval(b, &m.wf, &m.experts, pool, &g.ids, Some(&mut l)).unwrap();
+        let mut out = vec![l.clone()];
+        for &tok in &g.decode {
+            e.step(b, &m.wf, &m.experts, pool, tok, Some(&mut l)).unwrap();
+            out.push(l.clone());
+        }
+        assert_eq!(e.pos(), g.ids.len() + g.decode.len());
+        out
+    }
+    let mut gb = metal(&dir);
+    let mut cb = cpu(&dir);
+    let last = g.ids.len() - 1;
+    for (chunk, slots, window) in [(64, 16, 512), (64, 6, 192), (37, 7, 74), (128, 3, 256), (100, 16, 200)] {
+        let want = rows(&mut gb, &m, &pool, g, chunk, slots, 0);
+        let got = rows(&mut gb, &m, &pool, g, chunk, slots, window);
+        assert_eq!(got, want, "metal: chunk {chunk}, {slots} slots, window {window}");
+        assert!(rel_err(&got[0], &g.rows[last]) <= TOL_GOLDEN);
+        let wantc = rows(&mut cb, &m, &pool, g, chunk, slots, 0);
+        let gotc = rows(&mut cb, &m, &pool, g, chunk, slots, window);
+        assert_eq!(gotc, wantc, "cpu: chunk {chunk}, {slots} slots, window {window}");
+        let ec = got.iter().zip(&gotc).fold(0.0f32, |w, (a, b)| w.max(rel_err(b, a)));
+        assert!(ec <= TOL_CPU_METAL, "cpu vs metal {ec}");
+        eprintln!("[nh engine] window {window}, chunk {chunk}, {slots} slots: bit-identical to chunked; vs golden {:.3e}, cpu vs metal {ec:.3e}",
+                  rel_err(&got[0], &g.rows[last]));
+    }
+}

@@ -65,6 +65,9 @@ pub enum NhEngineError {
 
 type Result<T> = std::result::Result<T, NhEngineError>;
 
+#[path = "engine_window.rs"]
+mod window;
+
 /// Snapshot magic `NHS1` and version: v1 is the f32 KV layout; v2
 /// (any other [`KvFormat`]) adds the format's code after the 16-byte
 /// header and stores the K / V rows as the cache holds them.
@@ -104,6 +107,47 @@ pub const DEFAULT_CHUNK: usize = 1024;
 pub fn prefill_chunk(n_ctx: usize) -> usize {
     let c = std::env::var("STREAMMOE_NH_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(DEFAULT_CHUNK);
     c.clamp(1, n_ctx.max(1))
+}
+
+/// Default layer-major prefill window (tokens); `STREAMMOE_NH_WINDOW`
+/// overrides it, `0` turns layer-major prefill off.
+pub const DEFAULT_WINDOW: usize = 8192;
+
+/// The layer-major window for `n_ctx` and a prefill chunk of `chunk`:
+/// whole chunks, at most `n_ctx`; `0` (off) unless it holds more than
+/// one chunk.
+pub fn prefill_window(n_ctx: usize, chunk: usize) -> usize {
+    let w = std::env::var("STREAMMOE_NH_WINDOW").ok().and_then(|v| v.parse().ok()).unwrap_or(DEFAULT_WINDOW);
+    fit_window(w, n_ctx, chunk)
+}
+
+/// `window` cut to whole chunks of at most `n_ctx` tokens; `0` when
+/// that is one chunk or less.
+pub fn fit_window(window: usize, n_ctx: usize, chunk: usize) -> usize {
+    let chunk = chunk.max(1);
+    let w = window.min(n_ctx.max(1).div_ceil(chunk) * chunk) / chunk * chunk;
+    if w > chunk {
+        w
+    } else {
+        0
+    }
+}
+
+/// Bytes the layer-major window adds (GPU and host): the window's
+/// residual rows and expert sums (`[W, H]` each), its router logits
+/// (`[W, E]`, on the GPU and read back), its routing table on the GPU
+/// and the host's routing and bucket arrays. `0` when off.
+pub fn window_bytes(window: usize) -> u64 {
+    if window == 0 {
+        return 0;
+    }
+    let c = nh_config();
+    let (w, h, e, k) = (window as u64, c.hidden as u64, c.num_experts as u64, c.top_k as u64);
+    let gpu = 4 * (2 * w * h + w * e + 2 * w * k);
+    // Host: the router logits read back, the routes (idx + weight),
+    // the per-chunk buckets (token, weight, expert-id bookkeeping).
+    let host = 4 * (w * e + 2 * w * k + 3 * w * k);
+    gpu + host
 }
 
 /// Expert staging slots: `STREAMMOE_NH_STAGING_EXPERTS`, default every
@@ -283,6 +327,23 @@ struct Bufs {
     logits: FBuf,
 }
 
+/// Layer-major window buffers ([`NhEngine::forward_window`]), `window`
+/// rows each.
+#[derive(Clone, Copy)]
+struct WinBufs {
+    /// The residual stream `[W, H]`.
+    hw: FBuf,
+    /// One MoE layer's expert sums `[W, H]`.
+    ow: FBuf,
+    /// One MoE layer's router logits `[W, E]`.
+    rw: FBuf,
+    /// The routing table, chunk by chunk (`chunk start · top_k` on):
+    /// each chunk's bucket rows' token rows in the chunk (i32) and
+    /// weights.
+    tok: FBuf,
+    wts: FBuf,
+}
+
 /// Per-layer sequence state.
 enum LayerBufs {
     Mamba { conv: FBuf, ssm: FBuf },
@@ -447,6 +508,9 @@ pub struct NhEngine<B: NhExec> {
     /// Rows the pass buffers hold, and the chunk [`Self::eval`] uses.
     max_chunk: usize,
     chunk: usize,
+    /// Layer-major window (tokens, whole chunks; `0`: off) and its buffers.
+    window: usize,
+    win: Option<WinBufs>,
     slots: usize,
     expert_size: usize,
     layout: ExpertLayout,
@@ -492,6 +556,37 @@ impl<B: NhExec> NhEngine<B> {
         slots: usize,
         fmt: KvFormat,
     ) -> Result<Self> {
+        let window = prefill_window(n_ctx, chunk.clamp(1, n_ctx.max(1)));
+        Self::with_layout(b, wf, n_ctx, expert_size, chunk, slots, fmt, window)
+    }
+
+    /// [`Self::with_options`] with a layer-major window of `window`
+    /// tokens (cut to whole chunks; `0` or one chunk: off).
+    pub fn with_window(
+        b: &mut B,
+        wf: &WeightFile,
+        n_ctx: usize,
+        expert_size: usize,
+        chunk: usize,
+        slots: usize,
+        window: usize,
+    ) -> Result<Self> {
+        Self::with_layout(b, wf, n_ctx, expert_size, chunk, slots, KvFormat::F32, window)
+    }
+
+    /// The engine with the K / V caches in `fmt` and a layer-major
+    /// window of `window` tokens.
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_layout(
+        b: &mut B,
+        wf: &WeightFile,
+        n_ctx: usize,
+        expert_size: usize,
+        chunk: usize,
+        slots: usize,
+        fmt: KvFormat,
+        window: usize,
+    ) -> Result<Self> {
         let cfg = nh_config();
         fmt.validate(&crate::riir::variants::VARIANT).map_err(NhEngineError::Other)?;
         let layout = ExpertLayout::Q4;
@@ -531,6 +626,19 @@ impl<B: NhExec> NhEngine<B> {
             staging: alloc(b, (slots * expert_size).div_ceil(4), "nh.staging")?,
             logits: alloc(b, cfg.vocab, "nh.logits")?,
         };
+        let window = fit_window(window, n_ctx, chunk);
+        let win = if window > 0 {
+            let w = window;
+            Some(WinBufs {
+                hw: alloc(b, w * h, "nh.win.h")?,
+                ow: alloc(b, w * h, "nh.win.out")?,
+                rw: alloc(b, w * cfg.num_experts, "nh.win.router")?,
+                tok: alloc(b, w * cfg.top_k, "nh.win.tok")?,
+                wts: alloc(b, w * cfg.top_k, "nh.win.wts")?,
+            })
+        } else {
+            None
+        };
         let mut layers = Vec::with_capacity(cfg.layers.len());
         for kind in &cfg.layers {
             layers.push(match kind {
@@ -562,6 +670,8 @@ impl<B: NhExec> NhEngine<B> {
             pos: 0,
             max_chunk: chunk,
             chunk,
+            window,
+            win,
             slots,
             expert_size,
             layout,
@@ -600,6 +710,23 @@ impl<B: NhExec> NhEngine<B> {
 
     pub fn kv_format(&self) -> KvFormat {
         self.kv_fmt
+    }
+
+    /// The layer-major window (`0`: off).
+    pub fn prefill_window(&self) -> usize {
+        self.window
+    }
+
+    /// Whether [`Self::eval`] of `n` tokens uses the window buffers
+    /// (which the caller lends to the hot tier between prompts).
+    pub fn uses_window(&self, n: usize) -> bool {
+        self.win.is_some() && n > self.chunk
+    }
+
+    /// The window buffers, idle between [`Self::eval`] calls: what the
+    /// caller may lend to the hot tier while decoding.
+    pub fn window_buffers(&self) -> Vec<FBuf> {
+        self.win.map_or_else(Vec::new, |w| vec![w.hw, w.ow])
     }
 
     /// Empty sequence: Mamba state zeroed, position 0 (the K / V rows
@@ -642,6 +769,20 @@ impl<B: NhExec> NhEngine<B> {
     ) -> Result<()> {
         if self.pos + tokens.len() > self.n_ctx {
             return Err(NhEngineError::Other(format!("context full ({} tokens)", self.n_ctx)));
+        }
+        if self.uses_window(tokens.len()) {
+            // Layer-major: each window (whole chunks) runs layer by layer.
+            let wins = tokens.chunks(self.window);
+            let last = wins.len().saturating_sub(1);
+            for (i, w) in wins.enumerate() {
+                let out = if i == last { logits.as_deref_mut() } else { None };
+                if w.len() > self.chunk {
+                    self.forward_window(b, wf, experts, io_pool, w, out)?;
+                } else {
+                    self.forward_chunk(b, wf, experts, io_pool, w, out)?;
+                }
+            }
+            return Ok(());
         }
         let chunks = tokens.chunks(self.chunk);
         let last = chunks.len().saturating_sub(1);
