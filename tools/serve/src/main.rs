@@ -84,6 +84,9 @@ streammoe-serve: OpenAI-compatible server for a streammoe model (docs/serve.md)
   --fast-dir DIR       second, faster disk holding DIR/root (or root-3bit)
   --attn-threads N     CPU attention threads
   --no-prompt-checkpoint  -np 1: don't checkpoint prompts (more hot tier)
+  --prefix-checkpoint  -np 1: also checkpoint a prompt 64-320 tokens before its end,
+                       so a prompt that changes only there reuses the rest [on for nh]
+  --no-prefix-checkpoint
   --think              thinking on by default (chat_template_kwargs.enable_thinking)
   --temp X --top-k N --top-p X --min-p X   sampling defaults        [0.7 20 0.8 0]
   --no-banner          skip the startup logo (STREAMMOE_NO_ANIM=1: no animation)
@@ -117,6 +120,8 @@ struct Opts {
     fast_dir: Option<PathBuf>,
     attn_threads: Option<usize>,
     checkpoint: bool,
+    /// `None`: on where a checkpoint is small (Nemotron-H).
+    prefix_checkpoint: Option<bool>,
     think: bool,
     temp: f32,
     top_k: usize,
@@ -146,6 +151,7 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
         fast_dir: None,
         attn_threads: None,
         checkpoint: true,
+        prefix_checkpoint: None,
         think: false,
         temp: 0.7,
         top_k: 20,
@@ -197,6 +203,8 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
             "--fast-dir" => o.fast_dir = Some(PathBuf::from(val()?)),
             "--attn-threads" => o.attn_threads = Some(num(a, val()?)?),
             "--no-prompt-checkpoint" => o.checkpoint = false,
+            "--prefix-checkpoint" => o.prefix_checkpoint = Some(true),
+            "--no-prefix-checkpoint" => o.prefix_checkpoint = Some(false),
             "--think" => o.think = true,
             "--temp" => o.temp = num(a, val()?)?,
             "--top-k" => o.top_k = num(a, val()?)?,
@@ -640,11 +648,15 @@ fn main() {
 
     // Open the model, as tools/chat does.
     let ckpt = o.checkpoint && o.parallel == 1;
+    // Nemotron-H's checkpoints hold its Mamba state only (48 MiB at any
+    // length); a Qwen hybrid's hold the whole KV cache, so a second one
+    // is opt-in there.
+    let prefix = ckpt && o.prefix_checkpoint.unwrap_or(cfg!(feature = "nh"));
     let mut cfg = OpenConfig {
         n_ctx: o.n_ctx,
         mem_cap: cap.map(|g| (g * GIB) as u64),
         kv_format: o.kv,
-        max_checkpoints: ckpt as usize,
+        max_checkpoints: ckpt as usize + prefix as usize,
         max_requests: o.parallel,
         max_decode_tokens: o.parallel,
         prefetch_guess: o.guess,
@@ -687,11 +699,20 @@ fn main() {
         false,
         cfg,
     );
-    let mut ckpt = ckpt;
-    let mut ctx = match open(&cfg) {
+    let (mut ckpt, mut prefix) = (ckpt, prefix);
+    let first = match open(&cfg) {
+        Err(e) if prefix => {
+            eprintln!("[serve] open with a prefix checkpoint failed ({e}): opening with the prompt checkpoint only");
+            prefix = false;
+            cfg.max_checkpoints = 1;
+            open(&cfg)
+        }
+        r => r,
+    };
+    let mut ctx = match first {
         Err(e) if ckpt => {
             eprintln!("[serve] open with a prompt checkpoint failed ({e}): opening without");
-            ckpt = false;
+            (ckpt, prefix) = (false, false);
             cfg.max_checkpoints = 0;
             open(&cfg)
         }
@@ -715,6 +736,7 @@ fn main() {
         "prefetch_guess": format!("{:?}", cfg.prefetch_guess),
         "spec": spec.is_some(),
         "prompt_checkpoint": ckpt,
+        "prefix_checkpoint": prefix,
         "fast_dir": fast_dir.as_ref().map(|d| d.display().to_string()),
         "warm_experts": ctx.warm_experts(),
         "n_vocab": ctx.n_vocab(),
@@ -727,7 +749,7 @@ fn main() {
         let mut st = status.lock().unwrap();
         st.mem_cap = ctx.mem_cap();
     }
-    let mut engine = Engine::new(ctx, tok, o.parallel, ckpt, spec, status.clone());
+    let mut engine = Engine::new(ctx, tok, o.parallel, ckpt, prefix, spec, status.clone());
     status.lock().unwrap().ready = true;
     eprintln!("[serve] ready: http://{}:{}/v1 (model \"{alias}\")", o.host, o.port);
     drop(server);

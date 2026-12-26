@@ -21,7 +21,12 @@
 //! prompt's last logits: a request that repeats the prompt, or extends
 //! it but not the answer (a regenerated answer, a reply to a thinking
 //! answer whose reasoning the client dropped), restores it instead of
-//! prefilling from 0.
+//! prefilling from 0. With `--prefix-checkpoint` (default for
+//! Nemotron-H, whose checkpoints hold no K / V rows) a second one sits
+//! at [`prefix_point`], 64–320 tokens before the prompt's end on a
+//! 256-token boundary: a prompt that differs from the last one only in
+//! its tail (a new question after the same long document, an edited
+//! last message) restores it and prefills the tail only.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -70,6 +75,20 @@ pub enum Reuse {
     Ckpt(usize),
 }
 
+/// Prefix checkpoints sit on multiples of this (Nemotron-H's prefill
+/// chunk: the split prefill runs the same chunks as one pass).
+pub const PREFIX_ALIGN: usize = 256;
+/// ... at least this many tokens before the prompt's end.
+pub const PREFIX_TAIL: usize = 64;
+
+/// Where a prompt of `n` tokens gets its prefix checkpoint: the last
+/// multiple of [`PREFIX_ALIGN`] at least [`PREFIX_TAIL`] tokens before
+/// its end; `None` for a prompt too short to have one.
+pub fn prefix_point(n: usize) -> Option<usize> {
+    let b = n.saturating_sub(PREFIX_TAIL) / PREFIX_ALIGN * PREFIX_ALIGN;
+    (b > 0).then_some(b)
+}
+
 impl Reuse {
     pub fn len(self) -> usize {
         match self {
@@ -83,25 +102,27 @@ impl Reuse {
 pub struct SlotView<'a> {
     pub busy: bool,
     pub history: &'a [i32],
-    pub ckpt: Option<usize>,
+    /// Positions of the slot's checkpoints.
+    pub ckpts: Vec<usize>,
     /// When the slot was last used (larger is later).
     pub used: u64,
 }
 
 /// What `prompt` can reuse of a slot. All its tokens when they are a
 /// prefix of a longer prompt (the prompt's last token must still be
-/// evaluated for its logits); else its checkpoint, when the prompt
-/// starts with the checkpointed tokens (equal length too: the
-/// checkpoint keeps its logits).
+/// evaluated for its logits); else its latest checkpoint the prompt
+/// starts with (equal length too: a checkpoint keeps its logits).
 pub fn reuse_of(s: &SlotView, prompt: &[i32]) -> Reuse {
     let h = s.history;
     if !h.is_empty() && prompt.len() > h.len() && prompt.starts_with(h) {
         return Reuse::Whole(h.len());
     }
-    match s.ckpt {
-        Some(p) if p > 0 && p <= h.len() && prompt.len() >= p && prompt[..p] == h[..p] => Reuse::Ckpt(p),
-        _ => Reuse::Fresh,
-    }
+    s.ckpts
+        .iter()
+        .copied()
+        .filter(|&p| p > 0 && p <= h.len() && prompt.len() >= p && prompt[..p] == h[..p])
+        .max()
+        .map_or(Reuse::Fresh, Reuse::Ckpt)
 }
 
 /// The idle slot for `prompt`: the longest reusable prefix; else an
@@ -122,8 +143,9 @@ struct Slot {
     req: ReqId,
     /// Tokens evaluated into the slot's KV cache.
     history: Vec<i32>,
-    /// `-np 1`: the checkpoint's position and the logits after it.
-    ckpt: Option<(usize, Vec<f32>)>,
+    /// `-np 1`: the checkpoints' positions and the logits after each,
+    /// oldest first (the context's eviction order).
+    ckpts: Vec<(usize, Vec<f32>)>,
     busy: bool,
     used: u64,
     last: Option<Timings>,
@@ -156,6 +178,8 @@ pub struct Engine {
     slots: Vec<Slot>,
     /// `-np 1`: checkpoint each prompt (`max_checkpoints` 1).
     ckpt_on: bool,
+    /// `-np 1`: also checkpoint at [`prefix_point`] (`max_checkpoints` 2).
+    prefix_on: bool,
     /// `--spec`: speculative decoding for plain greedy requests.
     spec: Option<Guard>,
     status: Arc<Mutex<Status>>,
@@ -167,14 +191,15 @@ pub struct Engine {
 }
 
 impl Engine {
-    pub fn new(ctx: Ctx, tok: Arc<Tok>, parallel: usize, ckpt_on: bool, spec: Option<Guard>,
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(ctx: Ctx, tok: Arc<Tok>, parallel: usize, ckpt_on: bool, prefix_on: bool, spec: Option<Guard>,
                status: Arc<Mutex<Status>>) -> Self {
         let vocab = ctx.n_vocab();
         let slots = (0..parallel).map(|i| Slot {
-            req: ReqId(i as u64), history: Vec::new(), ckpt: None, busy: false, used: 0, last: None,
+            req: ReqId(i as u64), history: Vec::new(), ckpts: Vec::new(), busy: false, used: 0, last: None,
         }).collect();
-        let mut e = Self { ctx, tok, slots, ckpt_on, spec, status, tick: 0, vocab, io_at: Instant::now(),
-                           multi: vec![0.0; parallel * vocab], spec_rows: Vec::new() };
+        let mut e = Self { ctx, tok, slots, ckpt_on, prefix_on: ckpt_on && prefix_on, spec, status, tick: 0, vocab,
+                           io_at: Instant::now(), multi: vec![0.0; parallel * vocab], spec_rows: Vec::new() };
         e.publish(0, true);
         e
     }
@@ -214,7 +239,7 @@ impl Engine {
 
     fn view(&self) -> Vec<SlotView<'_>> {
         self.slots.iter().map(|s| SlotView {
-            busy: s.busy, history: &s.history, ckpt: s.ckpt.as_ref().map(|c| c.0), used: s.used,
+            busy: s.busy, history: &s.history, ckpts: s.ckpts.iter().map(|c| c.0).collect(), used: s.used,
         }).collect()
     }
 
@@ -230,7 +255,29 @@ impl Engine {
             self.ctx.admit_request(s.req).expect("re-admit a just released slot");
         }
         s.history.clear();
-        s.ckpt = None;
+        s.ckpts.clear();
+    }
+
+    /// Checkpoint slot 0 at its current end, `logits` the row after it.
+    /// The context keeps the newest `max` (it evicts the oldest); so
+    /// does the slot's list.
+    fn checkpoint(&mut self, logits: &[f32]) {
+        let max = 1 + self.prefix_on as usize;
+        let n = self.slots[0].history.len();
+        let s = &mut self.slots[0];
+        s.ckpts.retain(|c| c.0 != n);
+        match self.ctx.checkpoint_pos(n as i32) {
+            Ok(()) => {
+                if s.ckpts.len() >= max {
+                    s.ckpts.remove(0);
+                }
+                s.ckpts.push((n, logits.to_vec()));
+            }
+            Err(e) => {
+                eprintln!("[serve] checkpoint at {n} failed: {e}");
+                self.ctx.forget_pos(n as i32);
+            }
+        }
     }
 
     /// Evaluate `toks` at slot `k`'s next positions.
@@ -262,8 +309,10 @@ impl Engine {
                 Ok(()) => {
                     let s = &mut self.slots[k];
                     s.history.truncate(p);
+                    // The context dropped the ones past `p`.
+                    s.ckpts.retain(|c| c.0 <= p);
                     if job.prompt.len() == p {
-                        logits.copy_from_slice(&s.ckpt.as_ref().expect("checkpoint").1);
+                        logits.copy_from_slice(&s.ckpts.iter().find(|c| c.0 == p).expect("checkpoint").1);
                     }
                     p
                 }
@@ -274,7 +323,7 @@ impl Engine {
                 }
             },
             Reuse::Fresh => {
-                if !self.slots[k].history.is_empty() || self.slots[k].ckpt.is_some() {
+                if !self.slots[k].history.is_empty() || !self.slots[k].ckpts.is_empty() {
                     self.reset(k);
                 }
                 0
@@ -287,23 +336,23 @@ impl Engine {
         let t0 = Instant::now();
         let n = job.prompt.len();
         if n > n_cached {
-            let suffix = job.prompt[n_cached..].to_vec();
-            if let Err(e) = self.eval(k, &suffix, StageOutput::Logits(&mut logits)) {
-                self.reset(k);
-                self.slots[k].busy = false;
-                let _ = job.events.send(Event::Error(ApiError::new(500, "server_error",
-                    format!("prefill failed: {e} (slot reset)"))));
-                return None;
-            }
-            if self.ckpt_on && k == 0 {
-                match self.ctx.checkpoint_pos(n as i32) {
-                    Ok(()) => self.slots[k].ckpt = Some((n, logits.clone())),
-                    Err(e) => {
-                        eprintln!("[serve] checkpoint at {n} failed: {e}");
-                        if let Some((p, _)) = self.slots[k].ckpt.take() {
-                            self.ctx.forget_pos(p as i32);
-                        }
-                    }
+            // The prefix checkpoint's tokens first, then the rest.
+            let ckpt_here = self.ckpt_on && k == 0;
+            let parts = match prefix_point(n).filter(|&b| self.prefix_on && k == 0 && b > n_cached) {
+                Some(b) => vec![(n_cached, b), (b, n)],
+                None => vec![(n_cached, n)],
+            };
+            for (a, z) in parts {
+                let piece = job.prompt[a..z].to_vec();
+                if let Err(e) = self.eval(k, &piece, StageOutput::Logits(&mut logits)) {
+                    self.reset(k);
+                    self.slots[k].busy = false;
+                    let _ = job.events.send(Event::Error(ApiError::new(500, "server_error",
+                        format!("prefill failed: {e} (slot reset)"))));
+                    return None;
+                }
+                if ckpt_here {
+                    self.checkpoint(&logits);
                 }
             }
         }
@@ -552,7 +601,8 @@ impl Engine {
             }
         });
         let slots = self.slots.iter().map(|s| SlotStatus {
-            busy: s.busy, tokens_cached: s.history.len(), checkpoint: s.ckpt.as_ref().map(|c| c.0), last: s.last.clone(),
+            busy: s.busy, tokens_cached: s.history.len(), checkpoint: s.ckpts.iter().map(|c| c.0).max(),
+            last: s.last.clone(),
         }).collect();
         let mut st = self.status.lock().unwrap();
         st.slots = slots;
@@ -568,7 +618,7 @@ mod tests {
     use super::*;
 
     fn v<'a>(busy: bool, history: &'a [i32], ckpt: Option<usize>, used: u64) -> SlotView<'a> {
-        SlotView { busy, history, ckpt, used }
+        SlotView { busy, history, ckpts: ckpt.into_iter().collect(), used }
     }
 
     #[test]
@@ -618,5 +668,41 @@ mod tests {
         assert_eq!(choose_slot(&slots, &[7, 7]), Some((1, Reuse::Fresh)));
         let slots = [v(true, &a, None, 5), v(true, &b, None, 2)];
         assert_eq!(choose_slot(&slots, &[7, 7]), None);
+    }
+
+    #[test]
+    fn prefix_point_leaves_a_tail() {
+        assert_eq!(prefix_point(0), None);
+        assert_eq!(prefix_point(319), None);
+        assert_eq!(prefix_point(320), Some(256));
+        assert_eq!(prefix_point(575), Some(256));
+        assert_eq!(prefix_point(576), Some(512));
+        // 31,982 tokens: the checkpoint 46 + 64 before the end.
+        assert_eq!(prefix_point(31_982), Some(31_744));
+        for n in 1..2000 {
+            if let Some(b) = prefix_point(n) {
+                assert!(b % PREFIX_ALIGN == 0 && b + PREFIX_TAIL <= n && n < b + PREFIX_TAIL + PREFIX_ALIGN, "{n}");
+            }
+        }
+    }
+
+    /// The same long text with a new question: the prefix checkpoint is
+    /// reused; the prompt's own end checkpoint wins when it repeats.
+    #[test]
+    fn prefix_checkpoint_reuse() {
+        let doc: Vec<i32> = (0..700).collect();
+        let b = prefix_point(doc.len()).unwrap();
+        let mut h = doc.clone();
+        h.extend([9000, 9001]);
+        let s = SlotView { busy: false, history: &h, ckpts: vec![b, doc.len()], used: 0 };
+        let mut other = doc[..690].to_vec();
+        other.extend([42, 43, 44]);
+        assert_eq!(reuse_of(&s, &other), Reuse::Ckpt(b));
+        assert_eq!(reuse_of(&s, &doc), Reuse::Ckpt(doc.len()));
+        // Diverging before the prefix checkpoint: nothing.
+        let mut early = doc.clone();
+        early[b - 1] = -1;
+        assert_eq!(reuse_of(&s, &early), Reuse::Fresh);
+        assert_eq!(choose_slot(&[s], &other), Some((0, Reuse::Ckpt(b))));
     }
 }
