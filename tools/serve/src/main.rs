@@ -16,22 +16,19 @@
 //! `/health` and the tokenizer endpoints answer from the HTTP threads,
 //! also while requests decode.
 //!
-//! The template, sampler, tokenizer loading and stop-string modules
-//! hold nothing server-specific and are meant to move into a crate
-//! shared with `tools/chat` (which this tool copies from).
+//! The template, sampler, tokenizer, stop-string, prompt-lookup and
+//! prompt-cache code, and the prefix-reuse planning, live in the
+//! `streammoe-chat-core` crate (crates/streammoe-chat-core), shared with
+//! `tools/chat`.
 
 mod api;
 mod banner;
-mod cache;
 mod engine;
 mod http;
-mod lookup;
 mod mem;
-mod sampler;
 mod status;
-mod stop;
-mod template;
-mod tok;
+
+use streammoe_chat_core::{cache, lookup, reuse, sampler, stop, template, tok};
 
 use std::io::{BufReader, Write};
 use std::net::{TcpListener, TcpStream};
@@ -51,6 +48,8 @@ use status::Status;
 use tok::Tok;
 
 const GIB: f64 = (1u64 << 30) as f64;
+/// The chat template of the model this binary is built for.
+const KIND: template::Kind = template::Kind::for_build(cfg!(feature = "qnext"), cfg!(feature = "nh"));
 /// Connections served at once; more get a 503.
 const MAX_CONNECTIONS: usize = 64;
 const FAVICON: &str = include_str!("../../../docs/media/favicon.svg");
@@ -402,8 +401,8 @@ impl Server {
         let mut think = false;
         let prompt = match &g.prompt {
             Prompt::Chat { messages, think: t } => {
-                think = template::opens_think(template::KIND, messages, *t);
-                self.tok.encode(&template::render(template::KIND, messages, *t))
+                think = template::opens_think(KIND, messages, *t);
+                self.tok.encode(&template::render(KIND, messages, *t))
             }
             Prompt::Text(text) => self.tok.encode(text),
             Prompt::Tokens(ids) => {
@@ -578,7 +577,7 @@ fn main() {
             std::process::exit(2);
         }
     }
-    let tok = Arc::new(Tok::load(&o.model).unwrap_or_else(|e| {
+    let tok = Arc::new(Tok::load(&o.model, KIND).unwrap_or_else(|e| {
         eprintln!("[serve] {e}");
         std::process::exit(2)
     }));
@@ -672,7 +671,7 @@ fn main() {
     // Interval checkpoints: on where a checkpoint is small, within
     // 1/16 of the cap.
     let every = if ckpt { o.checkpoint_every.unwrap_or(if cfg!(feature = "nh") { 4096 } else { 0 }) } else { 0 };
-    let (interval, _) = engine::interval_plan(o.n_ctx, every, cap.map(|g| (g * GIB) as u64),
+    let (interval, _) = reuse::interval_plan(o.n_ctx, every, cap.map(|g| (g * GIB) as u64),
                                               Ctx::checkpoint_slot_size(o.n_ctx));
     let mut cfg = OpenConfig {
         n_ctx: o.n_ctx,
@@ -794,7 +793,7 @@ fn main() {
         let mut st = status.lock().unwrap();
         st.mem_cap = ctx.mem_cap();
     }
-    let stride = engine::stride_for(o.n_ctx, every.div_ceil(engine::INTERVAL_ALIGN) * engine::INTERVAL_ALIGN, interval);
+    let stride = reuse::stride_for(o.n_ctx, every.div_ceil(reuse::INTERVAL_ALIGN) * reuse::INTERVAL_ALIGN, interval);
     if interval > 0 {
         eprintln!("[serve] interval checkpoints: {interval}, every {stride} tokens");
     }
@@ -815,7 +814,7 @@ fn main() {
     if o.cache_dir.is_some() && o.parallel > 1 {
         eprintln!("[serve] --cache-dir is off: it needs --parallel 1");
     }
-    let ckpts = engine::Ckpts { end: ckpt, prefix, interval, stride };
+    let ckpts = reuse::Ckpts { end: ckpt, prefix, interval, stride };
     let mut engine = Engine::new(ctx, tok, o.parallel, ckpts, cache, spec, status.clone());
     status.lock().unwrap().ready = true;
     eprintln!("[serve] ready: http://{}:{}/v1 (model \"{alias}\")", o.host, o.port);
