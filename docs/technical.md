@@ -711,7 +711,16 @@ Nemotron-H (`nemotron_h`, feature `model-nemotron-h-30b-a3b`, `--features nh` in
 
 - **Answers are correct and identical at both caps**, and identical to the build before the one-wait MoE layer: "The capital of France is Paris.", a correct `is_prime` with a docstring, an accurate summary.
 - **Before (2026-12-25, `55ce054`)**: 7.02 / 7.10 / 6.53 tok/s at 4 GiB, 6.65 / 7.53 / 7.10 at 6 GiB, same hit rates and disk per token. Each MoE layer then waited twice on the GPU and copied hot experts into the staging, so disk reads, GPU work and host waits ran one after another: 140 ms per token at 4 GiB = 57 ms GPU + 58 ms expert reads + 25 ms launch / wake gaps (`STREAMMOE_GPU_TIMING`). Now each MoE layer waits once (router logits); the shared expert and the hot-tier experts, bound in place, run on the GPU while the misses are read; the misses run with the next layer's command buffer. 110 ms per token at 4 GiB, the reads (55 ms) now the longest serial step. Peak RSS (the run's memory guard) varies by run as the hot tier fills: the old build read 2.60 GiB at 4 GiB in its table run and 3.45–3.73 GiB in two later runs; the open footprint is 3.53 GiB of the 4 GiB cap either way.
-- **Disk-bound now**: 6 GiB reads 30% less per token and decodes 4–17% faster than 4 GiB. No expert prefetch yet ([known issues](known-issues.md)).
+- **Disk-bound now**: 6 GiB reads 30% less per token and decodes 4–17% faster than 4 GiB.
+- **Cross-layer read ahead (2026-12-26)**: each decode MoE layer also runs the next MoE layer's norm and router on its own input (in the command buffer it already waits on), and once its own misses are read, starts reading the 2 strongest guesses not in the hot tier into spare staging slots; they load while the GPU runs this layer's experts and the Mamba or attention layer between. *Setup as above, except one session (main at `b8bc228` plus the read ahead), off and on alternated, a fresh server per row:*
+
+  | Cap | Off (fact / code / summary) | 2 ahead | Guess right | Reads ahead used | Disk / token |
+  | --- | --- | --- | --- | --- | --- |
+  | **4 GiB** | 5.57–8.08 / 8.20–8.27 / 7.05–7.51 | **7.79–9.42 / 9.19–10.09 / 8.16–9.38** | 63–69% | 67–76% | 414–479 → 461–532 MiB |
+  | **5 GiB** | 8.43 / 9.10 / 7.89 | **8.80 / 10.04 / 9.38** | 63–69% | 62–72% | 333–400 → 399–460 MiB |
+  | **6 GiB** | 7.78 / 9.42 / 8.40 | **8.88 / 9.76 / 9.79** | 63–69% | 56–68% | 283–334 → 343–400 MiB |
+
+  4 GiB: four rounds of each (two with the final `--prefetch` default build); the 7-token fact answer is noisy. "Guess right": of the next layer's top 6 guessed, the share it picked. After an 8K-token prompt (`-c 33000`, a 118-token story): 7.75 → 9.04 tok/s at 4 GiB, 8.30 → 10.86 at 6 GiB; after the 32K-token prompt at 4 GiB 6.43 tok/s (5.3 before), prefill 139 tok/s. Greedy text is identical in every run, the passphrase is found, prefill is unchanged. 3, 4 or 6 ahead are no faster and read more ([dead ends](known-issues.md#measured-dead-ends--dont-retry-without-new-evidence)). `streammoe-serve --prefetch N` (default 2 for `nh`, `0` = off), `STREAMMOE_NH_PREFETCH=<n>`; in the library it needs `prefetch_guess: CrossLayer`.
 - **Long prompts (2026-12-26, after the prefill fixes)**: *setup as above, except n_ctx 33000, cap 4 GiB (5 GiB did not fit the host's free memory that hour), the server's default prefix checkpoint, one run.* A document with a passphrase in it, then the same document with a new question:
 
   | Prompt | Prefill | Passphrase | Decode | Same document, new question |
