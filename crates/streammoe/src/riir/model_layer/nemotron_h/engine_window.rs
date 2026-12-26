@@ -14,16 +14,18 @@
 //!    of hot-tier misses (hot experts bound in place); the reads do not
 //!    wait for the routing (a window of more than one chunk picks
 //!    nearly every expert; an unpicked one is read for nothing);
-//! 3. routed on the host (one wait), each chunk's buckets uploaded;
-//! 4. group by group: each chunk's rows of the group's experts gathered,
-//!    run, scattered into the chunk's rows of `ow`; group `g + 1` is
-//!    read into the other half of the staging while the GPU runs group
-//!    `g`;
+//! 3. routed on the host (one wait), the window's buckets uploaded;
+//! 4. group by group: the group's rows over the whole window gathered
+//!    from `hw` and normed, each expert's rows run as one GEMM (in
+//!    pieces of at most a chunk's rows), scattered into `ow`; group
+//!    `g + 1` is read into the other half of the staging while the GPU
+//!    runs group `g`;
 //! 5. the shared expert per chunk, `h += ow + shared`.
 //!
-//! Same chunks, same rows per expert GEMM and the same order of every
-//! sum (each token's expert terms in ascending expert id, then the
-//! shared expert, then the residual) as chunk by chunk: the result is
+//! Same chunks and the same order of every sum (each token's expert
+//! terms in ascending expert id, then the shared expert, then the
+//! residual) as chunk by chunk, and the GEMM (`qmm_t`, 32-row tiles)
+//! gives a row the same result whatever the other rows: the result is
 //! bit-identical to [`NhEngine::forward_chunk`] over the same chunks.
 
 use rayon::prelude::*;
@@ -334,37 +336,39 @@ impl<B: NhExec> NhEngine<B> {
         };
         let h0 = p.next;
         self.w_read(b, l, &misses(&groups[0], None), h0, half, experts, io_pool, p)?;
-        // 3. Route on the host, buckets per chunk.
+        // 3. Route on the host; the window's buckets (rows by expert,
+        // then by token) uploaded once.
         self.w_wait_all(b, p)?;
         let logits = download(b, wb.rw, n * ne)?;
         let (mut idx, mut wts) = (vec![0i32; n * k], vec![0.0f32; n * k]);
         route_sigmoid(&logits, &bias, n, k, c.routed_scaling, &mut idx, &mut wts);
         drop(logits);
-        let mut picked = vec![0u32; ne];
-        let mut bks = Vec::with_capacity(chunks.len());
-        for &(s, m) in chunks {
-            let bk = build_expert_buckets(&idx[s * k..(s + m) * k], &wts[s * k..(s + m) * k], m, k, ne);
-            let rows = bk.offsets[bk.expert_ids.len()] as usize;
-            let pool = b.pool_mut();
-            pool.upload_at(wb.tok, s * k * 4, bytemuck::cast_slice(&bk.token_idx[..rows]))
-                .and_then(|_| pool.upload_at(wb.wts, s * k * 4, bytemuck::cast_slice(&bk.weights[..rows])))
-                .map_err(|e| NhEngineError::Other(format!("upload: {e}")))?;
-            for (bi, &e) in bk.expert_ids.iter().enumerate() {
-                picked[e as usize] += bk.offsets[bi + 1] - bk.offsets[bi];
-            }
-            bks.push(bk);
-        }
+        let bk = build_expert_buckets(&idx, &wts, n, k, ne);
         drop((idx, wts));
-        for (e, &cnt) in picked.iter().enumerate() {
-            if cnt > 0 {
-                experts.record_pick(l, e, cnt);
-                if hot_at[e].is_some() {
-                    experts.counters().record_prefill_hot(l, 1);
-                }
+        let nb = bk.expert_ids.len();
+        let total = bk.offsets[nb] as usize;
+        {
+            let pool = b.pool_mut();
+            pool.upload_at(wb.tok, 0, bytemuck::cast_slice(&bk.token_idx[..total]))
+                .and_then(|_| pool.upload_at(wb.wts, 0, bytemuck::cast_slice(&bk.weights[..total])))
+                .map_err(|e| NhEngineError::Other(format!("upload: {e}")))?;
+        }
+        let mut picked = vec![0u32; ne];
+        for (bi, &e) in bk.expert_ids.iter().enumerate() {
+            let cnt = bk.offsets[bi + 1] - bk.offsets[bi];
+            picked[e as usize] = cnt;
+            experts.record_pick(l, e as usize, cnt);
+            if hot_at[e as usize].is_some() {
+                experts.counters().record_prefill_hot(l, 1);
             }
         }
-        // 4. Group by group; group g + 1 read while group g runs.
+        // 4. Group by group; group g + 1 read while group g runs. A
+        // group's rows go through the pass buffers in pieces of at most
+        // a chunk's rows: gathered from `hw`, normed (per row, as the
+        // chunk's `normed` rows), each expert's rows as one GEMM (an
+        // expert cut by a piece's end runs in two), scattered into `ow`.
         let es = self.expert_size;
+        let cap = (self.max_chunk * k) as u32;
         let mut cur = h0;
         for (gi, g) in groups.iter().enumerate() {
             if gi > 0 {
@@ -372,36 +376,51 @@ impl<B: NhExec> NhEngine<B> {
                 self.w_read(b, l, &misses(g, Some(&picked)), cur, half, experts, io_pool, p)?;
             }
             let bu = &self.bufs;
-            for (&(s, m), bk) in chunks.iter().zip(&bks) {
-                let ids = &bk.expert_ids;
-                let b0 = ids.partition_point(|&e| (e as usize) < g.start);
-                let b1 = ids.partition_point(|&e| (e as usize) < g.end);
-                let (r0, r1) = (bk.offsets[b0], bk.offsets[b1]);
-                if r1 == r0 {
-                    continue;
-                }
-                self.w_load(wb, l, s, m, steps);
-                let at = (s * k) as u32 + r0;
-                steps.push(Step::F(FamOp::GatherRowsAt { src: bu.normed, idx: wb.tok, idx_off: at, dst: bu.b_in, width: h as u32, n_rows: r1 - r0 }));
-                let rel: Vec<u32> = bk.offsets[b0..=b1].iter().map(|&o| o - r0).collect();
-                for bi in b0..b1 {
+            let ids = &bk.expert_ids;
+            let b0 = ids.partition_point(|&e| (e as usize) < g.start);
+            let b1 = ids.partition_point(|&e| (e as usize) < g.end);
+            let (r0, r1) = (bk.offsets[b0], bk.offsets[b1]);
+            let mut bi = b0;
+            let mut p0 = r0;
+            while p0 < r1 {
+                let p1 = (p0 + cap).min(r1);
+                let rows = p1 - p0;
+                steps.push(Step::F(FamOp::GatherRowsAt { src: wb.hw, idx: wb.tok, idx_off: p0, dst: bu.b_out, width: h as u32, n_rows: rows }));
+                steps.push(Step::G(Op::RmsNormBf16NTokens {
+                    label: "nh.norm",
+                    x: t(bu.b_out),
+                    weight_off: self.w.layers[l].norm,
+                    out: t(bu.b_in),
+                    dim: h as u32,
+                    n_tokens: rows,
+                    eps: c.eps,
+                }));
+                // The buckets this piece holds, their rows relative to p0
+                // (`bi` is the first bucket ending past p0).
+                while bi < b1 && bk.offsets[bi] < p1 {
                     let e = ids[bi] as usize;
+                    let rel = [bk.offsets[bi].max(p0) - p0, bk.offsets[bi + 1].min(p1) - p0];
                     let (src, off) = match hot_at[e] {
                         Some((x, off)) => (ExpertSrc::Ext(x), off),
                         None => (ExpertSrc::Pool(bu.staging), ((cur * half + slot[e]) * es) as u64),
                     };
-                    self.expert_steps(&rel, bi - b0, src, off, steps);
+                    self.expert_steps(&rel, 0, src, off, steps);
+                    if bk.offsets[bi + 1] > p1 {
+                        break; // cut: its rest opens the next piece
+                    }
+                    bi += 1;
                 }
                 steps.push(Step::F(FamOp::ScatterAddAt {
                     src: bu.b_out,
                     idx: wb.tok,
                     wts: wb.wts,
-                    idx_off: at,
+                    idx_off: p0,
                     dst: wb.ow,
-                    dst_row: s as u32,
+                    dst_row: 0,
                     width: h as u32,
-                    n_rows: r1 - r0,
+                    n_rows: rows,
                 }));
+                p0 = p1;
             }
             self.w_commit(b, steps, "nh.w.moe.experts", p)?;
             p.half_use[cur] = Some(p.commits.saturating_sub(1));
