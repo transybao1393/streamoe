@@ -20,6 +20,19 @@
 //! then `<|im_end|>`), so a continued conversation's prompt starts with
 //! exactly the tokens a slot already holds and only the new turn is
 //! prefilled.
+//!
+//! With tools ([`render_tools`]) each family's tool section is written
+//! as its template writes it: Qwen3.6's lists each tool as one JSON
+//! object (`tojson`) before the system prompt; Nemotron-3-Nano's as XML
+//! after it. Both templates write calls in the same XML format
+//! ([`crate::tools`]) and tool results as `<tool_response>` blocks in a
+//! user turn. Checked byte for byte against the templates on disk
+//! (`fixtures/tool_templates.json`, rendered by Hugging Face's
+//! `apply_chat_template`).
+
+use serde_json::Value;
+
+use crate::tools::{Tool, ToolCall, arguments_obj, py_json, py_str};
 
 /// Which template the model uses.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -94,6 +107,8 @@ pub enum Role {
     User,
     /// The model.
     Assistant,
+    /// A tool's result (OpenAI's `role: "tool"`).
+    Tool,
 }
 
 /// One message of a conversation.
@@ -103,6 +118,32 @@ pub struct Message {
     pub role: Role,
     /// Its text.
     pub content: String,
+    /// An assistant message's tool calls.
+    pub tool_calls: Vec<ToolCall>,
+    /// A tool message: the call it answers.
+    pub tool_call_id: Option<String>,
+}
+
+impl Message {
+    /// A message of `role` with text `content`.
+    pub fn new(role: Role, content: impl Into<String>) -> Self {
+        Self { role, content: content.into(), tool_calls: Vec::new(), tool_call_id: None }
+    }
+
+    /// An assistant message with tool calls (and the text before them).
+    pub fn calls(content: impl Into<String>, calls: Vec<ToolCall>) -> Self {
+        Self { tool_calls: calls, ..Self::new(Role::Assistant, content) }
+    }
+
+    /// A tool's result for the call `id`.
+    pub fn tool_result(id: impl Into<String>, content: impl Into<String>) -> Self {
+        Self { tool_call_id: Some(id.into()), ..Self::new(Role::Tool, content) }
+    }
+
+    /// An assistant message the next answer continues (no tool calls).
+    fn continued(&self) -> bool {
+        self.role == Role::Assistant && self.tool_calls.is_empty()
+    }
 }
 
 const EMPTY_THINK: &str = "<think>\n\n</think>\n\n";
@@ -117,22 +158,78 @@ const fn empty_think(kind: Kind) -> &'static str {
     }
 }
 
-/// The prompt text for `messages`. Ending on a user (or system) message
-/// opens an assistant answer; ending on an assistant message continues
-/// that message (no `<|im_end|>`, no new header). `think` opens a think
-/// block for the model to fill (ignored by [`Kind::Plain`]).
+/// The prompt text for `messages`. Ending on a user (or system or
+/// tool) message opens an assistant answer; ending on an assistant
+/// message continues that message (no `<|im_end|>`, no new header).
+/// `think` opens a think block for the model to fill (ignored by
+/// [`Kind::Plain`]).
 pub fn render(kind: Kind, messages: &[Message], think: bool) -> String {
+    render_tools(kind, messages, &[], think)
+}
+
+/// The tool-calling instructions both templates append to the tool
+/// list.
+const TOOL_FORMAT: &str = "\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n\
+<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n\
+<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n\
+</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n- Function calls MUST follow the specified \
+format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n- Required \
+parameters MUST be specified\n- You may provide optional reasoning for your function call in natural language BEFORE \
+the function call, but NOT after\n- If there is no function call available, answer the question like normal with your \
+current knowledge and do not tell the user about function calls\n</IMPORTANT>";
+
+const TOOLS_HEAD: &str = "# Tools\n\nYou have access to the following functions:\n\n<tools>";
+
+/// [`render`] with `tools` listed in the system turn as the model's
+/// template lists them (none: exactly [`render`]'s text). Assistant
+/// messages' tool calls and tool results are written in the template's
+/// format either way.
+pub fn render_tools(kind: Kind, messages: &[Message], tools: &[Tool], think: bool) -> String {
     let mut s = String::new();
-    if kind.always_system() && messages.first().is_none_or(|m| m.role != Role::System) {
+    let first_system = messages.first().is_some_and(|m| m.role == Role::System);
+    let mut rest = messages;
+    if !tools.is_empty() && kind != Kind::Plain {
+        let sys = if first_system { messages[0].content.as_str() } else { "" };
+        if first_system {
+            rest = &messages[1..];
+        }
+        s += "<|im_start|>system\n";
+        match kind {
+            Kind::Nemotron => {
+                s += sys;
+                if !sys.is_empty() {
+                    s += "\n\n";
+                }
+                s += &nemotron_tools(tools);
+            }
+            _ => {
+                s += TOOLS_HEAD;
+                for t in tools {
+                    s += "\n";
+                    s += &py_json(&t.raw);
+                }
+                s += "\n</tools>";
+                s += TOOL_FORMAT;
+                let sys = sys.trim();
+                if !sys.is_empty() {
+                    s += "\n\n";
+                    s += sys;
+                }
+            }
+        }
+        s += "<|im_end|>\n";
+    } else if kind.always_system() && !first_system {
         s += "<|im_start|>system\n<|im_end|>\n";
     }
-    let n = messages.len();
-    for (i, m) in messages.iter().enumerate() {
+    // Nemotron-H's template drops reasoning from turns before the last
+    // user message; the content it keeps is the same here.
+    let n = rest.len();
+    for (i, m) in rest.iter().enumerate() {
         let last = i + 1 == n;
         match m.role {
             Role::System => s += &format!("<|im_start|>system\n{}<|im_end|>\n", m.content),
             Role::User => s += &format!("<|im_start|>user\n{}<|im_end|>\n", m.content),
-            Role::Assistant => {
+            Role::Assistant if m.tool_calls.is_empty() => {
                 s += "<|im_start|>assistant\n";
                 s += empty_think(kind);
                 s += &m.content;
@@ -140,19 +237,143 @@ pub fn render(kind: Kind, messages: &[Message], think: bool) -> String {
                     s += "<|im_end|>\n";
                 }
             }
+            Role::Assistant => {
+                s += "<|im_start|>assistant\n";
+                s += &calls_text(kind, &m.content, &m.tool_calls);
+                s += "<|im_end|>\n";
+            }
+            Role::Tool => {
+                let prev_tool = i > 0 && rest[i - 1].role == Role::Tool;
+                let next_tool = !last && rest[i + 1].role == Role::Tool;
+                match kind {
+                    Kind::Nemotron => {
+                        if i > 0 && !prev_tool {
+                            s += "<|im_start|>user\n";
+                        }
+                        s += &format!("<tool_response>\n{}\n</tool_response>\n", m.content);
+                    }
+                    _ => {
+                        if i > 0 && !prev_tool {
+                            s += "<|im_start|>user";
+                        }
+                        s += &format!("\n<tool_response>\n{}\n</tool_response>", m.content.trim());
+                    }
+                }
+                if !next_tool {
+                    s += "<|im_end|>\n";
+                }
+            }
         }
     }
-    if messages.last().is_some_and(|m| m.role != Role::Assistant) {
+    if messages.last().is_some_and(|m| !m.continued()) {
         s += "<|im_start|>assistant\n";
         s += kind.answer_open(think);
     }
     s
 }
 
+/// An assistant turn's body with tool calls, up to its `<|im_end|>`:
+/// the think block and content, then each call.
+fn calls_text(kind: Kind, content: &str, calls: &[ToolCall]) -> String {
+    let mut s = String::new();
+    let content = content.trim();
+    match kind {
+        Kind::Nemotron => {
+            s += NEMOTRON_EMPTY_THINK;
+            s += content;
+            s += "\n";
+            for c in calls {
+                s += &format!("<tool_call>\n<function={}>\n", c.name);
+                for (k, v) in arguments_obj(c) {
+                    let v = if v.is_object() || v.is_array() { py_json(&v) } else { py_str(&v) };
+                    s += &format!("<parameter={k}>\n{v}\n</parameter>\n");
+                }
+                s += "</function>\n</tool_call>\n";
+            }
+        }
+        _ => {
+            s += empty_think(kind);
+            s += content;
+            for (i, c) in calls.iter().enumerate() {
+                if i > 0 {
+                    s += "\n";
+                } else if !content.is_empty() {
+                    s += "\n\n";
+                }
+                s += &format!("<tool_call>\n<function={}>\n", c.name);
+                for (k, v) in arguments_obj(c) {
+                    let v = match &v {
+                        Value::String(t) => t.clone(),
+                        v => py_json(v),
+                    };
+                    s += &format!("<parameter={k}>\n{v}\n</parameter>\n");
+                }
+                s += "</function>\n</tool_call>";
+            }
+        }
+    }
+    s
+}
+
+/// Nemotron-3-Nano's tool list (its template's XML), through the
+/// format instructions.
+fn nemotron_tools(tools: &[Tool]) -> String {
+    /// `render_extra_keys`: every key of `d` not in `handled`.
+    fn extra(d: &Value, handled: &[&str], s: &mut String) {
+        if let Some(m) = d.as_object() {
+            for (k, v) in m {
+                if handled.contains(&k.as_str()) {
+                    continue;
+                }
+                let v = if v.is_object() || v.is_array() { py_json(v) } else { py_str(v) };
+                *s += &format!("\n<{k}>{v}</{k}>");
+            }
+        }
+    }
+    let mut s = String::from(TOOLS_HEAD);
+    for t in tools {
+        let f = t.function_obj();
+        s += &format!("\n<function>\n<name>{}</name>", py_str(&f["name"]));
+        if let Some(d) = f.get("description") {
+            s += &format!("\n<description>{}</description>", py_str(d).trim());
+        }
+        s += "\n<parameters>";
+        let p = f.get("parameters");
+        if let Some(props) = p.and_then(|p| p.get("properties")).and_then(Value::as_object) {
+            for (name, pf) in props {
+                s += &format!("\n<parameter>\n<name>{name}</name>");
+                if let Some(t) = pf.get("type") {
+                    s += &format!("\n<type>{}</type>", py_str(t));
+                }
+                if let Some(d) = pf.get("description") {
+                    s += &format!("\n<description>{}</description>", py_str(d).trim());
+                }
+                if let Some(e) = pf.get("enum") {
+                    s += &format!("\n<enum>{}</enum>", py_json(e));
+                }
+                extra(pf, &["name", "type", "description", "enum"], &mut s);
+                s += "\n</parameter>";
+            }
+        }
+        if let Some(p) = p {
+            extra(p, &["type", "properties", "required"], &mut s);
+            if let Some(r) = p.get("required") {
+                s += &format!("\n<required>{}</required>", py_json(r));
+            }
+        }
+        s += "\n</parameters>";
+        extra(f, &["type", "name", "description", "parameters"], &mut s);
+        s += "\n</function>";
+    }
+    s += "\n</tools>";
+    s += TOOL_FORMAT;
+    s
+}
+
 /// The answer will start inside a think block (its text up to
 /// `</think>` is reasoning).
 pub fn opens_think(kind: Kind, messages: &[Message], think: bool) -> bool {
-    kind != Kind::Plain && think && messages.last().is_some_and(|m| m.role != Role::Assistant)
+    kind != Kind::Plain && think && messages.last().is_some_and(|m| !m.continued())
 }
 
 #[cfg(test)]
@@ -160,7 +381,7 @@ mod tests {
     use super::*;
 
     fn msg(role: Role, content: &str) -> Message {
-        Message { role, content: content.into() }
+        Message::new(role, content)
     }
 
     #[test]

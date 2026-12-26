@@ -7,11 +7,11 @@
 //!
 //! let mut s = Session::open("/Users/me/models/nemotron-h-30b-a3b",
 //!                           SessionConfig { cap_gib: Some(4.0), n_ctx: 8192, ..Default::default() })?;
-//! let mut messages = vec![Message { role: Role::User, content: "What is the capital of France?".into() }];
+//! let mut messages = vec![Message::new(Role::User, "What is the capital of France?")];
 //! let out = s.chat(&messages, &Params { temperature: 0.7, ..Default::default() }, |delta| print!("{delta}"))?;
-//! messages.push(Message { role: Role::Assistant, content: out.text.clone() });
+//! messages.push(Message::new(Role::Assistant, out.text.clone()));
 //! // The next turn prefills only the new message.
-//! messages.push(Message { role: Role::User, content: "And of Italy?".into() });
+//! messages.push(Message::new(Role::User, "And of Italy?"));
 //! let out = s.chat(&messages, &Params::default(), |delta| print!("{delta}"))?;
 //! assert!(out.cached_tokens > 0);
 //! # Ok::<(), streammoe_chat_core::session::Error>(())
@@ -24,6 +24,37 @@
 //! stop strings, `response_format`, cancellation), splitting a think
 //! block into reasoning. streammoe-serve runs the same [`Sequence`] and
 //! [`Answer`] for each of its slots.
+//!
+//! Tool calling: put the tools in [`Params::tools`] (and a
+//! [`Params::tool_choice`]); the answer's calls come back in
+//! [`Output::tool_calls`] (finish [`Finish::ToolCalls`]). Run them,
+//! append [`Message::calls`] and a [`Message::tool_result`] per call,
+//! and call [`Session::chat`] again:
+//!
+//! ```no_run
+//! # use streammoe_chat_core::session::{Params, Session, SessionConfig};
+//! # use streammoe_chat_core::template::{Message, Role};
+//! use streammoe_chat_core::tools::Tool;
+//! # let mut s = Session::open("/m", SessionConfig::default())?;
+//! let add = Tool::function("add", "Add two integers.", serde_json::json!({"type": "object",
+//!     "properties": {"a": {"type": "integer"}, "b": {"type": "integer"}}, "required": ["a", "b"]}));
+//! let p = Params { tools: vec![add], ..Params::greedy() };
+//! let mut messages = vec![Message::new(Role::User, "What is 17 + 25?")];
+//! loop {
+//!     let out = s.chat(&messages, &p, |_| ())?;
+//!     if out.tool_calls.is_empty() {
+//!         println!("{}", out.text);
+//!         break;
+//!     }
+//!     messages.push(Message::calls(out.text.clone(), out.tool_calls.clone()));
+//!     for c in &out.tool_calls {
+//!         let a: serde_json::Value = serde_json::from_str(&c.arguments).unwrap();
+//!         let sum = a["a"].as_i64().unwrap() + a["b"].as_i64().unwrap();
+//!         messages.push(Message::tool_result(c.id.clone(), sum.to_string()));
+//!     }
+//! }
+//! # Ok::<(), streammoe_chat_core::session::Error>(())
+//! ```
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -44,6 +75,7 @@ use crate::sequence::{How, Sequence};
 use crate::stop::Reasoning;
 use crate::template::{self, Kind, Message};
 use crate::tok::Tok;
+use crate::tools::{self, CallParser, Event, Tool, ToolCall, ToolChoice};
 
 const GIB: f64 = (1u64 << 30) as f64;
 
@@ -142,6 +174,13 @@ pub struct Params {
     pub format: Option<Arc<Grammar>>,
     /// Another thread may set this to end the answer.
     pub cancel: Option<Arc<AtomicBool>>,
+    /// Functions the model may call ([`crate::tools`]; not with
+    /// `format`).
+    pub tools: Vec<Tool>,
+    /// Whether and which tools to call (default: auto).
+    pub tool_choice: ToolChoice,
+    /// More than one call per answer (default: on).
+    pub parallel_tool_calls: bool,
 }
 
 impl Default for Params {
@@ -162,6 +201,9 @@ impl Default for Params {
             think: None,
             format: None,
             cancel: None,
+            tools: Vec::new(),
+            tool_choice: ToolChoice::Auto,
+            parallel_tool_calls: true,
         }
     }
 }
@@ -194,13 +236,30 @@ pub enum Delta<'a> {
     Content(&'a str),
     /// The think block's text (the answer started inside one).
     Reasoning(&'a str),
+    /// A tool call starts.
+    ToolCall {
+        /// Its index among the answer's calls.
+        index: usize,
+        /// Its id.
+        id: &'a str,
+        /// The function.
+        name: &'a str,
+    },
+    /// More of a call's arguments (JSON text).
+    ToolArgs {
+        /// The call's index.
+        index: usize,
+        /// The next piece.
+        json: &'a str,
+    },
 }
 
 impl Delta<'_> {
-    /// Its text.
+    /// Its text (reasoning or content; "" for a tool-call piece).
     pub fn text(&self) -> &str {
         match self {
             Delta::Content(t) | Delta::Reasoning(t) => t,
+            Delta::ToolCall { .. } | Delta::ToolArgs { .. } => "",
         }
     }
 }
@@ -235,6 +294,9 @@ pub struct Output {
     pub text: String,
     /// The think block's text, when the answer started inside one.
     pub reasoning: Option<String>,
+    /// The tool calls the answer made ([`Finish::ToolCalls`]); `text`
+    /// is what it wrote before them.
+    pub tool_calls: Vec<ToolCall>,
     /// Why it ended.
     pub finish: Finish,
     /// Prompt tokens.
@@ -408,19 +470,31 @@ impl Session {
     /// call is reused: pass the whole conversation each time, with the
     /// earlier answers as they came back, and only the new messages
     /// are prefilled.
+    ///
+    /// With [`Params::tools`] the tools are listed in the prompt as the
+    /// model's template lists them, and the calls the answer makes come
+    /// back in [`Output::tool_calls`] (see [`crate::tools`] for what
+    /// each [`ToolChoice`] does).
     pub fn chat<R: Into<Flow>>(&mut self, messages: &[Message], params: &Params,
                                on_delta: impl FnMut(Delta<'_>) -> R) -> Result<Output, Error> {
-        let think = params.think.unwrap_or(self.think);
+        let plan = tools::plan(self.kind, &params.tools, &params.tool_choice, params.parallel_tool_calls)
+            .map_err(|e| Error::Prompt(e.to_string()))?;
+        if plan.calls() && params.format.is_some() {
+            return Err(Error::Prompt("format (response_format) and tool calls together are not supported".into()));
+        }
+        let think = params.think.unwrap_or(self.think) && plan.think;
         let opens = template::opens_think(self.kind, messages, think);
-        let prompt = self.tok.encode(&template::render(self.kind, messages, think));
-        self.run(&prompt, opens, params, on_delta)
+        let listed: &[Tool] = if plan.prompt { &params.tools } else { &[] };
+        let prompt = self.tok.encode(&template::render_tools(self.kind, messages, listed, think));
+        let calls = plan.calls().then(|| (plan, CallParser::new(&params.tools)));
+        self.run(&prompt, opens, params, calls, on_delta)
     }
 
     /// Continue the raw text `prompt` (no chat template).
     pub fn complete<R: Into<Flow>>(&mut self, prompt: &str, params: &Params,
                                    on_delta: impl FnMut(Delta<'_>) -> R) -> Result<Output, Error> {
         let prompt = self.tok.encode(prompt);
-        self.run(&prompt, false, params, on_delta)
+        self.run(&prompt, false, params, None, on_delta)
     }
 
     /// Continue the token ids `prompt`.
@@ -429,10 +503,11 @@ impl Session {
         if self.tok.decode(prompt).is_none() {
             return Err(Error::Prompt("a token id is outside the vocabulary".into()));
         }
-        self.run(prompt, false, params, on_delta)
+        self.run(prompt, false, params, None, on_delta)
     }
 
     fn run<R: Into<Flow>>(&mut self, prompt: &[i32], think: bool, params: &Params,
+                          calls: Option<(tools::Plan, CallParser)>,
                           mut on_delta: impl FnMut(Delta<'_>) -> R) -> Result<Output, Error> {
         if prompt.is_empty() {
             return Err(Error::Prompt("the prompt is empty".into()));
@@ -442,7 +517,13 @@ impl Session {
         }
         let room = self.n_ctx - prompt.len();
         let max_tokens = params.max_tokens.map_or(room, |m| m.min(room));
-        let constraint = params.format.clone().map(|g| Constraint::new(g, self.vocab()));
+        let (plan, mut parser) = match calls {
+            Some((p, c)) => (Some(p), Some(c)),
+            None => (None, None),
+        };
+        let start = params.format.clone().or_else(|| plan.as_ref().and_then(|p| p.start.clone()));
+        let constraint = start.map(|g| Constraint::new(g, self.vocab()));
+        let trigger = plan.as_ref().and_then(|p| p.trigger.clone()).map(|g| (g, self.vocab()));
         let mut logits = vec![0f32; self.ctx.n_vocab()];
         let reuse = self.seq.reuse_of(prompt);
         let a = self.seq.admit(&mut self.ctx, prompt, reuse, &mut logits).map_err(Error::Engine)?;
@@ -451,17 +532,42 @@ impl Session {
                       a.how, prompt.len() - a.n_cached, a.prefill_ms);
         }
         let mut ans = Answer::new(params.sampling(), max_tokens, params.stop.clone(), constraint, params.cancel.clone());
+        if let Some((g, v)) = trigger {
+            ans.tool_trigger(g, v, think);
+        }
         let mut split = Reasoning::new(think);
         let (mut reasoning, mut text) = (String::new(), String::new());
         let mut emit = |piece: &str, ans: &Answer, last: bool| {
             let (r, c) = split.feed(piece);
             let r = if last { r + &split.finish() } else { r };
-            for (d, s) in [(Delta::Reasoning(&r), &mut reasoning), (Delta::Content(&c), &mut text)] {
-                if !d.text().is_empty() {
-                    s.push_str(d.text());
-                    if on_delta(d).into() == Flow::Stop {
-                        ans.cancel();
+            let mut go = |d: Delta<'_>| {
+                if on_delta(d).into() == Flow::Stop {
+                    ans.cancel();
+                }
+            };
+            if !r.is_empty() {
+                reasoning.push_str(&r);
+                go(Delta::Reasoning(&r));
+            }
+            let events = match &mut parser {
+                None => vec![Event::Content(c)],
+                Some(p) => {
+                    let mut ev = p.feed(&c);
+                    if last {
+                        ev.extend(p.finish());
                     }
+                    ev
+                }
+            };
+            for e in &events {
+                match e {
+                    Event::Content(c) if !c.is_empty() => {
+                        text.push_str(c);
+                        go(Delta::Content(c));
+                    }
+                    Event::Content(_) => {}
+                    Event::Start { index, id, name } => go(Delta::ToolCall { index: *index, id, name }),
+                    Event::Args { index, json } => go(Delta::ToolArgs { index: *index, json }),
                 }
             }
         };
@@ -483,7 +589,11 @@ impl Session {
         let rest = ans.rest(&self.tok);
         emit(&rest, &ans, true);
         let decode_ms = t1.elapsed().as_secs_f64() * 1e3;
-        let finish = ans.finish().unwrap_or(Finish::Stop);
+        let tool_calls = parser.as_ref().map(|p| p.calls().to_vec()).unwrap_or_default();
+        let mut finish = ans.finish().unwrap_or(Finish::Stop);
+        if finish == Finish::Stop && !tool_calls.is_empty() {
+            finish = Finish::ToolCalls;
+        }
         if self.verbose {
             eprintln!("[session] {}, {} tok at {:.2} tok/s", finish.as_str(), ans.generated().len(),
                       ans.generated().len() as f64 / (decode_ms / 1e3).max(1e-9));
@@ -491,6 +601,7 @@ impl Session {
         Ok(Output {
             text,
             reasoning: think.then_some(reasoning),
+            tool_calls,
             finish,
             prompt_tokens: prompt.len(),
             cached_tokens: a.n_cached,

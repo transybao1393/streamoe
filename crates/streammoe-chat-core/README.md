@@ -6,11 +6,12 @@ The chat-level code of streammoe's two front ends, `tools/serve`
 kept its own copy. With the `engine` feature it also holds `Session`,
 the API for a Rust program that embeds streammoe: a conversation in a
 few lines, with the server's prefix reuse, checkpoints, prompt cache,
-sampling, stop strings, reasoning split and structured output.
+sampling, stop strings, reasoning split, structured output and tool
+calling.
 
 | Module | What it holds |
 |---|---|
-| `template` | Chat templates for an OpenAI `messages` list (Qwen3.x with a think block, Qwen3-Next without one, Nemotron-H), chosen at run time by `Kind` |
+| `template` | Chat templates for an OpenAI `messages` list (Qwen3.x with a think block, Qwen3-Next without one, Nemotron-H), chosen at run time by `Kind`; `render_tools` lists tools and writes tool calls and results as each model's own template does |
 | `tok` | The model folder's `tokenizer.json` and its end-of-answer tokens (`<|im_end|>`, `<|endoftext|>` / `</s>`) |
 | `sampler` | `Params` (temperature, top-k, top-p, min-p, presence / frequency penalty, logit bias, seed) and `sample`, with a seedable `Rng` |
 | `stop` | `scan`: stop strings matched on the decoded text even across tokens, held-back partial stops and split UTF-8; `Reasoning`: the `<think>` block split into reasoning and content |
@@ -21,7 +22,8 @@ sampling, stop strings, reasoning split and structured output.
 | `answer` | `Answer`: the decode side of one request (sampler state, stop scan, `max_tokens`, cancel flag, `response_format` constraint, optional `Drafter`), fed one row of logits at a time; it says which token to evaluate next |
 | `session` (feature `engine`) | `Session`: `Ctx` + `Tok` + one `Sequence` + an `Answer` per call, with `chat(&messages, &params, on_delta)`, `complete(text, ...)` and `complete_tokens(ids, ...)` |
 | `engine` (feature `engine`) | `EvalCtx` for `streammoe::Ctx`; `cache_identity` (what a prompt-cache file must match) |
-| `constrain` | Structured output: `parse_response_format` / `Grammar::from_schema` compile OpenAI's `response_format` (`json_object`, `json_schema`) into a byte-level pushdown recognizer; `Vocab` holds the tokenizer's tokens as raw bytes in a trie; `Constraint` masks the logits each step to the tokens that keep the answer valid JSON (end tokens only once it is complete) and follows the sampled token |
+| `constrain` | Structured output: `parse_response_format` / `Grammar::from_schema` compile OpenAI's `response_format` (`json_object`, `json_schema`) into a byte-level pushdown recognizer; `Vocab` holds the tokenizer's tokens as raw bytes in a trie; `Constraint` masks the logits each step to the tokens that keep the answer valid JSON (end tokens only once it is complete) and follows the sampled token. `Grammar::tool_calls`: the tool-call format, each call's arguments under its tool's schema |
+| `tools` | Tool calling: `parse_tools` / `parse_tool_choice` (OpenAI's `tools`, `tool_choice`), `plan` (what a request does: tools in the prompt, a constraint from the start for `required` / a named function, a trigger for `auto`), `CallParser` (the calls read out of the answer's text as it streams: content, call start, argument pieces) |
 
 ## Structured output (`constrain`)
 
@@ -54,6 +56,49 @@ measured cost are in [docs/serve.md](../../docs/serve.md#structured-output);
 `cargo run --release -p streammoe-chat-core --example constrain_bench --
 MODEL_DIR [nh]` measures the mask on a model folder's tokenizer.
 
+## Tool calling (`tools`)
+
+```rust
+use streammoe_chat_core::tools::{self, CallParser, Event};
+use streammoe_chat_core::template;
+
+let tools = tools::parse_tools(&body["tools"])?;          // Err: a 400 on `tools`
+let choice = tools::parse_tool_choice(&body["tool_choice"], &tools)?;
+let plan = tools::plan(kind, &tools, &choice, true)?;     // parallel_tool_calls
+let listed = if plan.prompt { &tools[..] } else { &[] };
+let prompt = template::render_tools(kind, &messages, listed, think && plan.think);
+// required / named: a constraint from the first token.
+let c = plan.start.clone().map(|g| Constraint::new(g, vocab.clone()));
+let mut ans = Answer::new(params, max_tokens, stop, c, None);
+// auto: free text until the model writes `<tool_call>`, then the call grammar.
+if let Some(g) = plan.trigger.clone() { ans.tool_trigger(g, vocab.clone(), think); }
+// The answer's content (after the think block) through the parser:
+let mut p = CallParser::new(&tools);
+for e in p.feed(&content_piece) {
+    match e {
+        Event::Content(t) => { /* text */ }
+        Event::Start { index, id, name } => { /* a call starts */ }
+        Event::Args { index, json } => { /* more of its arguments */ }
+    }
+}
+p.finish();
+let calls = p.calls(); // [ToolCall { id, name, arguments }]
+```
+
+Qwen3.x and Nemotron-3-Nano write calls in the same XML format
+(`<tool_call>\n<function=NAME>\n<parameter=KEY>\nVALUE\n</parameter>\n…</function>\n</tool_call>`,
+a string value as raw text, others as JSON); `render_tools` writes the
+tool list in each family's own form (Qwen3.6: a JSON object per tool;
+Nemotron-H: XML) and is checked byte for byte against the templates on
+disk (`fixtures/tool_templates.json`, made with Hugging Face's
+`apply_chat_template`). The call grammar reuses `constrain`'s recognizer
+with markup nodes (a literal, a sequence, raw text up to an end marker,
+keyed items): function names are one keyed choice, parameters keyed in
+the schema's order (each at most once, every required one), each value
+raw text or JSON under its schema. `Session` does all of this with
+`Params::tools`; see [docs/serve.md](../../docs/serve.md#tool-calling)
+for the behaviour per `tool_choice`.
+
 ## `Session`: one conversation from Rust
 
 ```rust
@@ -61,12 +106,12 @@ use streammoe_chat_core::session::{Params, Session, SessionConfig};
 use streammoe_chat_core::template::{Message, Role};
 
 let mut s = Session::open(model_dir, SessionConfig { cap_gib: Some(4.0), n_ctx: 8192, ..Default::default() })?;
-let mut messages = vec![Message { role: Role::User, content: "What is the capital of France?".into() }];
+let mut messages = vec![Message::new(Role::User, "What is the capital of France?")];
 let out = s.chat(&messages, &Params { temperature: 0.7, ..Default::default() }, |delta| print!("{delta}"))?;
 println!("\n{} prompt tokens, {} reused, {} answer tokens at {:.1} tok/s ({})",
          out.prompt_tokens, out.cached_tokens, out.completion_tokens, out.decode_tok_s(), out.finish.as_str());
-messages.push(Message { role: Role::Assistant, content: out.text });
-messages.push(Message { role: Role::User, content: "And of Italy?".into() });
+messages.push(Message::new(Role::Assistant, out.text));
+messages.push(Message::new(Role::User, "And of Italy?"));
 let out = s.chat(&messages, &Params::greedy(), |delta| print!("{delta}"))?; // prefills the new turn only
 ```
 
@@ -82,15 +127,23 @@ let out = s.chat(&messages, &Params::greedy(), |delta| print!("{delta}"))?; // p
   the new messages are prefilled; a prompt that differs only near its
   end, or after an edit in a long text, restores a checkpoint), prefills
   the rest and decodes. `on_delta` gets each piece as
-  `Delta::Content` or `Delta::Reasoning` (it prints as its text) and
+  `Delta::Content` or `Delta::Reasoning` (it prints as its text; with
+  tools also `Delta::ToolCall { index, id, name }` and
+  `Delta::ToolArgs { index, json }`) and
   returns `()` or a `Flow`: `Flow::Stop` ends the answer, as does
   setting `Params::cancel` from another thread.
 - `Params`: sampling (temperature, top-k, top-p, min-p, penalties, logit
   bias, seed), `max_tokens`, `stop` strings, `think`, `format` (an
   `Arc<Grammar>`: `constrain::parse_response_format` or
-  `Grammar::from_schema` for structured output), `cancel`.
+  `Grammar::from_schema` for structured output), `cancel`, `tools`
+  (`Tool::function(name, description, parameters)`), `tool_choice`
+  (`ToolChoice::Auto` default, `None`, `Required`, `Function(name)`),
+  `parallel_tool_calls` (default on).
 - `Output`: `text`, `reasoning` (when the answer opened a think block),
-  `finish` (`Stop`, `Length`, `Cancelled`), `prompt_tokens`,
+  `tool_calls` (`ToolCall { id, name, arguments }`; run them, push
+  `Message::calls(text, calls)` and a `Message::tool_result(id, result)`
+  per call, and `chat` again), `finish` (`Stop`, `Length`, `Cancelled`,
+  `ToolCalls`), `prompt_tokens`,
   `cached_tokens`, `reuse` (`Fresh`, `Whole`, `Ckpt`, `Disk`),
   `completion_tokens`, `prefill_ms`, `decode_ms`.
 - `complete(text, ...)` / `complete_tokens(ids, ...)`: raw text or token
@@ -102,6 +155,8 @@ terminal chat on it:
 
 ```bash
 cargo run --release -p streammoe-chat-core --features nh --example chat -- ~/models/nemotron-h-30b-a3b --cap 4
+# with two demo tools (add, get_time) run in a loop:
+cargo run --release -p streammoe-chat-core --features nh --example chat -- ~/models/nemotron-h-30b-a3b --cap 4 --tools
 ```
 
 ## The `engine` feature and the model
