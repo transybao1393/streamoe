@@ -148,3 +148,8 @@ fio_*.json
 # Small scratch files (< 50 MB: run scripts, prompt ids, logs). Larger
 # temporary files and all model files go on the external SSD.
 tmp/
+
+# Prompt cache on disk (streammoe-serve --cache-dir): saved sequence
+# states, hundreds of MiB each, and their in-progress .tmp writes
+*.smpc
+*.smpc.tmp
