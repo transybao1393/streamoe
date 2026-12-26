@@ -1,6 +1,6 @@
 [package]
 name          = "streammoe-chat-core"
-description   = "Chat-level code shared by streammoe's front ends: sampling, chat templates, stop strings, tokenizer, prompt-lookup drafting, prompt cache on disk, prefix-reuse planning, structured output (JSON schema)."
+description   = "Chat-level code shared by streammoe's front ends: sampling, chat templates, stop strings, tokenizer, prompt-lookup drafting, prompt cache on disk, prefix-reuse planning, structured output (JSON schema), and with `engine` the Session API: a conversation on a model in a few lines."
 version       = { workspace = true }
 edition       = { workspace = true }
 rust-version  = { workspace = true }

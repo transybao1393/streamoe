@@ -440,8 +440,42 @@ second): each token reads hundreds of experts from the SSD.
 
 ## Use it from Rust
 
-The engine is the `streammoe` crate. Pick exactly one model feature,
-then open a model under a cap:
+The simplest way is `Session` in the `streammoe-chat-core` crate
+([crates/streammoe-chat-core](crates/streammoe-chat-core/README.md)): a
+conversation on a model, with what the server does around the engine
+(chat template, prefix reuse across turns, checkpoints along long
+prompts, an optional prompt cache on disk, sampling, stop strings, the
+reasoning split, structured output, cancellation). Depend on the
+engine with exactly one model feature and on the chat crate with
+`engine`:
+
+```toml
+[dependencies]
+streammoe = { path = "../streamoe/crates/streammoe", features = ["model-nemotron-h-30b-a3b"] }
+streammoe-chat-core = { path = "../streamoe/crates/streammoe-chat-core", features = ["engine"] }
+```
+
+```rust
+use streammoe_chat_core::session::{Params, Session, SessionConfig};
+use streammoe_chat_core::template::{Message, Role};
+
+let mut s = Session::open(model_dir, SessionConfig { cap_gib: Some(4.0), n_ctx: 8192, ..Default::default() })?;
+let mut messages = vec![Message { role: Role::User, content: "What is the capital of France?".into() }];
+let out = s.chat(&messages, &Params { temperature: 0.7, ..Default::default() }, |delta| print!("{delta}"))?;
+// out.text, out.reasoning, out.finish, out.prompt_tokens, out.cached_tokens, out.completion_tokens, timings
+messages.push(Message { role: Role::Assistant, content: out.text });
+messages.push(Message { role: Role::User, content: "And of Italy?".into() });
+s.chat(&messages, &Params::greedy(), |delta| print!("{delta}"))?; // prefills only the new turn
+```
+
+`Params::format` takes a JSON-schema grammar for structured output;
+`on_delta` returning `Flow::Stop` (or setting `Params::cancel`) ends an
+answer. `cargo run --release -p streammoe-chat-core --features nh
+--example chat -- ~/models/nemotron-h-30b-a3b --cap 4` is a terminal
+chat on it.
+
+Underneath is the engine, the `streammoe` crate. Pick exactly one
+model feature, then open a model under a cap:
 
 ```rust
 use streammoe::{Ctx, OpenConfig};
@@ -454,11 +488,10 @@ ctx.eval_token(next_token, prompt_tokens.len(), 0, &mut logits)?;
 
 `eval_prompt`, `eval_token`, `state_save` and `state_load` are the
 public surface; `tools/chat` and `tools/serve` are complete examples.
-The chat-level code they share (chat templates, tokenizer loading,
-sampling, stop strings, prompt-lookup drafting, prefix reuse and the
-prompt cache on disk) is the `streammoe-chat-core` crate
-([crates/streammoe-chat-core](crates/streammoe-chat-core/README.md)),
-which needs no model feature.
+The chat-level code (chat templates, tokenizer loading, sampling, stop
+strings, prompt-lookup drafting, prefix reuse, the prompt cache on
+disk, and the per-slot `Sequence` and per-request `Answer` that
+streammoe-serve runs) needs no model feature without `engine`.
 
 ## Troubleshooting
 
