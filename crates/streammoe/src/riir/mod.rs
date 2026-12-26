@@ -993,7 +993,7 @@ impl RsCtx<MetalBackend> {
             }
             #[cfg(feature = "model-nemotron-h-30b-a3b")]
             {
-                nh_io = Some(model_layer::nemotron_h::ctx::plan(&mut plan, n_ctx, expert_size, cap)?);
+                nh_io = Some(model_layer::nemotron_h::ctx::plan(&mut plan, n_ctx, expert_size, cap, config.kv_format)?);
             }
             // (Qwen3.8-Flash-Next and Nemotron-H size their own staging above.)
             if !cfg!(feature = "model-qwen3-8-flash-next")
@@ -1210,7 +1210,7 @@ impl RsCtx<MetalBackend> {
             #[cfg(feature = "model-qwen3-8-flash-next")]
             q38: q38_ctx::Q38Slot::new(experts_dir, q38_io),
             #[cfg(feature = "model-nemotron-h-30b-a3b")]
-            nh: model_layer::nemotron_h::ctx::NhSlot::new(experts_dir, nh_io),
+            nh: model_layer::nemotron_h::ctx::NhSlot::new(experts_dir, nh_io, config.kv_format),
         };
         if hot_tier_bytes >= expert_size {
             ctx.attach_hot_tier(hot_tier_bytes, config.hot_tier_profile.as_deref())?;

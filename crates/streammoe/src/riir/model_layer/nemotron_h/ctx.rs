@@ -7,7 +7,7 @@
 //! per-layer `LayerStates` stay empty for this family.
 //!
 //! Rejected at open or at the call: a partial `layer_range` /
-//! `eval_stage`, KV formats other than f32, `max_requests > 1`,
+//! `eval_stage`, `max_requests > 1`,
 //! `max_decode_tokens > 1`, `memory_seq_rm` to a middle position
 //! (`false`: the Mamba state cannot be truncated — use checkpoints),
 //! M-RoPE positions. Speculative expert prefetch is not wired in yet
@@ -28,11 +28,13 @@ pub(crate) struct NhSlot {
     /// `(prefill chunk, staging slots)` the budget plan fitted to the
     /// cap (`None` uncapped: the environment's).
     pub io: Option<(usize, usize)>,
+    /// The attention K / V caches' format (`OpenConfig::kv_format`).
+    pub kv_format: KvFormat,
 }
 
 impl NhSlot {
-    pub fn new(root: &std::path::Path, io: Option<(usize, usize)>) -> Self {
-        Self { root: root.to_path_buf(), engine: None, io }
+    pub fn new(root: &std::path::Path, io: Option<(usize, usize)>, kv_format: KvFormat) -> Self {
+        Self { root: root.to_path_buf(), engine: None, io, kv_format }
     }
 }
 
@@ -45,9 +47,7 @@ pub(crate) fn check_config(config: &OpenConfig) -> Result<(), RsError> {
     if !crate::riir::range::is_full(&config.resolved_layer_range()) {
         return Err(unsupported("layer ranges are not supported yet"));
     }
-    if config.kv_format != KvFormat::F32 {
-        return Err(unsupported("only the f32 KV format is supported"));
-    }
+    config.kv_format.validate(&crate::riir::variants::VARIANT).map_err(|e| unsupported(&e))?;
     if config.max_requests > 1 {
         return Err(unsupported("max_requests > 1 is not supported"));
     }
@@ -58,24 +58,32 @@ pub(crate) fn check_config(config: &OpenConfig) -> Result<(), RsError> {
 }
 
 /// The engine's buffers in the budget plan, on the existing accounts:
-/// attention K / V → `Kv`; Mamba conv + scan state → `LinearState`;
+/// attention K / V in `fmt` → `Kv` (a compact format's shared f32
+/// scratch → `KvScratch`); Mamba conv + scan state → `LinearState`;
 /// the expert staging → `ExpertSlots`; the pass buffers →
 /// `PrefillScratch`. No prefill staging of its own (the staging is
-/// shared), no KV scratch, no multi-decode buffers.
+/// shared), no multi-decode buffers. A compact `fmt` leaves the bytes
+/// it saves to the hot tier, which takes what the plan leaves.
 ///
 /// Returns the `(prefill chunk, staging slots)` the engine must be
 /// built with: the environment's, the chunk halved (down to 32) and
 /// then the slots halved (down to top-k) while the plan does not fit
 /// `cap`, so the hot tier is what gives way last.
-pub(crate) fn plan(plan: &mut BudgetPlan, n_ctx: usize, expert_size: u64, cap: u64) -> Result<(usize, usize), RsError> {
+pub(crate) fn plan(
+    plan: &mut BudgetPlan,
+    n_ctx: usize,
+    expert_size: u64,
+    cap: u64,
+    fmt: KvFormat,
+) -> Result<(usize, usize), RsError> {
     let es = expert_size as usize;
     let want = (engine::prefill_chunk(n_ctx), engine::staging_slots());
     let (mut chunk, mut slots) = want;
     let k = super::config::nh_config().top_k;
     loop {
-        let p = engine::plan_bytes(n_ctx, chunk, slots, es);
+        let p = engine::plan_bytes_fmt(n_ctx, chunk, slots, es, fmt);
         plan.set(Account::Kv, p.kv);
-        plan.set(Account::KvScratch, 0);
+        plan.set(Account::KvScratch, p.kv_scratch);
         plan.set(Account::LinearState, p.state);
         plan.set(Account::ExpertSlots, p.expert_slots);
         plan.set(Account::PrefillStaging, 0);
@@ -126,7 +134,7 @@ impl RsCtx<MetalBackend> {
         let Self { backend, wf, nh, n_ctx, .. } = self;
         let b = backend.as_mut().expect("just built");
         let (chunk, slots) = nh.io.unwrap_or_else(|| (engine::prefill_chunk(*n_ctx), engine::staging_slots()));
-        let e = NhEngine::with_options(b, wf, *n_ctx, es, chunk, slots).map_err(|e| {
+        let e = NhEngine::with_kv_format(b, wf, *n_ctx, es, chunk, slots, nh.kv_format).map_err(|e| {
             eprintln!("[nemotron-h] engine init failed: {e}");
             RsError::InitFailed
         })?;
@@ -189,7 +197,7 @@ impl RsCtx<MetalBackend> {
     }
 
     pub(crate) fn nh_state_size(&self) -> usize {
-        self.nh.engine.as_ref().map_or(engine::state_size_at(0), |e| e.state_size())
+        self.nh.engine.as_ref().map_or(engine::state_size_fmt(0, self.nh.kv_format), |e| e.state_size())
     }
 
     pub(crate) fn nh_state_save(&mut self, buf: &mut [u8]) -> Result<usize, StateSnapshotError> {

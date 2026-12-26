@@ -38,7 +38,7 @@
 //! (RMSNorm, 4-bit and BF16 matvecs, KV append, causal SDPA) plus the
 //! family ops. Experts are two blocks (`EXPERT_BLOCKS` = 2: fc1 | fc2)
 //! and only the `E` layers have `packed_experts` files. Not supported
-//! yet (rejected at open): layer ranges, non-f32 KV, more than one
+//! yet (rejected at open): layer ranges, more than one
 //! request, multi-token decode passes, packed 3-bit experts, rewinding
 //! to a middle position.
 
