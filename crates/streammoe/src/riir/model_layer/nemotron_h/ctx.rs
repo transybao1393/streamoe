@@ -25,15 +25,15 @@ use crate::riir::{KvFormat, MetalBackend, RsCtx, RsError, StageInput, StageOutpu
 pub(crate) struct NhSlot {
     pub root: PathBuf,
     pub engine: Option<NhEngine<MetalBackend>>,
-    /// `(prefill chunk, staging slots)` the budget plan fitted to the
-    /// cap (`None` uncapped: the environment's).
-    pub io: Option<(usize, usize)>,
+    /// `(prefill chunk, staging slots, layer-major window)` the budget
+    /// plan fitted to the cap (`None` uncapped: the environment's).
+    pub io: Option<(usize, usize, usize)>,
     /// The attention K / V caches' format (`OpenConfig::kv_format`).
     pub kv_format: KvFormat,
 }
 
 impl NhSlot {
-    pub fn new(root: &std::path::Path, io: Option<(usize, usize)>, kv_format: KvFormat) -> Self {
+    pub fn new(root: &std::path::Path, io: Option<(usize, usize, usize)>, kv_format: KvFormat) -> Self {
         Self { root: root.to_path_buf(), engine: None, io, kv_format }
     }
 }
@@ -60,28 +60,35 @@ pub(crate) fn check_config(config: &OpenConfig) -> Result<(), RsError> {
 /// The engine's buffers in the budget plan, on the existing accounts:
 /// attention K / V in `fmt` → `Kv` (a compact format's shared f32
 /// scratch → `KvScratch`); Mamba conv + scan state → `LinearState`;
-/// the expert staging → `ExpertSlots`; the pass buffers →
-/// `PrefillScratch`. No prefill staging of its own (the staging is
-/// shared), no multi-decode buffers. A compact `fmt` leaves the bytes
-/// it saves to the hot tier, which takes what the plan leaves.
+/// the expert staging → `ExpertSlots`; the pass buffers and the
+/// layer-major window ([`engine::window_bytes`]) → `PrefillScratch`.
+/// No prefill staging of its own (the staging is shared), no
+/// multi-decode buffers. A compact `fmt` leaves the bytes it saves to
+/// the hot tier, which takes what the plan leaves. The window's two
+/// `[W, H]` buffers are lent to the hot tier between prompts
+/// ([`RsCtx::nh_step`]), so they cost the tier only while a long
+/// prompt runs.
 ///
-/// Returns the `(prefill chunk, staging slots)` the engine must be
-/// built with: the environment's, the chunk halved (down to 32) and
-/// then the slots halved (down to top-k) while the plan does not fit
-/// `cap`, so the hot tier is what gives way last.
+/// Returns the `(prefill chunk, staging slots, window)` the engine
+/// must be built with: the environment's, the window halved (until
+/// off), then the chunk halved (down to 32) and then the slots halved
+/// (down to top-k) while the plan does not fit `cap`, so the hot tier
+/// is what gives way last.
 pub(crate) fn plan(
     plan: &mut BudgetPlan,
     n_ctx: usize,
     expert_size: u64,
     cap: u64,
     fmt: KvFormat,
-) -> Result<(usize, usize), RsError> {
+) -> Result<(usize, usize, usize), RsError> {
     let es = expert_size as usize;
-    let want = (engine::prefill_chunk(n_ctx), engine::staging_slots());
-    let (mut chunk, mut slots) = want;
+    let chunk0 = engine::prefill_chunk(n_ctx);
+    let want = (chunk0, engine::staging_slots(), engine::prefill_window(n_ctx, chunk0));
+    let (mut chunk, mut slots, mut window) = want;
     let k = super::config::nh_config().top_k;
     loop {
-        let p = engine::plan_bytes_fmt(n_ctx, chunk, slots, es, fmt);
+        let mut p = engine::plan_bytes_fmt(n_ctx, chunk, slots, es, fmt);
+        p.scratch += engine::window_bytes(window);
         plan.set(Account::Kv, p.kv);
         plan.set(Account::KvScratch, p.kv_scratch);
         plan.set(Account::LinearState, p.state);
@@ -92,7 +99,9 @@ pub(crate) fn plan(
         if plan.check(cap).is_ok() {
             break;
         }
-        if chunk > 32 {
+        if window > 0 {
+            window = engine::fit_window(window / 2, n_ctx, chunk);
+        } else if chunk > 32 {
             chunk /= 2;
         } else if slots > k {
             slots = (slots / 2).max(k);
@@ -100,11 +109,11 @@ pub(crate) fn plan(
             break;
         }
     }
-    if (chunk, slots) != want {
-        eprintln!("[nemotron-h] prefill chunk {} / staging {} experts do not fit the cap; using {chunk} / {slots}",
-                  want.0, want.1);
+    if (chunk, slots, window) != want {
+        eprintln!("[nemotron-h] prefill chunk {} / staging {} experts / window {} do not fit the cap; using {chunk} / {slots} / {window}",
+                  want.0, want.1, want.2);
     }
-    Ok((chunk, slots))
+    Ok((chunk, slots, window))
 }
 
 fn eval_err(e: NhEngineError) -> RsError {
@@ -133,8 +142,11 @@ impl RsCtx<MetalBackend> {
         let es = self.experts.expert_size();
         let Self { backend, wf, nh, n_ctx, prefetch, .. } = self;
         let b = backend.as_mut().expect("just built");
-        let (chunk, slots) = nh.io.unwrap_or_else(|| (engine::prefill_chunk(*n_ctx), engine::staging_slots()));
-        let mut e = NhEngine::with_kv_format(b, wf, *n_ctx, es, chunk, slots, nh.kv_format).map_err(|e| {
+        let (chunk, slots, window) = nh.io.unwrap_or_else(|| {
+            let chunk = engine::prefill_chunk(*n_ctx);
+            (chunk, engine::staging_slots(), engine::prefill_window(*n_ctx, chunk))
+        });
+        let mut e = NhEngine::with_layout(b, wf, *n_ctx, es, chunk, slots, nh.kv_format, window).map_err(|e| {
             eprintln!("[nemotron-h] engine init failed: {e}");
             RsError::InitFailed
         })?;
@@ -175,7 +187,29 @@ impl RsCtx<MetalBackend> {
             });
         }
         let b = backend.as_mut().expect("built with the engine");
-        e.eval(b, wf, experts, io_pool, tokens, logits).map_err(eval_err)
+        let hot = experts.hot_tier();
+        if let (Some(hot), true) = (hot, e.uses_window(tokens.len())) {
+            // The window buffers were lent to the tier: take them back.
+            hot.reclaim();
+        }
+        e.eval(b, wf, experts, io_pool, tokens, logits).map_err(eval_err)?;
+        // Idle until the next long prompt: lend the window buffers to the
+        // hot tier (the pass ended waiting on the queue).
+        if let Some(hot) = hot {
+            if std::env::var("STREAMMOE_HOT_LEND").map_or(true, |v| v != "0") {
+                let bufs = e.window_buffers();
+                let n = hot.lend(|| {
+                    use crate::riir::backend::{Backend, BufferPool};
+                    let pool = b.pool();
+                    bufs.iter().map(|&id| crate::riir::io::hot_tier::Loan { buffer: pool.handle(id).clone(), scrub: false }).collect()
+                });
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                if n > 0 {
+                    ONCE.call_once(|| eprintln!("[nemotron-h] lending the prefill window to the hot tier: {n} slots"));
+                }
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn nh_clear(&mut self) {

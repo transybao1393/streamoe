@@ -449,6 +449,63 @@ fn kv_format_state_round_trip() {
     }
 }
 
+/// Layer-major prefill (`NhEngine::with_window`) vs chunk by chunk over
+/// the same chunks, on Metal and on the CPU backend: the last prompt
+/// row and the decode rows after it bit-identical (the same GEMMs and
+/// the same sum order), over windows that hold the whole prompt or cut
+/// it (a short last window, one of a single chunk), and staging slots
+/// that split each layer's experts into many groups (odd, and fewer
+/// than a chunk routes to).
+#[test]
+fn layer_major_window_matches_chunked_bit_for_bit() {
+    let Some(dir) = tiny_dir() else {
+        eprintln!("[nh engine] STREAMMOE_NH_TINY unset: skipped");
+        return;
+    };
+    let gs = goldens(&dir);
+    let m = open_model(&dir);
+    let pool = io_pool();
+    let g = gs.iter().max_by_key(|g| g.ids.len()).unwrap();
+    #[allow(clippy::too_many_arguments)]
+    fn rows<B: NhExec>(b: &mut B, m: &Model, pool: &rayon::ThreadPool, g: &Golden, chunk: usize, slots: usize, window: usize, fmt: KvFormat) -> Vec<Vec<f32>> {
+        let v = VARIANT.vocab_size;
+        let mut e = NhEngine::with_layout(b, &m.wf, 512, m.experts.expert_size(), chunk, slots, fmt, window).expect("engine");
+        assert_eq!(e.prefill_window() > 0, window > chunk, "window {window}, chunk {chunk}");
+        let mut l = vec![0.0f32; v];
+        e.eval(b, &m.wf, &m.experts, pool, &g.ids, Some(&mut l)).unwrap();
+        let mut out = vec![l.clone()];
+        for &tok in &g.decode {
+            e.step(b, &m.wf, &m.experts, pool, tok, Some(&mut l)).unwrap();
+            out.push(l.clone());
+        }
+        assert_eq!(e.pos(), g.ids.len() + g.decode.len());
+        out
+    }
+    let mut gb = metal(&dir);
+    let mut cb = cpu(&dir);
+    let last = g.ids.len() - 1;
+    let f32 = KvFormat::F32;
+    for (chunk, slots, window) in [(64, 16, 512), (64, 6, 192), (37, 7, 74), (128, 3, 256), (100, 16, 200)] {
+        let want = rows(&mut gb, &m, &pool, g, chunk, slots, 0, f32);
+        let got = rows(&mut gb, &m, &pool, g, chunk, slots, window, f32);
+        assert_eq!(got, want, "metal: chunk {chunk}, {slots} slots, window {window}");
+        assert!(rel_err(&got[0], &g.rows[last]) <= TOL_GOLDEN);
+        let wantc = rows(&mut cb, &m, &pool, g, chunk, slots, 0, f32);
+        let gotc = rows(&mut cb, &m, &pool, g, chunk, slots, window, f32);
+        assert_eq!(gotc, wantc, "cpu: chunk {chunk}, {slots} slots, window {window}");
+        let ec = got.iter().zip(&gotc).fold(0.0f32, |w, (a, b)| w.max(rel_err(b, a)));
+        assert!(ec <= TOL_CPU_METAL, "cpu vs metal {ec}");
+        eprintln!("[nh engine] window {window}, chunk {chunk}, {slots} slots: bit-identical to chunked; vs golden {:.3e}, cpu vs metal {ec:.3e}",
+                  rel_err(&got[0], &g.rows[last]));
+    }
+    for fmt in [KvFormat::F16, KvFormat::Turbo4] {
+        let want = rows(&mut gb, &m, &pool, g, 64, 6, 0, fmt);
+        let got = rows(&mut gb, &m, &pool, g, 64, 6, 192, fmt);
+        assert_eq!(got, want, "metal {fmt:?}: window 192");
+        eprintln!("[nh engine] window 192, chunk 64, 6 slots, kv {fmt:?}: bit-identical to chunked");
+    }
+}
+
 /// Decode's cross-layer read ahead on both backends (asynchronous on
 /// Metal, waited at issue on the CPU): per-token logits identical to
 /// prefetch off, for 1 guess and all of them per layer.

@@ -243,12 +243,12 @@ in the middle:
 
 | Prompt | First read | Passphrase found | Answer speed | Same document, new question |
 | --- | --- | --- | --- | --- |
-| 8K tokens | 51 s (155 tok/s) | yes | 7.1 tok/s | 4.7 s |
-| 32K tokens | 3 min 45 s (142 tok/s) | yes | 6.3 tok/s | 5.1 s |
+| 8K tokens | 27 s (296 tok/s) | yes | 7.4 tok/s | 4.5 s |
+| 32K tokens | 2 min 10 s (246 tok/s) | yes | 6.3 tok/s | 4.7 s |
 
 *Setup: M3 Pro 18 GB with other apps open, model on the internal SSD,
 `streammoe-serve` with one slot, `--cap-gib 4`, `-c 33000`, greedy,
-one run, 2026-12-26. Answer speed is the 118-token answer to the new
+one run, 2026-12-26. Answer speed is the 117–118-token answer to the new
 question; more runs and the setup in
 [Technical details](docs/technical.md#running-nemotron-3-nano-30b-a3b-in-46-gib).*
 
@@ -375,7 +375,7 @@ After converting, the `*.safetensors` shards in `mlx-4bit/` can be deleted; keep
 <details>
 <summary><b>NVIDIA-Nemotron-3-Nano-30B-A3B</b> (experimental): download and convert</summary>
 
-NVIDIA's hybrid model (`nemotron_h`): 23 Mamba-2 layers, 23 MoE layers (128 experts, 6 per token) and 6 attention layers. It has its own engine (`--features nh`) and converter; the same build should open Nemotron-Cascade and Nemotron 3.5 Lightning-30B-A3B, which share the layout, but only Nemotron-3-Nano has been set up. The engine matches the MLX reference on a tiny random-weight model of the same design. The real model decodes 8.5–9.2 tok/s in a 4 GiB cap and 8.9–10.8 in 6 GiB from the internal SSD, with correct answers, and prefills 8K–32K-token prompts at 142–155 tok/s in 4 GiB; `streammoe-serve` reuses a long prompt whose last few hundred tokens change ([details](docs/technical.md#running-nemotron-3-nano-30b-a3b-in-46-gib)).
+NVIDIA's hybrid model (`nemotron_h`): 23 Mamba-2 layers, 23 MoE layers (128 experts, 6 per token) and 6 attention layers. It has its own engine (`--features nh`) and converter; the same build should open Nemotron-Cascade and Nemotron 3.5 Lightning-30B-A3B, which share the layout, but only Nemotron-3-Nano has been set up. The engine matches the MLX reference on a tiny random-weight model of the same design. The real model decodes 8.5–9.2 tok/s in a 4 GiB cap and 8.9–10.8 in 6 GiB from the internal SSD, with correct answers, and prefills 8K–32K-token prompts at 246–296 tok/s in 4 GiB; `streammoe-serve` reuses a long prompt whose last few hundred tokens change ([details](docs/technical.md#running-nemotron-3-nano-30b-a3b-in-46-gib)).
 
 ```bash
 M=~/models/nemotron-h-30b-a3b

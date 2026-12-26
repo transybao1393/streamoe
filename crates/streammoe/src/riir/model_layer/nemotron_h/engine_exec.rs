@@ -90,6 +90,15 @@ pub enum FamOp {
     /// `dst[idx[r], :] += wts[r] · src[r, :]` for `r` in order, `n_rows`
     /// rows of `width`.
     ScatterAdd { src: FBuf, idx: FBuf, wts: FBuf, dst: FBuf, width: u32, n_rows: u32 },
+    /// [`Self::GatherRows`] with the indices from entry `idx_off` of
+    /// `idx` (layer-major prefill: one window's index table).
+    GatherRowsAt { src: FBuf, idx: FBuf, idx_off: u32, dst: FBuf, width: u32, n_rows: u32 },
+    /// [`Self::ScatterAdd`] with the indices and weights from entry
+    /// `idx_off` and the token rows from row `dst_row` of `dst`.
+    ScatterAddAt { src: FBuf, idx: FBuf, wts: FBuf, idx_off: u32, dst: FBuf, dst_row: u32, width: u32, n_rows: u32 },
+    /// `dst[dst_off + i] = src[src_off + i]`, `n` values (offsets in
+    /// values).
+    Copy { dst: FBuf, dst_off: u32, src: FBuf, src_off: u32, n: u32 },
     /// A 4-bit (group [`GROUP_SIZE`]) matvec over `n_tokens` rows whose
     /// packed weights / scales / biases are at byte offsets of `base`
     /// (the expert staging, or a hot-tier buffer); input / output byte
@@ -328,6 +337,15 @@ kernel void nh_add(
     if (i < n) dst[i] += src[i];
 }
 
+kernel void nh_copy(
+    device float*       dst [[buffer(0)]],
+    device const float* src [[buffer(1)]],
+    constant uint&      n   [[buffer(2)]],
+    uint i [[thread_position_in_grid]])
+{
+    if (i < n) dst[i] = src[i];
+}
+
 kernel void nh_gather_rows(
     device const float* src   [[buffer(0)]],
     device const int*   idx   [[buffer(1)]],
@@ -380,6 +398,7 @@ pub struct NhKernels {
     gated_norm: ComputePipelineState,
     relu2: ComputePipelineState,
     add: ComputePipelineState,
+    copy: ComputePipelineState,
     gather_rows: ComputePipelineState,
     scatter_add: ComputePipelineState,
     /// Outside buffers [`ExpertSrc::Ext`] indexes (hot-tier chunks: a
@@ -414,6 +433,7 @@ impl NhKernels {
             gated_norm: p("nh_gated_norm")?,
             relu2: p("nh_relu2")?,
             add: p("nh_add")?,
+            copy: p("nh_copy")?,
             gather_rows: p("nh_gather_rows")?,
             scatter_add: p("nh_scatter_add")?,
             ext: RefCell::new(Vec::new()),
@@ -548,12 +568,18 @@ impl NhKernels {
         self.encode_flat(cmd, &self.add, &[(dst, 0), (src, 0)], n);
     }
 
+    /// `n` values from value `src_off` of `src` to value `dst_off` of `dst`.
+    pub fn encode_copy(&self, cmd: &CommandBufferRef, dst: &BufferRef, dst_off: u32, src: &BufferRef, src_off: u32, n: u32) {
+        self.encode_flat(cmd, &self.copy, &[(dst, dst_off as u64 * 4), (src, src_off as u64 * 4)], n);
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn encode_gather_rows(
         &self,
         cmd: &CommandBufferRef,
         src: &BufferRef,
         idx: &BufferRef,
+        idx_off: u32,
         dst: &BufferRef,
         width: u32,
         n_rows: u32,
@@ -565,7 +591,7 @@ impl NhKernels {
         let enc = cmd.new_compute_command_encoder();
         enc.set_compute_pipeline_state(&self.gather_rows);
         enc.set_buffer(0, Some(src), 0);
-        enc.set_buffer(1, Some(idx), 0);
+        enc.set_buffer(1, Some(idx), idx_off as NSUInteger * 4);
         enc.set_buffer(2, Some(dst), 0);
         set_u32(enc, 3, width);
         set_u32(enc, 4, total);
@@ -581,7 +607,9 @@ impl NhKernels {
         src: &BufferRef,
         idx: &BufferRef,
         wts: &BufferRef,
+        idx_off: u32,
         dst: &BufferRef,
+        dst_off: u64,
         width: u32,
         n_rows: u32,
     ) {
@@ -591,9 +619,9 @@ impl NhKernels {
         let enc = cmd.new_compute_command_encoder();
         enc.set_compute_pipeline_state(&self.scatter_add);
         enc.set_buffer(0, Some(src), 0);
-        enc.set_buffer(1, Some(idx), 0);
-        enc.set_buffer(2, Some(wts), 0);
-        enc.set_buffer(3, Some(dst), 0);
+        enc.set_buffer(1, Some(idx), idx_off as NSUInteger * 4);
+        enc.set_buffer(2, Some(wts), idx_off as NSUInteger * 4);
+        enc.set_buffer(3, Some(dst), dst_off as NSUInteger);
         set_u32(enc, 4, width);
         set_u32(enc, 5, n_rows);
         let (g, t) = grid1(width, 256);
@@ -663,11 +691,19 @@ impl NhExec for MetalBackend {
             FamOp::Relu2 { v, off, n } => k.encode_relu2(cmd, h(v), off, n),
             FamOp::Add { dst, src, n } => k.encode_add(cmd, h(dst), h(src), n),
             FamOp::GatherRows { src, idx, dst, width, n_rows } => {
-                k.encode_gather_rows(cmd, h(src), h(idx), h(dst), width, n_rows)
+                k.encode_gather_rows(cmd, h(src), h(idx), 0, h(dst), width, n_rows)
             }
             FamOp::ScatterAdd { src, idx, wts, dst, width, n_rows } => {
-                k.encode_scatter_add(cmd, h(src), h(idx), h(wts), h(dst), width, n_rows)
+                k.encode_scatter_add(cmd, h(src), h(idx), h(wts), 0, h(dst), 0, width, n_rows)
             }
+            FamOp::GatherRowsAt { src, idx, idx_off, dst, width, n_rows } => {
+                k.encode_gather_rows(cmd, h(src), h(idx), idx_off, h(dst), width, n_rows)
+            }
+            FamOp::ScatterAddAt { src, idx, wts, idx_off, dst, dst_row, width, n_rows } => {
+                let dst_off = dst_row as u64 * width as u64 * 4;
+                k.encode_scatter_add(cmd, h(src), h(idx), h(wts), idx_off, h(dst), dst_off, width, n_rows)
+            }
+            FamOp::Copy { dst, dst_off, src, src_off, n } => k.encode_copy(cmd, h(dst), dst_off, h(src), src_off, n),
             FamOp::ExpertMatvec { base, w_off, s_off, b_off, input, input_off, output, output_off, in_dim, out_dim, n_tokens } => {
                 let ext = k.ext.borrow();
                 let wb: &metal::Buffer = match base {
@@ -837,21 +873,38 @@ impl NhExec for CpuBackend {
                 }
             }
             FamOp::GatherRows { src, idx, dst, width, n_rows } => {
+                self.encode_fam(_fam, &FamOp::GatherRowsAt { src, idx, idx_off: 0, dst, width, n_rows }, _ctx)
+            }
+            FamOp::ScatterAdd { src, idx, wts, dst, width, n_rows } => {
+                self.encode_fam(_fam, &FamOp::ScatterAddAt { src, idx, wts, idx_off: 0, dst, dst_row: 0, width, n_rows }, _ctx)
+            }
+            FamOp::GatherRowsAt { src, idx, idx_off, dst, width, n_rows } => {
                 let w = width as usize;
                 let sv = f32s(pool.handle(src));
                 let iv = i32s(pool.handle(idx));
+                let iv = &iv[idx_off as usize..];
                 let mut dv = f32s_mut(pool.handle(dst));
                 for (r, row) in dv[..w * n_rows as usize].chunks_mut(w).enumerate() {
                     let s = iv[r] as usize;
                     row.copy_from_slice(&sv[s * w..(s + 1) * w]);
                 }
             }
-            FamOp::ScatterAdd { src, idx, wts, dst, width, n_rows } => {
+            FamOp::Copy { dst, dst_off, src, src_off, n } => {
+                let (so, d0, n) = (src_off as usize, dst_off as usize, n as usize);
+                if src.raw() == dst.raw() {
+                    f32s_mut(pool.handle(dst)).copy_within(so..so + n, d0);
+                } else {
+                    let sv = f32s(pool.handle(src));
+                    f32s_mut(pool.handle(dst))[d0..d0 + n].copy_from_slice(&sv[so..so + n]);
+                }
+            }
+            FamOp::ScatterAddAt { src, idx, wts, idx_off, dst, dst_row, width, n_rows } => {
                 let w = width as usize;
                 let (sv, iv, wv) = (f32s(pool.handle(src)), i32s(pool.handle(idx)), f32s(pool.handle(wts)));
+                let (iv, wv) = (&iv[idx_off as usize..], &wv[idx_off as usize..]);
                 let mut dv = f32s_mut(pool.handle(dst));
                 for r in 0..n_rows as usize {
-                    let o = iv[r] as usize * w;
+                    let o = (dst_row as usize + iv[r] as usize) * w;
                     for j in 0..w {
                         dv[o + j] += wv[r] * sv[r * w + j];
                     }
