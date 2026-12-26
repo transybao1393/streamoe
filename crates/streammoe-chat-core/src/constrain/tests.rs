@@ -3,6 +3,7 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 
 use super::machine::Machine;
+use super::schema::{CallStart, ToolSpec};
 use super::*;
 use crate::sampler::Rng;
 
@@ -460,4 +461,210 @@ fn random_walks_parse_and_validate() {
         }
     }
     assert!(done > 1000, "{done} walks finished");
+}
+
+// Tool calls (`Grammar::tool_calls`).
+
+fn weather() -> Value {
+    json!({"type": "object", "properties": {
+        "city": {"type": "string"},
+        "unit": {"type": "string", "enum": ["celsius", "fahrenheit"]},
+        "days": {"type": "integer"}},
+        "required": ["city"]})
+}
+
+fn add() -> Value {
+    json!({"type": "object", "properties": {"a": {"type": "integer"}, "b": {"type": "number"},
+           "opts": {"type": "object", "properties": {"round": {"type": "boolean"}}, "additionalProperties": false},
+           "tags": {"type": "array", "items": {"type": "string"}, "maxItems": 2}},
+           "required": ["a", "b"], "additionalProperties": false})
+}
+
+fn tools_grammar(start: CallStart, parallel: bool, py: bool) -> Grammar {
+    let (w, a, n) = (weather(), add(), Value::Null);
+    let specs = [ToolSpec { name: "get_weather", parameters: &w }, ToolSpec { name: "add", parameters: &a },
+                 ToolSpec { name: "now", parameters: &n }];
+    Grammar::tool_calls(&specs, start, parallel, py).unwrap_or_else(|e| panic!("{e}"))
+}
+
+fn call(name: &str, params: &[(&str, &str)]) -> String {
+    let mut s = format!("<tool_call>\n<function={name}>\n");
+    for (k, v) in params {
+        s += &format!("<parameter={k}>\n{v}\n</parameter>\n");
+    }
+    s + "</function>\n</tool_call>"
+}
+
+#[test]
+fn tool_call_grammar_accepts_the_template_format() {
+    let g = tools_grammar(CallStart::Open, false, false);
+    let paris = call("get_weather", &[("city", "Paris")]);
+    ok(&g, &paris);
+    ok(&g, &format!("\n{paris}\n"));
+    ok(&g, &call("get_weather", &[("city", "New\nYork </parameter> x"), ("unit", "celsius"), ("days", "3")]));
+    ok(&g, &call("add", &[("a", "2"), ("b", "-0.5"), ("opts", "{\"round\": true}"), ("tags", "[\"x\"]")]));
+    ok(&g, &call("now", &[]));
+    ok(&g, &call("get_weather", &[("city", "")]));
+    ok(&g, &call("get_weather", &[("city", "Zürich — 東京")]));
+    no(&g, &call("get_time", &[]));
+    no(&g, &call("get_weather", &[]));
+    no(&g, &call("get_weather", &[("unit", "celsius"), ("city", "Paris")]));
+    no(&g, &call("get_weather", &[("city", "Paris"), ("unit", "kelvin")]));
+    no(&g, &call("get_weather", &[("city", "Paris"), ("days", "2.5")]));
+    no(&g, &call("get_weather", &[("city", "Paris"), ("wind", "1")]));
+    no(&g, &call("add", &[("a", "2")]));
+    no(&g, &call("add", &[("a", "2"), ("b", "1"), ("opts", "{\"x\": 1}")]));
+    no(&g, &call("add", &[("a", "true"), ("b", "1")]));
+    no(&g, &format!("{paris}{paris}"));
+    no(&g, &format!("Sure. {paris}"));
+    no(&g, &format!("{paris}\nDone."));
+    no(&g, &paris[..paris.len() - 1]);
+    // Parallel: more calls, an optional newline between.
+    let gp = tools_grammar(CallStart::Open, true, false);
+    let now = call("now", &[]);
+    ok(&gp, &format!("{paris}\n{now}\n{paris}\n"));
+    ok(&gp, &format!("{paris}{now}"));
+    no(&gp, &format!("{paris}\n\n{now}"));
+    // After a `<tool_call>` the model wrote.
+    let ga = tools_grammar(CallStart::AfterOpen, true, false);
+    ok(&ga, &paris["<tool_call>".len()..]);
+    no(&ga, &paris);
+    // Python's literals for Nemotron-H (its template writes them).
+    let gy = tools_grammar(CallStart::Open, false, true);
+    ok(&gy, &call("add", &[("a", "1"), ("b", "2"), ("opts", "{\"round\": false}")]));
+    no(&g, &call("add", &[("a", "1"), ("b", "2"), ("opts", "{\"round\": False}")]));
+}
+
+#[test]
+fn tool_call_grammar_errors() {
+    let bad = |p: Value| Grammar::tool_calls(&[ToolSpec { name: "f", parameters: &p }], CallStart::Open, false, false);
+    assert!(bad(json!({"type": "string"})).is_err());
+    assert!(bad(json!({"type": "object", "properties": {"a>b": {}}})).is_err());
+    assert!(bad(json!({"type": "object", "properties": {}, "required": ["x"]})).is_err());
+    assert!(bad(json!({"type": "object", "properties": {"x": {"type": "wat"}}})).is_err());
+    assert!(Grammar::tool_calls(&[], CallStart::Open, false, false).is_err());
+    let p = json!({});
+    let two = [ToolSpec { name: "f", parameters: &p }, ToolSpec { name: "f", parameters: &p }];
+    assert!(Grammar::tool_calls(&two, CallStart::Open, false, false).is_err());
+    // A tool without properties, and unknown keywords, are fine.
+    assert!(bad(json!({"type": "object"})).is_ok());
+    assert!(bad(json!({"type": "object", "properties": {"x": {"type": "string", "format": "email"}}})).is_ok());
+}
+
+/// The vocabulary of [`vocab`] plus tool-call pieces.
+fn tool_vocab() -> Arc<Vocab> {
+    let mut v = small_vocab();
+    for s in ["<tool_call>", "\n<function=", "get_weather>\n", "add>\n", "now>\n", "<parameter=", "city>\n",
+              "unit>\n", "days>\n", "a>\n", "b>\n", "opts>\n", "tags>\n", "\n</parameter>\n", "</parameter>",
+              "\n</", "</function>\n</tool_call>", "</function>", "</tool_call>", "Paris", " York", "celsius",
+              "\n\n", "\t", "ü", "東京"] {
+        v.push(Some(s.as_bytes().to_vec()));
+    }
+    v.resize(END as usize + 1, None);
+    Arc::new(Vocab::new(v, &[END]))
+}
+
+#[test]
+fn tool_call_mask_matches_brute_force() {
+    let v = tool_vocab();
+    for g in [tools_grammar(CallStart::Open, true, false), tools_grammar(CallStart::AfterOpen, false, true)] {
+        let g = Arc::new(g);
+        for seed in 0..30 {
+            let mut c = Constraint::new(g.clone(), v.clone());
+            let mut rng = Rng::seeded(seed);
+            for _ in 0..80 {
+                let bits = c.allowed();
+                for t in 0..v.len() {
+                    let want = if v.is_end(t as i32) {
+                        c.can_end()
+                    } else {
+                        v.bytes(t as i32).is_some_and(|b| {
+                            let mut m = Machine::at(c.m.state.clone());
+                            b.iter().all(|&x| m.push(&g, x))
+                        })
+                    };
+                    assert_eq!(bit(&bits, t), want, "token {t} {:?}", v.bytes(t as i32));
+                }
+                let allowed: Vec<i32> = (0..v.len()).filter(|&t| bit(&bits, t)).map(|t| t as i32).collect();
+                assert!(!allowed.is_empty(), "a live state allows something");
+                let t = allowed[(rng.next_u64() % allowed.len() as u64) as usize];
+                if v.is_end(t) {
+                    break;
+                }
+                c.accept(t).unwrap();
+            }
+        }
+    }
+}
+
+/// Random walks through the allowed tokens of `required` / named /
+/// `auto` grammars give calls that parse (`tools::parse_calls`), name a
+/// tool, and whose arguments validate against its parameters.
+#[test]
+fn tool_call_random_walks_parse_and_validate() {
+    use crate::tools::{Tool, parse_calls};
+    let v = tool_vocab();
+    let tools = [Tool::function("get_weather", "", weather()), Tool::function("add", "", add()),
+                 Tool::function("now", "", Value::Null)];
+    let schemas: std::collections::HashMap<&str, Value> =
+        [("get_weather", weather()), ("add", add()), ("now", json!({"type": "object"}))].into_iter().collect();
+    let mut done = 0;
+    let mut n_calls = 0;
+    for (start, parallel, py) in [(CallStart::Open, false, false), (CallStart::Open, true, true),
+                                  (CallStart::AfterOpen, true, false)] {
+        let g = Arc::new(tools_grammar(start, parallel, py));
+        for seed in 0..400 {
+            let mut rng = Rng::seeded(seed);
+            let mut c = Constraint::new(g.clone(), v.clone());
+            let mut text = if start == CallStart::AfterOpen { b"<tool_call>".to_vec() } else { Vec::new() };
+            let mut ended = false;
+            for step in 0..600 {
+                if c.must_end() {
+                    ended = true;
+                    break;
+                }
+                let bits = c.allowed();
+                let mut allowed: Vec<i32> = (0..v.len()).filter(|&t| bit(&bits, t)).map(|t| t as i32).collect();
+                assert!(!allowed.is_empty());
+                // Past a while, prefer markup and closing bytes so walks
+                // finish.
+                if step > 40 {
+                    let closing: Vec<i32> = allowed.iter().copied().filter(|&t| v.is_end(t)
+                        || v.bytes(t).is_some_and(|b| b.contains(&b'<') || b.contains(&b'>')
+                            || b.iter().all(|c| b"}]\"0\n".contains(c)))).collect();
+                    if !closing.is_empty() {
+                        allowed = closing;
+                    }
+                }
+                let t = allowed[(rng.next_u64() % allowed.len() as u64) as usize];
+                if v.is_end(t) {
+                    ended = true;
+                    break;
+                }
+                c.accept(t).unwrap();
+                text.extend_from_slice(v.bytes(t).unwrap());
+            }
+            if !ended {
+                continue;
+            }
+            done += 1;
+            let s = String::from_utf8(text.clone()).expect("UTF-8");
+            let body = s.strip_prefix("<tool_call>").unwrap_or(&s);
+            if start == CallStart::AfterOpen {
+                assert!(g.matches(body.as_bytes()), "{s:?}");
+            } else {
+                assert!(g.matches(&text), "{s:?}");
+            }
+            let (content, calls) = parse_calls(&s, &tools);
+            assert_eq!(content, "", "{s:?}");
+            assert!(!calls.is_empty() && (parallel || calls.len() == 1), "{s:?}");
+            for c in &calls {
+                let schema = &schemas[c.name.as_str()];
+                let args: Value = serde_json::from_str(&c.arguments).unwrap_or_else(|e| panic!("{e}: {}", c.arguments));
+                assert!(valid(schema, schema, &args), "{} rejects {} (from {s:?})", c.name, c.arguments);
+            }
+            n_calls += calls.len();
+        }
+    }
+    assert!(done > 800 && n_calls > done, "{done} walks finished, {n_calls} calls");
 }

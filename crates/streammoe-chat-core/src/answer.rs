@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::constrain::{Constraint, Refused};
+use crate::constrain::{Constraint, Grammar, Refused, Vocab};
 use crate::lookup::Drafter;
 use crate::sampler::{self, Params, Rng};
 use crate::stop::{self, Scan};
@@ -47,6 +47,10 @@ pub enum Finish {
     Length,
     /// The caller cancelled it ([`Answer::cancel`], the cancel flag).
     Cancelled,
+    /// The answer is tool calls (`finish_reason: "tool_calls"`). The
+    /// front end decides it from the parsed calls; [`Answer`] itself
+    /// ends with [`Finish::Stop`].
+    ToolCalls,
 }
 
 impl Finish {
@@ -57,6 +61,7 @@ impl Finish {
             Finish::Stop => "stop",
             Finish::Length => "length",
             Finish::Cancelled => "cancelled",
+            Finish::ToolCalls => "tool_calls",
         }
     }
 }
@@ -92,6 +97,60 @@ pub struct Answer {
     cut: bool,
     cancel: Arc<AtomicBool>,
     refused: Option<Refused>,
+    trigger: Option<Trigger>,
+}
+
+/// `tool_choice: auto`: free text until the model writes `<tool_call>`
+/// (outside a think block), then the call grammar.
+struct Trigger {
+    grammar: Arc<Grammar>,
+    vocab: Arc<Vocab>,
+    /// The answer starts inside a think block: look after `</think>`.
+    think: bool,
+    /// Where the search goes on (bytes of the text before it were
+    /// looked at).
+    from: usize,
+    /// The end of the think block, once seen.
+    body: Option<usize>,
+}
+
+fn find(hay: &[u8], needle: &[u8], from: usize) -> Option<usize> {
+    hay.get(from..)?.windows(needle.len()).position(|w| w == needle).map(|i| from + i)
+}
+
+impl Trigger {
+    /// Where the text after a `<tool_call>` in `text` starts, if one
+    /// is there now.
+    fn find(&mut self, text: &[u8]) -> Option<usize> {
+        const THINK_END: &[u8] = b"</think>";
+        let open = crate::tools::OPEN.as_bytes();
+        let body = match self.body {
+            Some(b) => b,
+            None if !self.think => {
+                self.body = Some(0);
+                0
+            }
+            None => match find(text, THINK_END, self.from) {
+                Some(i) => {
+                    self.body = Some(i + THINK_END.len());
+                    self.from = i + THINK_END.len();
+                    i + THINK_END.len()
+                }
+                None => {
+                    self.from = text.len().saturating_sub(THINK_END.len() - 1);
+                    return None;
+                }
+            },
+        };
+        let from = self.from.max(body);
+        match find(text, open, from) {
+            Some(i) => Some(i + open.len()),
+            None => {
+                self.from = text.len().saturating_sub(open.len() - 1).max(body);
+                None
+            }
+        }
+    }
 }
 
 impl Answer {
@@ -105,8 +164,24 @@ impl Answer {
         let rng = params.seed.map_or_else(Rng::from_time, Rng::seeded);
         Self {
             params, max_tokens, stop, constraint, spec: None, rng, generated: Vec::new(), counts: HashMap::new(),
-            sent: 0, finish: None, cut: false, cancel: cancel.unwrap_or_default(), refused: None,
+            sent: 0, finish: None, cut: false, cancel: cancel.unwrap_or_default(), refused: None, trigger: None,
         }
+    }
+
+    /// `tool_choice: auto` ([`crate::tools::Plan::trigger`]): once the
+    /// answer writes `<tool_call>` — after `</think>` when it starts
+    /// inside a think block (`think`) — the rest follows `grammar`
+    /// (built with [`crate::constrain::CallStart::AfterOpen`]). Before
+    /// that the answer is free text, as without tools. Not with a
+    /// constraint from the start.
+    pub fn tool_trigger(&mut self, grammar: Arc<Grammar>, vocab: Arc<Vocab>, think: bool) {
+        self.trigger = Some(Trigger { grammar, vocab, think, from: 0, body: None });
+    }
+
+    /// A tool call started and is constrained now (or the answer was
+    /// constrained from the start).
+    pub fn constrained(&self) -> bool {
+        self.constraint.is_some()
     }
 
     /// The next token from `logits` (the row after the last evaluated
@@ -146,6 +221,20 @@ impl Answer {
         self.generated.push(t);
         *self.counts.entry(t).or_insert(0) += 1;
         let text = tok.decode(&self.generated).unwrap_or_default();
+        if self.constraint.is_none() {
+            if let Some(tr) = &mut self.trigger {
+                if let Some(at) = tr.find(text.as_bytes()) {
+                    let tr = self.trigger.take().expect("just found");
+                    let mut c = Constraint::new(tr.grammar, tr.vocab);
+                    // The rest of the token that wrote `<tool_call>`.
+                    if !c.accept_bytes(&text.as_bytes()[at..]) {
+                        self.refused = Some(Refused(t));
+                        self.finish = Some(Finish::Stop);
+                    }
+                    self.constraint = Some(c);
+                }
+            }
+        }
         match stop::scan(&text, self.sent, &self.stop) {
             Scan::Stop(at) => {
                 if at > self.sent {
@@ -168,6 +257,9 @@ impl Answer {
                     out.token = Some(t);
                 }
             }
+        }
+        if self.finish.is_some() {
+            out.token = None;
         }
         out
     }
@@ -236,7 +328,8 @@ mod tests {
     use crate::constrain::{Grammar, Vocab};
 
     /// Token `i` is `PIECES[i]`; 0 is the end token.
-    const PIECES: &[&str] = &["<end>", "Hel", "lo", " wor", "ld", " EN", "D", "{", "}", "\"a\"", ":", "1", "é"];
+    const PIECES: &[&str] = &["<end>", "Hel", "lo", " wor", "ld", " EN", "D", "{", "}", "\"a\"", ":", "1", "é",
+                              "Sure.", "<tool_call>", "\n<function=f>\n", "</function>\n</tool_call>", "</think>"];
 
     struct Table;
 
@@ -371,6 +464,46 @@ mod tests {
         let mut a = Answer::new(greedy(), 100, vec![], None, None);
         let (text, _) = drive(&mut a, &[12, 2, 0]);
         assert_eq!(text, "élo");
+    }
+
+    /// `tool_choice: auto`: free text (nothing masked) until the
+    /// answer writes `<tool_call>` after the think block, then the call
+    /// grammar, and the end once the call is complete.
+    #[test]
+    fn tool_trigger_switches_to_the_call_grammar() {
+        use crate::constrain::{CallStart, ToolSpec};
+        let bytes: Vec<_> = PIECES.iter().enumerate().map(|(i, p)| (i > 0).then(|| p.as_bytes().to_vec())).collect();
+        let v = Arc::new(Vocab::new(bytes, &[0]));
+        let none = serde_json::Value::Null;
+        let g = Arc::new(Grammar::tool_calls(&[ToolSpec { name: "f", parameters: &none }], CallStart::AfterOpen,
+                                             false, false).unwrap());
+        let mut a = Answer::new(greedy(), 100, vec![], None, None);
+        a.tool_trigger(g.clone(), v.clone(), false);
+        // Free text: "Hel" is not masked.
+        let mut l = row(1);
+        assert_eq!(a.next(&Table, &mut l).token, Some(1));
+        assert!(l.iter().all(|x| x.is_finite()) && !a.constrained());
+        assert_eq!(a.next(&Table, &mut row(14)).token, Some(14));
+        assert!(a.constrained());
+        // The model would say "Hel": the mask makes it the call.
+        let mut l = row(1);
+        assert_eq!(a.next(&Table, &mut l).token, Some(15));
+        assert_eq!(l[1], f32::NEG_INFINITY);
+        let (text, ev) = drive(&mut a, &[16, 1]);
+        assert_eq!(ev, [16]);
+        assert_eq!(a.finish(), Some(Finish::Stop));
+        assert_eq!(text, "</function>\n</tool_call>");
+        assert_eq!(a.generated(), [1, 14, 15, 16]);
+        // In a think block a `<tool_call>` is reasoning: no switch.
+        let mut a = Answer::new(greedy(), 100, vec![], None, None);
+        a.tool_trigger(g.clone(), v.clone(), true);
+        drive(&mut a, &[13, 14, 15]);
+        assert!(!a.constrained());
+        let mut a = Answer::new(greedy(), 100, vec![], None, None);
+        a.tool_trigger(g, v, true);
+        drive(&mut a, &[13, 17, 14]);
+        assert!(a.constrained());
+        assert_eq!(Finish::ToolCalls.as_str(), "tool_calls");
     }
 
     #[test]

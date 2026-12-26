@@ -14,6 +14,8 @@
 //! - [`cache`]: prompt states on disk.
 //! - [`constrain`]: structured output (JSON, JSON schema): per step, the
 //!   tokens that keep the answer valid.
+//! - [`tools`]: tool calling (`tools`, `tool_choice`): the plan per
+//!   request, the constrained calls, the calls parsed out of the answer.
 //! - [`sequence`]: one sequence on a context (`Sequence`): admit a
 //!   prompt (reuse, checkpoints, disk cache), prefill, checkpoint.
 //! - [`answer`]: the decode side of one request (`Answer`), fed one row
@@ -37,7 +39,7 @@
 //! use streammoe_chat_core::template::{self, Kind, Message, Role};
 //!
 //! let kind = Kind::for_build(false, true); // a Nemotron-H build
-//! let msgs = [Message { role: Role::User, content: "Hi".into() }];
+//! let msgs = [Message::new(Role::User, "Hi")];
 //! let prompt = template::render(kind, &msgs, false);
 //! assert!(prompt.ends_with("<|im_start|>assistant\n<think></think>"));
 //!
@@ -68,3 +70,4 @@ pub mod session;
 pub mod stop;
 pub mod template;
 pub mod tok;
+pub mod tools;

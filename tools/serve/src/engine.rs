@@ -54,7 +54,7 @@ use streammoe::{Ctx, ExpertIoStats, ReqId};
 
 use streammoe_chat_core::answer::{Answer, Finish};
 use streammoe_chat_core::cache::DiskCache;
-use streammoe_chat_core::constrain::Constraint;
+use streammoe_chat_core::constrain::{Constraint, Grammar, Vocab};
 use streammoe_chat_core::lookup::{Drafter, Guard, argmax};
 use streammoe_chat_core::reuse::{Ckpts, SlotView, choose_slot};
 use streammoe_chat_core::sampler::Params;
@@ -83,6 +83,9 @@ pub struct Job {
     pub stop: Vec<String>,
     /// `response_format`: the answer's grammar state (`None`: free text).
     pub constraint: Option<Constraint>,
+    /// `tool_choice: auto`: the call grammar, the vocabulary, and
+    /// whether the answer starts in a think block (`Answer::tool_trigger`).
+    pub trigger: Option<(Arc<Grammar>, Arc<Vocab>, bool)>,
     pub events: mpsc::Sender<Event>,
     /// Set by the HTTP thread when its client goes away.
     pub cancel: Arc<AtomicBool>,
@@ -203,16 +206,21 @@ impl Engine {
         let n_cached = p.n_cached;
         eprintln!("[serve] slot {k}: prompt {n} tok, {n_cached} reused ({}), {} prefilled in {prefill_ms:.0} ms",
                   p.how, n - n_cached);
-        let Job { params, max_tokens, stop, constraint, events, cancel, .. } = job;
+        let Job { params, max_tokens, stop, constraint, trigger, events, cancel, .. } = job;
         // A constrained answer is not drafted: a draft is checked
-        // against the plain argmax, not the masked one.
+        // against the plain argmax, not the masked one (a tool call's
+        // grammar may start mid-answer).
         let spec = match self.spec {
-            Some(g) if params.is_plain_greedy() && self.slots.len() == 1 && constraint.is_none() => {
+            Some(g) if params.is_plain_greedy() && self.slots.len() == 1 && constraint.is_none()
+                && trigger.is_none() => {
                 Some(Drafter::new(3, Some(g)))
             }
             _ => None,
         };
         let mut answer = Answer::new(params, max_tokens, stop, constraint, Some(cancel));
+        if let Some((g, v, think)) = trigger {
+            answer.tool_trigger(g, v, think);
+        }
         answer.spec = spec;
         Some(Active { k, prompt_n: n, events, logits, answer, n_cached, prefill_ms, t1: Instant::now(), st_pre })
     }

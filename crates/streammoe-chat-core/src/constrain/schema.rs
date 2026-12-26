@@ -40,6 +40,82 @@ pub(crate) enum Node {
     /// One of a set of literal texts (`enum`, `const`, booleans, null):
     /// the root of its trie in `Grammar::lits`.
     Lit(u32),
+    // The raw-text nodes of a tool-call grammar (`Grammar::tool_calls`):
+    // markup around JSON values, never with whitespace of their own.
+    /// One of a set of literal texts (an empty one makes it optional).
+    Tag(u32),
+    /// These nodes one after another.
+    Seq(Vec<NodeId>),
+    /// One of the alternatives.
+    Alt(Vec<NodeId>),
+    /// Free text (well-formed UTF-8) up to and including the end marker
+    /// `Grammar::texts[i]`, which it never holds before.
+    Text(u32),
+    /// Keyed items, each a literal key and then its node.
+    Keyed(Keyed),
+}
+
+/// [`Node::Keyed`]: a tool call's parameters (`one` false: keys in
+/// order, each at most once, the required ones always, then the
+/// closing key `keys[nodes.len()]`) or its function (`one`: exactly one
+/// key of all, no closing key). No key is a prefix of another.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Keyed {
+    pub keys: Vec<Vec<u8>>,
+    pub nodes: Vec<NodeId>,
+    /// As `Obj::req_from` (`one`: unused).
+    pub req_from: Vec<u16>,
+    pub one: bool,
+}
+
+impl Keyed {
+    /// The keys that may come next after the items before `from`, in
+    /// order (the closing key is `nodes.len()`).
+    pub(crate) fn cands(&self, from: u16) -> impl Iterator<Item = u16> + '_ {
+        let np = self.nodes.len() as u16;
+        let (props, close) = if self.one {
+            (0..np, false)
+        } else if from >= np {
+            (np..np, true)
+        } else {
+            let r = self.req_from[from as usize];
+            (from..r.min(np - 1) + 1, r == np)
+        };
+        props.chain(close.then_some(np))
+    }
+}
+
+/// [`Node::Text`]'s end marker (ASCII) and its KMP failure table.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct TextEnd {
+    pub end: Vec<u8>,
+    pub fail: Vec<u16>,
+}
+
+impl TextEnd {
+    fn new(end: &[u8]) -> Self {
+        assert!(end.is_ascii() && !end.is_empty(), "an ASCII end marker");
+        let mut fail = vec![0u16; end.len()];
+        let mut k = 0usize;
+        for i in 1..end.len() {
+            while k > 0 && end[i] != end[k] {
+                k = fail[k - 1] as usize;
+            }
+            if end[i] == end[k] {
+                k += 1;
+            }
+            fail[i] = k as u16;
+        }
+        Self { end: end.to_vec(), fail }
+    }
+
+    /// Bytes of the marker matched after `k` matched and then `b`.
+    pub(crate) fn step(&self, mut k: usize, b: u8) -> usize {
+        while k > 0 && self.end[k] != b {
+            k = self.fail[k - 1] as usize;
+        }
+        if self.end[k] == b { k + 1 } else { 0 }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -79,6 +155,11 @@ pub struct Grammar {
     pub(crate) root: NodeId,
     /// The unconstrained string (an object's free keys).
     pub(crate) key: NodeId,
+    /// [`Node::Text`] end markers.
+    pub(crate) texts: Vec<TextEnd>,
+    /// A tool-call grammar's nodes that match the empty text (empty
+    /// for a JSON schema's grammar, whose end is decided as before).
+    pub(crate) nullable: Vec<bool>,
 }
 
 /// A schema the compiler refuses: where (a JSON pointer into the
@@ -152,10 +233,119 @@ impl Grammar {
             Some(k) => k,
             None => c.push(Node::Str { min: 0, max: UNBOUNDED }),
         };
-        let mut g = Grammar { nodes: c.nodes, lits: c.lits, root, key };
+        let mut g = Grammar { nodes: c.nodes, lits: c.lits, root, key, texts: Vec::new(), nullable: Vec::new() };
         g.check_loops()?;
         g.prune()?;
         Ok(g)
+    }
+
+    /// Node `n` is markup of a tool-call grammar: no whitespace before
+    /// it.
+    pub(crate) fn is_raw(&self, n: NodeId) -> bool {
+        matches!(self.nodes[n as usize], Node::Tag(_) | Node::Seq(_) | Node::Alt(_) | Node::Text(_) | Node::Keyed(_))
+    }
+
+    /// The grammar of tool calls in the XML format of Qwen3.x's and
+    /// Nemotron-3-Nano's chat templates:
+    ///
+    /// ```text
+    /// <tool_call>
+    /// <function=NAME>
+    /// <parameter=KEY>
+    /// VALUE
+    /// </parameter>
+    /// </function>
+    /// </tool_call>
+    /// ```
+    ///
+    /// `NAME` one of `tools`' names; then that tool's parameters in its
+    /// schema's order, each at most once, every required one; a string
+    /// parameter's value is raw text (any text without
+    /// `\n</parameter>\n`), a string `enum` one of its values, any other
+    /// value JSON under that parameter's schema. `start`: where the
+    /// answer stands (before the first call, or just after a
+    /// `<tool_call>` the model wrote). After a call's `</tool_call>` an
+    /// optional newline, then (`parallel`) another call or the end.
+    /// `py_literals`: also `True` / `False` / `None` for a boolean or
+    /// null parameter (Nemotron-H's template writes Python's).
+    pub fn tool_calls(tools: &[ToolSpec<'_>], start: CallStart, parallel: bool, py_literals: bool)
+                      -> Result<Self, SchemaError> {
+        if tools.is_empty() {
+            return Err(err("", "no tools"));
+        }
+        let none = Value::Null;
+        let mut c = Compiler { doc: &none, strict: false, nodes: Vec::new(), lits: Vec::new(), refs: HashMap::new(),
+                               any: None, key: None };
+        let mut texts = Vec::new();
+        texts.push(TextEnd::new(b"\n</parameter>\n"));
+        let mut fns = Vec::with_capacity(tools.len());
+        let mut names = Vec::with_capacity(tools.len());
+        for (i, t) in tools.iter().enumerate() {
+            let path = format!("/{i}");
+            if t.name.is_empty() || t.name.contains(['>', '\n', '<']) {
+                return Err(err(&path, format!("tool name {:?} cannot be written in a tool call", t.name)));
+            }
+            if names.contains(&t.name) {
+                return Err(err(&path, format!("two tools are named {:?}", t.name)));
+            }
+            names.push(t.name);
+            c.doc = t.parameters;
+            c.refs.clear();
+            fns.push(c.tool_params(t.parameters, &format!("{path}/parameters"), py_literals)?);
+        }
+        let keys = names.iter().map(|n| format!("<function={n}>\n").into_bytes()).collect();
+        let f = c.push(Node::Keyed(Keyed { keys, nodes: fns, req_from: Vec::new(), one: true }));
+        let nl = c.tag(&[b"\n"]);
+        let call = c.push(Node::Seq(vec![nl, f]));
+        let opt_nl = c.tag(&[b"", b"\n"]);
+        let open = c.tag(&[b"<tool_call>"]);
+        let tail = if parallel {
+            let tail = c.push(Node::Seq(Vec::new()));
+            let empty = c.push(Node::Seq(Vec::new()));
+            let more = c.push(Node::Seq(vec![open, call, tail]));
+            let alt = c.push(Node::Alt(vec![empty, more]));
+            c.nodes[tail as usize] = Node::Seq(vec![opt_nl, alt]);
+            tail
+        } else {
+            opt_nl
+        };
+        let root = match start {
+            CallStart::Open => c.push(Node::Seq(vec![opt_nl, open, call, tail])),
+            CallStart::AfterOpen => c.push(Node::Seq(vec![call, tail])),
+        };
+        let key = c.key_str();
+        let mut g = Grammar { nodes: c.nodes, lits: c.lits, root, key, texts, nullable: Vec::new() };
+        g.check_loops()?;
+        g.prune()?;
+        g.nullable = g.nullable_nodes();
+        Ok(g)
+    }
+
+    /// Which nodes match the empty text (a fixed point).
+    fn nullable_nodes(&self) -> Vec<bool> {
+        let n = self.nodes.len();
+        let mut z = vec![false; n];
+        loop {
+            let mut changed = false;
+            for i in 0..n {
+                if z[i] {
+                    continue;
+                }
+                let e = match &self.nodes[i] {
+                    Node::Tag(l) => self.lits[*l as usize].terminal,
+                    Node::Seq(items) => items.iter().all(|&a| z[a as usize]),
+                    Node::Alt(alts) | Node::AnyOf(alts) => alts.iter().any(|&a| z[a as usize]),
+                    _ => false,
+                };
+                if e {
+                    z[i] = true;
+                    changed = true;
+                }
+            }
+            if !changed {
+                return z;
+            }
+        }
     }
 
     /// Refuse an `anyOf` / `$ref` cycle that never reaches a value
@@ -170,7 +360,7 @@ impl Grammar {
                 _ => {}
             }
             mark[n as usize] = 1;
-            if let Node::AnyOf(alts) = &g.nodes[n as usize] {
+            if let Node::AnyOf(alts) | Node::Alt(alts) = &g.nodes[n as usize] {
                 for &a in alts {
                     if !visit(g, a, mark) {
                         return false;
@@ -205,7 +395,11 @@ impl Grammar {
                     Node::AnyOf(alts) => alts.iter().any(|&a| ok[a as usize]),
                     Node::Object(o) => o.props.iter().all(|p| !p.required || ok[p.node as usize]),
                     Node::Array { items, min, .. } => *min == 0 || ok[*items as usize],
-                    Node::Str { .. } | Node::Num { .. } | Node::Lit(_) => true,
+                    Node::Str { .. } | Node::Num { .. } | Node::Lit(_) | Node::Tag(_) | Node::Text(_) => true,
+                    Node::Seq(items) => items.iter().all(|&a| ok[a as usize]),
+                    Node::Alt(alts) => alts.iter().any(|&a| ok[a as usize]),
+                    Node::Keyed(k) if k.one => k.nodes.iter().any(|&a| ok[a as usize]),
+                    Node::Keyed(k) => (0..k.nodes.len()).all(|j| k.req_from[j] as usize != j || ok[k.nodes[j] as usize]),
                 };
                 if good {
                     ok[i] = true;
@@ -221,7 +415,7 @@ impl Grammar {
         }
         for node in &mut self.nodes {
             match node {
-                Node::AnyOf(alts) => alts.retain(|&a| ok[a as usize]),
+                Node::AnyOf(alts) | Node::Alt(alts) => alts.retain(|&a| ok[a as usize]),
                 Node::Object(o) => {
                     if o.props.iter().any(|p| !ok[p.node as usize]) {
                         o.props.retain(|p| ok[p.node as usize]);
@@ -561,5 +755,142 @@ impl Compiler<'_> {
         }
         let l = self.lit(&texts);
         Ok(self.push(Node::Lit(l)))
+    }
+}
+
+/// One tool of a [`Grammar::tool_calls`]: its name and its parameters'
+/// JSON schema (`null`: no parameters).
+#[derive(Clone, Copy, Debug)]
+pub struct ToolSpec<'a> {
+    /// The function's name.
+    pub name: &'a str,
+    /// An object schema (`properties`, `required`), or null.
+    pub parameters: &'a Value,
+}
+
+/// Where a tool-call grammar starts.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum CallStart {
+    /// The answer is the calls (`tool_choice` `required` or a named
+    /// function): an optional newline, then `<tool_call>`.
+    Open,
+    /// The model wrote `<tool_call>` in free text (`tool_choice`
+    /// `auto`): the rest of that call.
+    AfterOpen,
+}
+
+/// A parameter whose value a tool call writes as raw text, not JSON:
+/// a string (`type` `"string"`, or `["string", "null"]`) or a string
+/// `enum` / `const`. [`Grammar::tool_calls`] and the call parser
+/// (`crate::tools`) agree on it.
+pub fn raw_string_param(s: &Value) -> bool {
+    let Some(m) = s.as_object() else { return false };
+    let strings = |v: &Value| v.as_array().is_some_and(|a| !a.is_empty() && a.iter().all(Value::is_string));
+    if let Some(e) = m.get("enum") {
+        return strings(e);
+    }
+    if let Some(c) = m.get("const") {
+        return c.is_string();
+    }
+    if m.contains_key("anyOf") || m.contains_key("$ref") || m.contains_key("allOf") {
+        return false;
+    }
+    match m.get("type") {
+        Some(Value::String(t)) => t == "string",
+        Some(Value::Array(a)) => a.iter().any(|t| t == "string") && a.iter().all(|t| t == "string" || t == "null"),
+        _ => false,
+    }
+}
+
+impl Compiler<'_> {
+    /// A [`Node::Tag`] of `texts`.
+    fn tag(&mut self, texts: &[&[u8]]) -> NodeId {
+        let texts: Vec<Vec<u8>> = texts.iter().map(|t| t.to_vec()).collect();
+        let l = self.lit(&texts);
+        self.push(Node::Tag(l))
+    }
+
+    /// A tool's parameters: a [`Node::Keyed`] of `<parameter=KEY>\n`
+    /// keys closed by `</function>\n</tool_call>`.
+    fn tool_params(&mut self, p: &Value, path: &str, py: bool) -> Result<NodeId, SchemaError> {
+        let props = match p {
+            Value::Null => None,
+            Value::Object(m) => match m.get("properties") {
+                None => None,
+                Some(Value::Object(props)) => Some(props),
+                Some(_) => return Err(err(&seg(path, "properties"), "properties must be an object")),
+            },
+            _ => return Err(err(path, "parameters must be a JSON schema object")),
+        };
+        if let Some(t) = p.get("type") {
+            if t != "object" {
+                return Err(err(&seg(path, "type"), "a tool's parameters must be of type object"));
+            }
+        }
+        let required: Vec<&str> = match p.get("required") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(r) => r.as_array().and_then(|a| a.iter().map(Value::as_str).collect::<Option<Vec<_>>>())
+                .ok_or_else(|| err(&seg(path, "required"), "required must be an array of strings"))?,
+        };
+        let end = self.tag(&[b"\n</parameter>\n"]);
+        let (mut keys, mut nodes, mut req) = (Vec::new(), Vec::new(), Vec::new());
+        let empty = serde_json::Map::new();
+        let pp = seg(path, "properties");
+        for (k, s) in props.unwrap_or(&empty) {
+            let at = seg(&pp, k);
+            if k.is_empty() || k.contains(['>', '\n', '<']) {
+                return Err(err(&at, format!("parameter name {k:?} cannot be written in a tool call")));
+            }
+            let node = if raw_string_param(s) {
+                let vals: Option<Vec<Vec<u8>>> = match (s.get("enum"), s.get("const")) {
+                    (Some(e), _) => Some(e.as_array().expect("checked").iter()
+                        .map(|v| v.as_str().expect("checked").as_bytes().to_vec()).collect()),
+                    (None, Some(c)) => Some(vec![c.as_str().expect("checked").as_bytes().to_vec()]),
+                    _ => None,
+                };
+                match vals {
+                    Some(mut v) => {
+                        v.sort();
+                        v.dedup();
+                        let l = self.lit(&v);
+                        let t = self.push(Node::Tag(l));
+                        self.push(Node::Seq(vec![t, end]))
+                    }
+                    None => self.push(Node::Text(0)),
+                }
+            } else {
+                let plain = s.get("enum").is_none() && s.get("const").is_none();
+                let v = match s.get("type").and_then(Value::as_str) {
+                    Some("boolean") if py && plain => {
+                        let l = self.lit(&[b"true".to_vec(), b"false".to_vec(), b"True".to_vec(), b"False".to_vec()]);
+                        self.push(Node::Lit(l))
+                    }
+                    Some("null") if py && plain => {
+                        let l = self.lit(&[b"null".to_vec(), b"None".to_vec()]);
+                        self.push(Node::Lit(l))
+                    }
+                    _ => self.compile(s, &at)?,
+                };
+                self.push(Node::Seq(vec![v, end]))
+            };
+            keys.push(format!("<parameter={k}>\n").into_bytes());
+            nodes.push(node);
+            req.push(required.contains(&k.as_str()));
+        }
+        for r in &required {
+            if !props.is_some_and(|p| p.contains_key(*r)) {
+                return Err(err(&seg(path, "required"), format!("required parameter {r:?} is not under properties")));
+            }
+        }
+        if nodes.len() > u16::MAX as usize - 1 {
+            return Err(err(&pp, "too many parameters"));
+        }
+        keys.push(b"</function>\n</tool_call>".to_vec());
+        let n = nodes.len();
+        let mut req_from = vec![n as u16; n + 1];
+        for i in (0..n).rev() {
+            req_from[i] = if req[i] { i as u16 } else { req_from[i + 1] };
+        }
+        Ok(self.push(Node::Keyed(Keyed { keys, nodes, req_from, one: false })))
     }
 }

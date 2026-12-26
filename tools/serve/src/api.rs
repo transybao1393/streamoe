@@ -5,9 +5,10 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 use streammoe_chat_core::constrain::{self, Grammar};
+use streammoe_chat_core::tools::{self, Plan, Tool, ToolCall, ToolError};
 
 use crate::sampler::Params;
-use crate::template::{Message, Role};
+use crate::template::{Kind, Message, Role};
 
 /// An error answered in OpenAI's shape:
 /// `{"error": {"message", "type", "param", "code"}}`.
@@ -87,6 +88,16 @@ pub struct Gen {
     /// `response_format` `json_object` / `json_schema`: the grammar the
     /// answer follows (`None`: free text).
     pub format: Option<Arc<Grammar>>,
+    /// `tools` with a `tool_choice` other than `none` (`None`: a plain
+    /// request).
+    pub tools: Option<ToolReq>,
+}
+
+/// A request's tools and what to do with them.
+#[derive(Debug, PartialEq)]
+pub struct ToolReq {
+    pub tools: Vec<Tool>,
+    pub plan: Plan,
 }
 
 /// Server-side defaults for fields a request leaves out.
@@ -94,6 +105,8 @@ pub struct Gen {
 pub struct Defaults {
     pub params: Params,
     pub think: bool,
+    /// The model's chat template (tool calls are written in its format).
+    pub kind: Kind,
 }
 
 /// Most stop strings a request may give.
@@ -214,7 +227,7 @@ fn common(v: &Value, d: &Defaults, prompt: Prompt) -> Result<Gen, ApiError> {
     }
     let stream = flag(v, "stream")?.unwrap_or(false);
     let include_usage = stream && v["stream_options"]["include_usage"].as_bool() == Some(true);
-    Ok(Gen { prompt, stream, include_usage, max_tokens, params: p, stop, format })
+    Ok(Gen { prompt, stream, include_usage, max_tokens, params: p, stop, format, tools: None })
 }
 
 /// A message's text: a string, null (an assistant message with only
@@ -249,35 +262,52 @@ pub fn parse_chat(v: &Value, d: &Defaults) -> Result<Gen, ApiError> {
     if list.is_empty() {
         return Err(ApiError::bad("messages", "messages must not be empty"));
     }
-    let tool_choice_none = v["tool_choice"].as_str() == Some("none");
-    if v["tools"].as_array().is_some_and(|t| !t.is_empty()) && !tool_choice_none {
-        return Err(ApiError::bad("tools", "tool calls are not supported yet"));
-    }
+    let tool_err = |e: ToolError| ApiError::bad(e.param, e.message);
+    let tool_list = tools::parse_tools(&v["tools"]).map_err(tool_err)?;
+    let choice = tools::parse_tool_choice(&v["tool_choice"], &tool_list).map_err(tool_err)?;
+    let parallel = flag(v, "parallel_tool_calls")?.unwrap_or(true);
+    let plan = tools::plan(d.kind, &tool_list, &choice, parallel).map_err(tool_err)?;
     let mut messages = Vec::with_capacity(list.len());
     for (i, m) in list.iter().enumerate() {
         let role = match m["role"].as_str() {
             Some("system" | "developer") => Role::System,
             Some("user") => Role::User,
             Some("assistant") => Role::Assistant,
+            Some("tool") => Role::Tool,
             Some(r) => {
                 return Err(ApiError::bad("messages", format!("messages[{i}]: role {r} is not supported \
-                                                               (system, developer, user, assistant)")))
+                                                               (system, developer, user, assistant, tool)")))
             }
             None => return Err(ApiError::bad("messages", format!("messages[{i}] has no role"))),
         };
-        messages.push(Message { role, content: content(m, i)? });
+        let mut msg = Message::new(role, content(m, i)?);
+        if role == Role::Assistant {
+            msg.tool_calls = tools::parse_message_calls(&m["tool_calls"], i).map_err(tool_err)?;
+        }
+        if role == Role::Tool {
+            msg.tool_call_id = m["tool_call_id"].as_str().map(str::to_string);
+        }
+        messages.push(msg);
     }
     let mut think = d.think;
     if let Some(t) = v["chat_template_kwargs"]["enable_thinking"].as_bool() {
         think = t;
     }
     let mut g = common(v, d, Prompt::Chat { messages, think })?;
-    // A constrained answer is the JSON alone: no think block before it.
-    if g.format.is_some() {
+    if plan.calls() && g.format.is_some() {
+        return Err(ApiError::bad("response_format", "response_format with tools is not supported \
+                                                     (use tool_choice none, or no tools)"));
+    }
+    // A constrained answer is the JSON (or the calls) alone: no think
+    // block before it.
+    if g.format.is_some() || !plan.think {
         g.prompt = match g.prompt {
             Prompt::Chat { messages, .. } => Prompt::Chat { messages, think: false },
             p => p,
         };
+    }
+    if plan.prompt {
+        g.tools = Some(ToolReq { tools: tool_list, plan });
     }
     Ok(g)
 }
@@ -368,11 +398,19 @@ pub struct Head<'a> {
     pub model: &'a str,
 }
 
-/// A whole `chat.completion`.
-pub fn chat_response(h: &Head, content: &str, reasoning: Option<&str>, finish: &str, t: &Timings) -> Value {
+/// A whole `chat.completion`. With tool calls: `message.tool_calls`,
+/// and `content` null when the answer wrote nothing before them.
+pub fn chat_response(h: &Head, content: &str, reasoning: Option<&str>, calls: &[ToolCall], finish: &str,
+                     t: &Timings) -> Value {
     let mut message = json!({"role": "assistant", "content": content});
     if let Some(r) = reasoning {
         message["reasoning_content"] = json!(r);
+    }
+    if !calls.is_empty() {
+        if content.is_empty() {
+            message["content"] = Value::Null;
+        }
+        message["tool_calls"] = calls.iter().map(ToolCall::to_json).collect();
     }
     json!({
         "id": h.id,
@@ -383,6 +421,27 @@ pub fn chat_response(h: &Head, content: &str, reasoning: Option<&str>, finish: &
         "usage": usage(t),
         "timings": t.to_json(),
     })
+}
+
+/// A streamed call's first delta: its index, id and name, no arguments
+/// yet.
+pub fn tool_call_start(index: usize, id: &str, name: &str) -> Value {
+    json!({"tool_calls": [{"index": index, "id": id, "type": "function",
+                           "function": {"name": name, "arguments": ""}}]})
+}
+
+/// More of a streamed call's arguments.
+pub fn tool_call_args(index: usize, json_piece: &str) -> Value {
+    json!({"tool_calls": [{"index": index, "function": {"arguments": json_piece}}]})
+}
+
+/// The streamed chat delta of one call-parser event.
+pub fn tool_delta(e: tools::Event) -> Value {
+    match e {
+        tools::Event::Content(c) => json!({"content": c}),
+        tools::Event::Start { index, id, name } => tool_call_start(index, &id, &name),
+        tools::Event::Args { index, json } => tool_call_args(index, &json),
+    }
 }
 
 /// One `chat.completion.chunk` with `delta`; `finish` on the last.
@@ -446,7 +505,7 @@ mod tests {
     use super::*;
 
     fn d() -> Defaults {
-        Defaults { params: Params::default(), think: false }
+        Defaults { params: Params::default(), think: false, kind: Kind::Nemotron }
     }
 
     #[test]
@@ -497,18 +556,19 @@ mod tests {
         assert_eq!(bad(json!({"messages": user, "max_tokens": 0})).param, Some("max_tokens"));
         assert_eq!(bad(json!({"messages": user, "stop": [1]})).param, Some("stop"));
         assert_eq!(bad(json!({"messages": user, "tools": [{"type": "function"}]})).param, Some("tools"));
+        assert_eq!(bad(json!({"messages": [{"role": "critic", "content": "x"}]})).param, Some("messages"));
         assert_eq!(bad(json!({"messages": user, "response_format": {"type": "grammar"}})).param,
                    Some("response_format"));
-        assert_eq!(bad(json!({"messages": [{"role": "tool", "content": "x"}]})).param, Some("messages"));
         let img = json!([{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "x"}}]}]);
         assert!(bad(json!({"messages": img})).message.contains("image_url"));
         let e = bad(json!({"messages": user, "n": 3}));
         assert_eq!(e.status, 400);
         assert_eq!(e.to_json()["error"]["type"], "invalid_request_error");
-        // tools with tool_choice none are ignored; null content is "".
+        // tools with tool_choice none are left out; null content is "".
         let ok = json!({"messages": [{"role": "user", "content": "Hi"}, {"role": "assistant", "content": null}],
-                        "tools": [{"type": "function"}], "tool_choice": "none"});
-        assert!(parse_chat(&ok, &d()).is_ok());
+                        "tools": [{"type": "function", "function": {"name": "f"}}], "tool_choice": "none"});
+        let g = parse_chat(&ok, &d()).unwrap();
+        assert!(g.tools.is_none());
     }
 
     #[test]
@@ -590,7 +650,7 @@ mod tests {
     fn response_shapes() {
         let h = Head { id: "chatcmpl-1", created: 9, model: "m" };
         let t = Timings { prompt_n: 10, cache_n: 4, predicted_n: 3, ..Timings::default() };
-        let r = chat_response(&h, "Hi", None, "stop", &t);
+        let r = chat_response(&h, "Hi", None, &[], "stop", &t);
         assert_eq!(r["object"], "chat.completion");
         assert_eq!(r["choices"][0]["message"], json!({"role": "assistant", "content": "Hi"}));
         assert_eq!(r["choices"][0]["finish_reason"], "stop");
@@ -599,6 +659,165 @@ mod tests {
         assert_eq!(r["timings"]["prompt_n"], 6);
         let r = completion_response(&h, "x", "length", &t);
         assert_eq!((r["object"].as_str(), r["choices"][0]["text"].as_str()), (Some("text_completion"), Some("x")));
+    }
+
+    fn weather_tools() -> Value {
+        json!([{"type": "function", "function": {"name": "get_weather", "description": "Weather in a city.",
+            "parameters": {"type": "object", "properties": {"city": {"type": "string"},
+                "unit": {"type": "string", "enum": ["celsius", "fahrenheit"]}}, "required": ["city"]}}},
+               {"type": "function", "function": {"name": "get_time", "parameters": {"type": "object", "properties": {}}}}])
+    }
+
+    #[test]
+    fn tool_requests() {
+        let user = json!([{"role": "user", "content": "Weather in Paris?"}]);
+        let call = b"<tool_call>\n<function=get_time>\n</function>\n</tool_call>";
+        // auto (the default): the tools are listed, a call is constrained
+        // once it starts, thinking stays as asked.
+        let v = json!({"messages": user, "tools": weather_tools(), "chat_template_kwargs": {"enable_thinking": true}});
+        let g = parse_chat(&v, &d()).unwrap();
+        let r = g.tools.as_ref().unwrap();
+        assert_eq!(r.tools.len(), 2);
+        assert!(r.plan.prompt && r.plan.trigger.is_some() && r.plan.start.is_none());
+        assert!(matches!(g.prompt, Prompt::Chat { think: true, .. }));
+        // required: constrained from the start, no think block.
+        let v = json!({"messages": user, "tools": weather_tools(), "tool_choice": "required",
+                       "chat_template_kwargs": {"enable_thinking": true}});
+        let g = parse_chat(&v, &d()).unwrap();
+        let start = g.tools.as_ref().unwrap().plan.start.clone().unwrap();
+        assert!(start.matches(call) && !start.matches(b"Hello"));
+        let two = [&call[..], b"\n", &call[..]].concat();
+        assert!(start.matches(&two));
+        assert!(matches!(g.prompt, Prompt::Chat { think: false, .. }));
+        // parallel_tool_calls false: one call.
+        let v = json!({"messages": user, "tools": weather_tools(), "tool_choice": "required",
+                       "parallel_tool_calls": false});
+        let start = parse_chat(&v, &d()).unwrap().tools.unwrap().plan.start.unwrap();
+        assert!(start.matches(call) && !start.matches(&two));
+        // A named function: only it.
+        let v = json!({"messages": user, "tools": weather_tools(),
+                       "tool_choice": {"type": "function", "function": {"name": "get_weather"}}});
+        let start = parse_chat(&v, &d()).unwrap().tools.unwrap().plan.start.unwrap();
+        assert!(!start.matches(call));
+        assert!(start.matches(b"<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>"));
+        // none: a plain request.
+        let v = json!({"messages": user, "tools": weather_tools(), "tool_choice": "none"});
+        assert!(parse_chat(&v, &d()).unwrap().tools.is_none());
+        // History: an assistant message's calls and the tool results.
+        let v = json!({"tools": weather_tools(), "messages": [
+            {"role": "user", "content": "Weather in Paris?"},
+            {"role": "assistant", "content": null, "tool_calls": [{"id": "call_1", "type": "function",
+                "function": {"name": "get_weather", "arguments": "{\"city\": \"Paris\"}"}}]},
+            {"role": "tool", "tool_call_id": "call_1", "content": [{"type": "text", "text": "sunny"}]}]});
+        let g = parse_chat(&v, &d()).unwrap();
+        let Prompt::Chat { messages, .. } = &g.prompt else { panic!() };
+        assert_eq!(messages[1].tool_calls[0].name, "get_weather");
+        assert_eq!(messages[1].tool_calls[0].id, "call_1");
+        assert_eq!((messages[2].role, messages[2].content.as_str()), (Role::Tool, "sunny"));
+        assert_eq!(messages[2].tool_call_id.as_deref(), Some("call_1"));
+    }
+
+    #[test]
+    fn tool_request_errors() {
+        let user = json!([{"role": "user", "content": "Hi"}]);
+        let bad = |extra: Value| {
+            let mut v = json!({"messages": user});
+            for (k, x) in extra.as_object().unwrap() {
+                v[k] = x.clone();
+            }
+            parse_chat(&v, &d()).unwrap_err()
+        };
+        let t = weather_tools();
+        for (extra, param) in [
+            (json!({"tools": {"type": "function"}}), "tools"),
+            (json!({"tools": [{"type": "function", "function": {"name": "has space"}}]}), "tools"),
+            (json!({"tools": [{"type": "function", "function": {"name": "f", "parameters": {"type": "object",
+                    "properties": {"x": {"type": "wat"}}}}}]}), "tools"),
+            (json!({"tools": t, "tool_choice": "maybe"}), "tool_choice"),
+            (json!({"tools": t, "tool_choice": {"type": "function", "function": {"name": "nope"}}}), "tool_choice"),
+            (json!({"tool_choice": "required"}), "tool_choice"),
+            (json!({"tools": t, "parallel_tool_calls": "yes"}), "parallel_tool_calls"),
+            (json!({"tools": t, "response_format": {"type": "json_object"}}), "response_format"),
+        ] {
+            let e = bad(extra.clone());
+            assert_eq!((e.status, e.param), (400, Some(param)), "{extra}: {}", e.message);
+        }
+        let e = bad(json!({"tools": t, "tool_choice": {"type": "function", "function": {"name": "nope"}}}));
+        assert!(e.message.contains("nope"), "{}", e.message);
+        // A call in the history whose arguments are not a JSON object.
+        let v = json!({"messages": [{"role": "user", "content": "Hi"}, {"role": "assistant", "content": null,
+            "tool_calls": [{"id": "c", "type": "function", "function": {"name": "f", "arguments": "{not json"}}]}]});
+        assert_eq!(parse_chat(&v, &d()).unwrap_err().param, Some("messages"));
+        // Qwen3-Next's template has no tool calls here.
+        let plain = Defaults { kind: Kind::Plain, ..d() };
+        let e = parse_chat(&json!({"messages": user, "tools": t}), &plain).unwrap_err();
+        assert_eq!(e.param, Some("tools"));
+        // But tool_choice none works there too.
+        assert!(parse_chat(&json!({"messages": user, "tools": t, "tool_choice": "none"}), &plain).is_ok());
+    }
+
+    /// The non-streamed message, and the streamed deltas an OpenAI
+    /// client assembles (by index), give the same calls.
+    #[test]
+    fn tool_call_response_shapes() {
+        let h = Head { id: "chatcmpl-1", created: 9, model: "m" };
+        let t = Timings::default();
+        let tl = tools::parse_tools(&weather_tools()).unwrap();
+        let text = "Checking.\n<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n\
+                    <parameter=unit>\ncelsius\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n\
+                    <function=get_time>\n</function>\n</tool_call>";
+        let (content, calls) = tools::parse_calls(text, &tl);
+        let r = chat_response(&h, &content, None, &calls, "tool_calls", &t);
+        let m = &r["choices"][0]["message"];
+        assert_eq!(r["choices"][0]["finish_reason"], "tool_calls");
+        assert_eq!(m["content"], "Checking.");
+        let tc = m["tool_calls"].as_array().unwrap();
+        assert_eq!(tc.len(), 2);
+        assert_eq!(tc[0]["type"], "function");
+        assert_eq!(tc[0]["function"]["name"], "get_weather");
+        let args: Value = serde_json::from_str(tc[0]["function"]["arguments"].as_str().unwrap()).unwrap();
+        assert_eq!(args, json!({"city": "Paris", "unit": "celsius"}));
+        assert_eq!(tc[1]["function"]["arguments"], "{}");
+        assert!(tc[0]["id"].as_str().unwrap().starts_with("call_"));
+        // Calls only: content is null.
+        let r = chat_response(&h, "", None, &calls, "tool_calls", &t);
+        assert!(r["choices"][0]["message"]["content"].is_null());
+        // Streamed, in small pieces.
+        let mut p = tools::CallParser::new(&tl);
+        let mut deltas = Vec::new();
+        let chars: Vec<char> = text.chars().collect();
+        for c in chars.chunks(5) {
+            deltas.extend(p.feed(&c.iter().collect::<String>()).into_iter().map(tool_delta));
+        }
+        deltas.extend(p.finish().into_iter().map(tool_delta));
+        let (mut content, mut got): (String, Vec<Value>) = (String::new(), Vec::new());
+        for d in &deltas {
+            let chunk = sse(&chat_chunk(&h, d.clone(), None));
+            let back: Value = serde_json::from_str(&chunk[6..]).unwrap();
+            let delta = &back["choices"][0]["delta"];
+            if let Some(c) = delta["content"].as_str() {
+                content += c;
+            }
+            for c in delta["tool_calls"].as_array().into_iter().flatten() {
+                let i = c["index"].as_u64().unwrap() as usize;
+                if i == got.len() {
+                    // The first delta of a call: id, type, name.
+                    assert!(c["id"].is_string() && c["type"] == "function" && c["function"]["name"].is_string());
+                    got.push(json!({"id": c["id"], "type": "function", "function": {
+                        "name": c["function"]["name"], "arguments": ""}}));
+                }
+                let a = got[i]["function"]["arguments"].as_str().unwrap().to_string()
+                    + c["function"]["arguments"].as_str().unwrap_or("");
+                got[i]["function"]["arguments"] = json!(a);
+            }
+        }
+        assert_eq!(content, "Checking.");
+        let want: Vec<Value> = p.calls().iter().map(ToolCall::to_json).collect();
+        assert_eq!(got, want);
+        assert_eq!(got.len(), 2);
+        let s = tool_call_start(0, "call_x", "f");
+        assert_eq!(s, json!({"tool_calls": [{"index": 0, "id": "call_x", "type": "function",
+                                             "function": {"name": "f", "arguments": ""}}]}));
     }
 
     #[test]

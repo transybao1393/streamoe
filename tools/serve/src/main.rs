@@ -28,7 +28,7 @@ mod http;
 mod mem;
 mod status;
 
-use streammoe_chat_core::{cache, constrain, lookup, reuse, sampler, stop, template, tok};
+use streammoe_chat_core::{cache, constrain, lookup, reuse, sampler, stop, template, tok, tools};
 
 use std::io::{BufReader, Write};
 use std::net::{TcpListener, TcpStream};
@@ -412,10 +412,11 @@ impl Server {
             return fail(s, ApiError::new(503, "unavailable_error", "Loading model").code("model_loading"));
         }
         let mut think = false;
+        let listed: &[tools::Tool] = g.tools.as_ref().map_or(&[], |r| &r.tools);
         let prompt = match &g.prompt {
             Prompt::Chat { messages, think: t } => {
                 think = template::opens_think(KIND, messages, *t);
-                self.tok.encode(&template::render(KIND, messages, *t))
+                self.tok.encode(&template::render_tools(KIND, messages, listed, *t))
             }
             Prompt::Text(text) => self.tok.encode(text),
             Prompt::Tokens(ids) => {
@@ -437,8 +438,13 @@ impl Server {
         let max_tokens = g.max_tokens.map_or(room, |m| m.min(room));
         let (tx, rx) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
-        let constraint = g.format.map(|f| constrain::Constraint::new(f, self.vocab()));
-        let job = Job { prompt, params: g.params, max_tokens, stop: g.stop, constraint, events: tx,
+        let plan = g.tools.as_ref().map(|r| &r.plan);
+        let start = g.format.clone().or_else(|| plan.and_then(|p| p.start.clone()));
+        let constraint = start.map(|f| constrain::Constraint::new(f, self.vocab()));
+        let trigger = plan.and_then(|p| p.trigger.clone()).map(|t| (t, self.vocab(), think));
+        // The answer's calls, read out of its content as it streams.
+        let mut calls = g.tools.as_ref().filter(|r| r.plan.calls()).map(|r| tools::CallParser::new(&r.tools));
+        let job = Job { prompt, params: g.params, max_tokens, stop: g.stop, constraint, trigger, events: tx,
                         cancel: cancel.clone() };
         if self.jobs.lock().unwrap().send(job).is_err() {
             return fail(s, ApiError::new(503, "unavailable_error", "the engine stopped"));
@@ -474,8 +480,18 @@ impl Server {
                     }
                     Some(Event::Done { finish, timings }) => {
                         reasoning += &split.finish();
+                        let (content, found) = match &mut calls {
+                            Some(p) => {
+                                p.feed(&content);
+                                p.finish();
+                                (p.content().to_string(), p.calls().to_vec())
+                            }
+                            None => (content, Vec::new()),
+                        };
+                        let finish = if finish == "stop" && !found.is_empty() { "tool_calls" } else { finish };
                         let v = if chat {
-                            api::chat_response(&h, &content, split.is_on().then_some(reasoning.as_str()), finish, &timings)
+                            api::chat_response(&h, &content, split.is_on().then_some(reasoning.as_str()), &found,
+                                               finish, &timings)
                         } else {
                             api::completion_response(&h, &content, finish, &timings)
                         };
@@ -509,8 +525,16 @@ impl Server {
                         if !r.is_empty() {
                             ok &= write(s, &api::sse(&api::chat_chunk(&h, json!({"reasoning_content": r}), None)));
                         }
-                        if !c.is_empty() {
-                            ok &= write(s, &api::sse(&api::chat_chunk(&h, json!({"content": c}), None)));
+                        match &mut calls {
+                            Some(p) => {
+                                for e in p.feed(&c) {
+                                    ok &= write(s, &api::sse(&api::chat_chunk(&h, api::tool_delta(e), None)));
+                                }
+                            }
+                            None if !c.is_empty() => {
+                                ok &= write(s, &api::sse(&api::chat_chunk(&h, json!({"content": c}), None)));
+                            }
+                            None => {}
                         }
                     } else {
                         ok = write(s, &api::sse(&api::completion_chunk(&h, &c, None)));
@@ -523,6 +547,15 @@ impl Server {
                     let r = split.finish();
                     if chat && !r.is_empty() {
                         write(s, &api::sse(&api::chat_chunk(&h, json!({"reasoning_content": r}), None)));
+                    }
+                    let mut finish = finish;
+                    if let Some(p) = &mut calls {
+                        for e in p.finish() {
+                            write(s, &api::sse(&api::chat_chunk(&h, api::tool_delta(e), None)));
+                        }
+                        if finish == "stop" && !p.calls().is_empty() {
+                            finish = "tool_calls";
+                        }
                     }
                     let mut last = if chat {
                         api::chat_chunk(&h, json!({}), Some(finish))
@@ -647,6 +680,7 @@ fn main() {
             params: sampler::Params { temperature: o.temp, top_k: o.top_k, top_p: o.top_p, min_p: o.min_p,
                                       ..sampler::Params::default() },
             think: o.think,
+            kind: KIND,
         },
         info: Mutex::new(json!({})),
         created: now_secs(),

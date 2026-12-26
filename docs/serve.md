@@ -76,10 +76,13 @@ while requests decode.
 
 Request fields:
 
-- `messages`: `system` (or `developer`), `user` and `assistant`
-  roles; `content` a string or an array of `{"type": "text"}` parts.
-  A last `assistant` message is continued (the answer is appended to
-  it).
+- `messages`: `system` (or `developer`), `user`, `assistant` and
+  `tool` roles; `content` a string or an array of `{"type": "text"}`
+  parts. An `assistant` message may carry `tool_calls` and a `tool`
+  message answers one by `tool_call_id`. A last `assistant` message
+  (without tool calls) is continued (the answer is appended to it).
+- `tools`, `tool_choice`, `parallel_tool_calls`: see [Tool
+  calling](#tool-calling).
 - `stream`, `stream_options.include_usage` (a last chunk with `usage`
   and no choices).
 - `max_tokens` / `max_completion_tokens`; without either, the answer
@@ -103,7 +106,8 @@ Request fields:
 The response is OpenAI's: `id`, `object` (`chat.completion` or
 `chat.completion.chunk`), `created`, `model`, `choices[0]` with
 `message` or `delta` and `finish_reason` (`stop`: end of answer or a
-stop string; `length`: `max_tokens` or the context), and `usage`
+stop string; `length`: `max_tokens` or the context; `tool_calls`: the
+answer called tools), and `usage`
 (`prompt_tokens`, `completion_tokens`, `total_tokens`,
 `prompt_tokens_details.cached_tokens`). Like llama-server, the
 response (or the last stream chunk) also carries `timings`: prompt
@@ -403,6 +407,155 @@ the change. Without `response_format` the free answer to the
 extraction prompt invents its own keys (`current_position`,
 `start_date`, …); with it the model fills the schema's.
 
+## Tool calling
+
+`/v1/chat/completions` takes OpenAI's tool calling, streamed or not:
+
+- `tools`: `[{"type": "function", "function": {"name", "description",
+  "parameters"}}]`, `parameters` a JSON schema of an object (the
+  [supported subset](#supported-schema-subset) is enforced on the
+  arguments; other keywords are ignored). Names are 1–64 letters,
+  digits, `_` or `-`.
+- `tool_choice`: `"auto"` (the default with tools), `"none"`,
+  `"required"`, or `{"type": "function", "function": {"name": …}}`.
+- `parallel_tool_calls` (default `true`): more than one call per
+  answer.
+- In `messages`: an `assistant` message with `tool_calls` (`[{id,
+  type: "function", function: {name, arguments}}]`, `arguments` a JSON
+  object as a string) and `tool` messages with `tool_call_id` and the
+  result as `content`.
+
+The answer comes back as `choices[0].message.tool_calls` (`[{id:
+"call_…", type: "function", function: {name, arguments}}]`, `arguments`
+a JSON string) with `finish_reason` `"tool_calls"`; `content` holds
+what the model wrote before the calls, or is `null`. A stream sends a
+call's first delta with its `index`, `id`, `type` and `name` (and
+`arguments: ""`), then `arguments` in pieces under the same `index`,
+as OpenAI does.
+
+The prompt and the calls use the model's own chat template, followed
+byte for byte (checked against `chat_template.jinja` rendered by
+Hugging Face's `apply_chat_template`): Nemotron-3-Nano lists the tools
+as XML after the system prompt, Qwen3.6 as one JSON object per tool
+before it, and both have the model write calls as
+
+```text
+<tool_call>
+<function=get_weather>
+<parameter=city>
+Paris
+</parameter>
+</function>
+</tool_call>
+```
+
+(a string argument as raw text, any other as JSON) and get results as
+`<tool_response>` blocks in a user turn. Qwen3.8 and Qwen4 builds use
+the same format (their templates write calls the same way; the tool
+list's wording differs slightly). Qwen3-Next / Qwen3-Coder-Next builds
+(`qnext`, `qcn`) do not take tools yet: their templates are not on this
+machine to follow.
+
+What each `tool_choice` does:
+
+| `tool_choice` | prompt | answer |
+| --- | --- | --- |
+| `auto` | tools listed | free text (and a think block, with thinking on); once the model writes `<tool_call>` after the think block, the rest of the call is constrained: one of the tools' names, then arguments that validate against its `parameters` (in the schema's order, every required one), then `</tool_call>`, then another call (`parallel_tool_calls`) or the end. Text before the calls is `content`; none after them. |
+| `required` | tools listed | one call or more (one without `parallel_tool_calls`), constrained from the first token; no think block. |
+| a named function | tools listed | exactly one call of that function, constrained from the first token; no think block. |
+| `none` | no tools | a plain answer: the same request as without `tools`. |
+
+The constraint is the [structured output](#structured-output) one
+(`constrain`): each step masks the tokens that would break the call, so
+every call parses and its arguments validate against the tool's
+schema. A request without `tools` (or with `tool_choice: none`) takes
+the same path as before, with no mask. An answer cut by `max_tokens` in
+the middle of a call drops that call (`finish_reason` `length`).
+
+```bash
+curl http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' -d '{
+  "messages": [{"role": "user", "content": "What is the weather in Paris?"}],
+  "tools": [{"type": "function", "function": {"name": "get_weather", "description": "Current weather in a city.",
+    "parameters": {"type": "object", "properties": {"city": {"type": "string"},
+      "unit": {"type": "string", "enum": ["celsius", "fahrenheit"]}}, "required": ["city"]}}}],
+  "temperature": 0, "max_tokens": 200}'
+# → "finish_reason": "tool_calls", "message": {"content": null, "tool_calls": [{"id": "call_…",
+#    "type": "function", "function": {"name": "get_weather", "arguments": "{\"city\":\"Paris\"}"}}]}
+```
+
+With the `openai` package, the usual loop:
+
+```python
+import json
+from openai import OpenAI
+
+client = OpenAI(base_url="http://127.0.0.1:8080/v1", api_key="none")
+tools = [{"type": "function", "function": {
+    "name": "get_weather", "description": "Current weather in a city.",
+    "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}}]
+messages = [{"role": "user", "content": "What is the weather in Paris?"}]
+while True:
+    r = client.chat.completions.create(model="x", messages=messages, tools=tools, temperature=0)
+    m = r.choices[0].message
+    if not m.tool_calls:
+        print(m.content)
+        break
+    messages.append(m)
+    for c in m.tool_calls:
+        args = json.loads(c.function.arguments)
+        result = {"city": args["city"], "temp_c": 18, "sky": "light rain"}  # your function here
+        messages.append({"role": "tool", "tool_call_id": c.id, "content": json.dumps(result)})
+```
+
+### Thinking
+
+With thinking on (`chat_template_kwargs.enable_thinking`), `auto`
+lets the model reason first: the think block comes back as
+`reasoning_content`, and a `<tool_call>` inside it is reasoning, not a
+call. `required` and a named function turn thinking off (the answer
+is the calls alone), as `response_format` does.
+
+### Measured
+
+Setup: NVIDIA-Nemotron-3-Nano-30B-A3B (`nh`), 4-bit, internal SSD,
+`--cap-gib 4 -c 4096`, greedy, M3 Pro 18 GB with other apps open; two
+tools (`get_weather {city, unit?}`, `get_time {timezone}`).
+
+| Request | `tool_choice` | Answer | Decode |
+| --- | --- | --- | --- |
+| "What's the weather like in Paris right now?" | auto | `get_weather {"city":"Paris"}`, same streamed (OpenAI-shaped deltas) | 7.6–8.0 tok/s |
+| the same + the tool's result | auto | "The current weather in Paris is 18°C with light rain …" (from the result) | 8.3 tok/s |
+| "I am planning a picnic in Rome tomorrow." | required | `get_weather {"city":"Rome"}`, `get_time {"timezone":"Europe/Rome"}` | 7.8 tok/s |
+| "Hello! How are you?" | `get_weather` | `get_weather {"city":"Paris","unit":"celsius"}` | 7.6 tok/s |
+| the weather question | none | a plain answer (no real-time data, check a weather service) | 9.1 tok/s |
+| "What's the weather in Paris, and what time is it in Tokyo?" | auto | both calls in one answer; then an answer using both results | 7.8 tok/s |
+| "What is 2 + 2?" | auto | "… The answer is **4**." (no call) | 6.9 tok/s |
+| the weather question, thinking on | auto | 440 tokens of reasoning, then `get_weather {"city":"Paris"}` | 8.2 tok/s |
+
+Every call parsed and validated against its tool's schema
+(`jsonschema`). Without tools the same server decodes 8.0–9.1 tok/s on
+the baseline prompts, with the same answers as before tool calling.
+
+### Limits
+
+- `tools` with `response_format` is a 400 (unless `tool_choice` is
+  `none`).
+- A string argument is raw text in the call format, so `minLength` /
+  `maxLength` / `pattern` on it are not enforced; it cannot contain
+  `\n</parameter>\n` (that ends it). Arguments come in the schema's
+  order; additional properties are never written. Nemotron-H may write
+  a boolean or null argument as Python's `True` / `False` / `None` (its
+  template's own spelling); they come back as JSON.
+- In `auto` the model decides whether to call: a question that needs
+  no tool is answered directly; a model that writes about a tool
+  instead of calling it is not forced.
+- History: earlier calls are rendered from `tool_calls` as the
+  template writes them; Qwen3.6's template drops the empty think block
+  of assistant turns before the last user message and streammoe keeps
+  it (as for plain turns), so those turns differ by that block.
+- No `--spec` drafting for `auto` requests with tools (the grammar can
+  start mid-answer).
+
 ## `/metrics`
 
 Prometheus text, names prefixed `streammoe:` (llama-server's
@@ -422,8 +575,9 @@ footprint), `memory_cap_bytes`, `memory_cap_ratio` and
 
 - Grammars other than JSON (GBNF, regex), and the schema keywords
   outside the [supported subset](#supported-schema-subset).
-- Tool calls (`tools` is a 400 unless `tool_choice` is `none`) and
-  the `tool` role.
+- Tool calls on Qwen3-Next / Qwen3-Coder-Next builds (`qnext`, `qcn`:
+  `tools` is a 400 there unless `tool_choice` is `none`), and tools
+  together with `response_format`.
 - Images (`image_url` parts; the chat page has the vision encoder),
   embeddings, `logprobs`, `n` > 1, `echo` and `suffix`.
 - Reuse at an arbitrary point between a slot's checkpoints (only the
