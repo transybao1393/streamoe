@@ -43,6 +43,8 @@ Names follow `llama-server` where the meaning is the same.
 | `--attn-threads N` | engine default | CPU attention threads |
 | `--no-prompt-checkpoint` | checkpoint on with `-np 1` | see [Prompt cache](#prompt-cache) |
 | `--prefix-checkpoint`, `--no-prefix-checkpoint` | on for `nh`, off otherwise | a second checkpoint before the prompt's end; see [Prompt cache](#prompt-cache) |
+| `--checkpoint-every N` | 4096 for `nh`, 0 (off) otherwise | `-np 1`: also checkpoint a long prompt every N tokens, as many as 1/16 of the cap holds; see [Prompt cache](#prompt-cache) |
+| `--cache-dir DIR`, `--cache-size GIB` | off, 8 | `-np 1`: save long prompts' states in `DIR` and reuse them, also after a restart; see [Prompt cache on disk](#prompt-cache-on-disk) |
 | `--think` | off | thinking on by default (Qwen3.x; Qwen3-Next-Instruct has none) |
 | `--temp`, `--top-k`, `--top-p`, `--min-p` | 0.7, 20, 0.8, 0 | sampling defaults for requests that leave them out (Qwen's non-thinking settings) |
 | `--no-banner` | banner on | skip the startup logo; on a color terminal the plates animate for ~0.7 s (`STREAMMOE_NO_ANIM=1` draws it still); piped output, `NO_COLOR` or `TERM=dumb` get one plain line |
@@ -209,6 +211,49 @@ attention K / V rows stay in the cache, which only appends past the
 checkpoint), and off for the Qwen hybrids, whose checkpoints hold the
 whole KV cache (a second buffer of the size above). If the second
 buffer does not fit the cap, the server opens with one.
+
+With `--checkpoint-every N` (default 4096 for `nh`, off otherwise) a
+long prefill also stops every N tokens to checkpoint, so a prompt
+edited anywhere — a changed sentence in the middle of a document —
+restores the latest checkpoint at or before its first changed token
+and prefills from there. Restoring drops the checkpoints past it (the
+new prefill overwrites their K / V rows); the prefill then lays new
+ones. The interval checkpoints get at most 1/16 of the cap: fewer
+buffers are spread further apart, on multiples of 1024 tokens (at
+`-c 33000`: every 6144 tokens with 5 buffers at 4 GiB, every 4096 with
+8 at 6 GiB). If they do not fit at open the server halves their
+number until they do. When the slot is full a new checkpoint replaces
+the oldest one off the interval grid (an earlier prompt's end or
+prefix point). For the Qwen hybrids, whose checkpoints hold the whole
+KV cache, the flag is opt-in and the cap share usually leaves room for
+none.
+
+### Prompt cache on disk
+
+`--cache-dir DIR` (`-np 1`) saves a long prompt's state to a file in
+`DIR` and reuses it on a later request that starts with the same
+tokens, also after the server restarts. The state is saved at the
+prefix checkpoint's point (the last multiple of 256 tokens at least 64
+before the end, prompts of 1024 tokens or more), so the same document
+with a new question loads it and prefills only the tail. A request
+loads the longest saved prefix of its prompt when it holds more than
+256 tokens beyond what the slot could reuse in memory; the log says
+`reused (disk, loaded in … ms)`.
+
+A file is the tokens and the full sequence state (Nemotron-H: the
+Mamba state and the attention K / V rows, 420 MiB at 31,744 tokens),
+named by a hash of the model and of the tokens, and is loaded only
+for the same model (variant, `--precision`, `--kv`, vocabulary, the
+weight file's size and time) and only if its tokens match the prompt's
+exactly. Saving streams the state from the GPU buffers to the file and
+loading streams it back into them, with no host copy of the state, so
+the footprint does not move under the cap (Nemotron-H; the other
+families save into and load from one host buffer of the state's size).
+Files bypass the page cache. `--cache-size GIB` (default 8) bounds
+the directory; least recently used files are deleted first (a hit
+counts as a use), and files of other models in the directory count
+toward it too. Files are written under a `.tmp` name and renamed, so
+a crash leaves no partial file.
 
 ## `/metrics`
 

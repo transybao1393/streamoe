@@ -187,6 +187,27 @@ history of `.claude/memory/`, which is no longer tracked.
   only) both fit in 0.09 GiB at `-c 33000`, where one full snapshot
   took 0.42. 8K: 7,680 reused, 292 prefilled in 4.7 s; 32K: 31,744
   reused, 234 prefilled in 5.1 s.
+- **A long prompt edited before its last 320 tokens, or sent again
+  after a restart, was prefilled from 0** (2026-12-26): the slot kept
+  checkpoints only at the prompt's end and 64–320 tokens before it,
+  and nothing survived the process. A 32K document with a sentence
+  changed in the middle took 225 s again. Now `streammoe-serve`
+  checkpoints along a long prefill (`--checkpoint-every`, default 4096
+  for `nh`, within 1/16 of the cap: 5 × 48 MiB, every 6,144 tokens, at
+  4 GiB and `-c 33000`) and restores the latest one before the edit:
+  12,288 reused, 152 s (224 s before). Decode at 32K is ~4% slower at 4 GiB (hot tier 234 experts instead of 278; `--checkpoint-every 0` gives it back). `--cache-dir` saves the state at the prefix
+  point to disk (`Ctx::state_write` / `state_read`, which stream the
+  GPU buffers to and from the file with no host copy, so the cap holds:
+  peak 3.65 GiB of 4) and a later request with the same start loads
+  it, also after a restart: 31,744 tokens in 0.12 s, the request in
+  4.9 s. Limits: `-np 1` only; one disk save per prompt, at the prefix
+  point (a file is the whole state, 420 MiB at 32K); an edit reuses at
+  most the stride before it (up to 6,144 tokens re-prefilled at 4 GiB);
+  restoring a checkpoint drops the later ones, so after an edit the
+  original prompt's tail must be prefilled again (or loaded from
+  disk). Splitting the prefill at 1024-aligned points keeps today's
+  chunks; a layer-major prefill spanning several chunks would be cut
+  at each checkpoint.
 - **Nemotron-H decode ran its disk reads, GPU work and host waits one
   after another** (2026-12-26): each MoE layer waited for the router
   logits, copied hot-tier experts into the staging (under the tier's
