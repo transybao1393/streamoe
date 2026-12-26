@@ -29,6 +29,7 @@
 //!   and on the CPU backend.
 //! - [`engine`] — [`engine::NhEngine`], the forward (prefill chunks and
 //!   decode tokens) and the `NHS1` snapshot.
+//! - [`prefetch`] — decode's cross-layer expert read ahead.
 //! - `ctx` — the `RsCtx` glue (small `cfg` hunks in `riir/mod.rs`).
 //!
 //! ## Engine integration
@@ -49,3 +50,4 @@ pub mod engine_exec;
 #[cfg(all(test, feature = "model-nemotron-h-tiny"))]
 mod engine_tests;
 pub mod mamba;
+pub mod prefetch;

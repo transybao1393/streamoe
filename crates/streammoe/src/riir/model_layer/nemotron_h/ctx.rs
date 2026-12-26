@@ -10,8 +10,8 @@
 //! `eval_stage`, `max_requests > 1`,
 //! `max_decode_tokens > 1`, `memory_seq_rm` to a middle position
 //! (`false`: the Mamba state cannot be truncated — use checkpoints),
-//! M-RoPE positions. Speculative expert prefetch is not wired in yet
-//! (decode reads its experts on demand; the hot tier serves hits).
+//! M-RoPE positions. Decode prefetch is the cross-layer guess only
+//! ([`super::prefetch`]); the previous-token guess is not used.
 
 use std::path::PathBuf;
 
@@ -140,16 +140,26 @@ impl RsCtx<MetalBackend> {
         }
         self.ensure_backend()?;
         let es = self.experts.expert_size();
-        let Self { backend, wf, nh, n_ctx, .. } = self;
+        let Self { backend, wf, nh, n_ctx, prefetch, .. } = self;
         let b = backend.as_mut().expect("just built");
         let (chunk, slots, window) = nh.io.unwrap_or_else(|| {
             let chunk = engine::prefill_chunk(*n_ctx);
             (chunk, engine::staging_slots(), engine::prefill_window(*n_ctx, chunk))
         });
-        let e = NhEngine::with_layout(b, wf, *n_ctx, es, chunk, slots, nh.kv_format, window).map_err(|e| {
+        let mut e = NhEngine::with_layout(b, wf, *n_ctx, es, chunk, slots, nh.kv_format, window).map_err(|e| {
             eprintln!("[nemotron-h] engine init failed: {e}");
             RsError::InitFailed
         })?;
+        // Decode's cross-layer read ahead: `prefetch_guess: CrossLayer`
+        // with `prefetch_experts`, or `STREAMMOE_NH_PREFETCH=<n>`.
+        let want = super::prefetch::env_override().unwrap_or(match prefetch.guess() {
+            crate::riir::PrefetchGuess::CrossLayer => prefetch.max_experts(),
+            crate::riir::PrefetchGuess::PrevToken => 0,
+        });
+        let got = e.set_prefetch(want);
+        if want > 0 {
+            eprintln!("[nemotron-h] decode reads {got} guessed experts ahead per MoE layer (asked {want})");
+        }
         nh.engine = Some(e);
         Ok(())
     }

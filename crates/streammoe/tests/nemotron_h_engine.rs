@@ -321,6 +321,59 @@ fn hot_tier_does_not_change_logits() {
     }
 }
 
+/// Decode's cross-layer read ahead only changes when an expert's bytes
+/// are read: with it on (all guesses or 2, with and without a hot tier)
+/// the logits are identical to prefetch off, and some routed experts
+/// come from the read-ahead slots.
+#[test]
+fn prefetch_does_not_change_logits() {
+    let _serial = serial();
+    let Some(dir) = tiny_dir() else {
+        eprintln!("[nemotron_h_engine] STREAMMOE_NH_TINY unset: skipped");
+        return;
+    };
+    let gs = goldens(&dir);
+    let g = &gs[1];
+    let model = dir.join("streammoe");
+    let mut base: Option<Vec<Vec<f32>>> = None;
+    for (hot, pf) in [(0u64, 0usize), (0, 6), (4 << 20, 6), (1 << 20, 2), (0, 1)] {
+        let cfg = OpenConfig {
+            n_ctx: 64,
+            mem_cap: Some(2 * GIB),
+            hot_tier_bytes: Some(hot),
+            prefetch_guess: streammoe::PrefetchGuess::CrossLayer,
+            prefetch_experts: Some(pf),
+            ..OpenConfig::default()
+        };
+        let mut ctx = open_cfg(&model, &cfg).expect("open");
+        let v = ctx.n_vocab();
+        let mut rows = Vec::new();
+        let mut l = vec![0.0f32; v];
+        ctx.eval_prompt(&g.ids, 0, 0, &mut l).unwrap();
+        rows.push(l.clone());
+        for (k, &t) in g.decode.iter().enumerate() {
+            ctx.eval_token(t, g.ids.len() + k, 0, &mut l).unwrap();
+            rows.push(l.clone());
+        }
+        let st = ctx.expert_io_stats();
+        eprintln!(
+            "[nemotron_h_engine] hot {hot} B, prefetch {pf}: {} read ahead, {} used, guess {:?}",
+            st.prefetch.reads, st.prefetch_hits, st.guess_cross.accuracy()
+        );
+        assert!(st.prefetch_hits <= st.prefetch.reads);
+        if pf == 0 {
+            assert_eq!(st.prefetch.reads, 0);
+        } else if hot < 4 << 20 {
+            // (A 4 MiB tier holds every tiny expert: nothing to read.)
+            assert!(st.prefetch_hits > 0, "no routed expert came from the read ahead");
+        }
+        match &base {
+            None => base = Some(rows),
+            Some(b) => assert_eq!(&rows, b, "hot {hot} B, prefetch {pf} changed the logits"),
+        }
+    }
+}
+
 /// The settings this engine lacks are refused at open with a message,
 /// not run wrong.
 #[test]
