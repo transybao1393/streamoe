@@ -1,6 +1,9 @@
-//! `--cache-dir`: prompt states on disk, so a long prompt prefilled
-//! once is reused by a later request with the same start, also after a
-//! restart.
+//! Prompt states on disk (streammoe-serve's `--cache-dir`), so a long
+//! prompt prefilled once is reused by a later request with the same
+//! start, also after a restart. The engine is not touched here: the
+//! caller streams the state in and out (`Ctx::state_read`,
+//! `Ctx::state_write`) through the closures of [`DiskCache::load`] and
+//! [`DiskCache::save`].
 //!
 //! One file per saved prefix, `<model key>-<token hash>.smpc`: a header
 //! (magic, version, the model's identity string, the token count, the
@@ -100,13 +103,20 @@ fn read_head(r: &mut impl Read) -> io::Result<Head> {
 /// Don't keep the files in the page cache: they are read once per
 /// hit, and the model's expert files need the room more.
 fn no_cache(f: &File) {
-    use std::os::fd::AsRawFd;
-    // SAFETY: fcntl on an open descriptor; failure only means caching.
-    unsafe {
-        libc::fcntl(f.as_raw_fd(), libc::F_NOCACHE, 1);
+    #[cfg(target_vendor = "apple")]
+    {
+        use std::os::fd::AsRawFd;
+        // SAFETY: fcntl on an open descriptor; failure only means caching.
+        unsafe {
+            libc::fcntl(f.as_raw_fd(), libc::F_NOCACHE, 1);
+        }
     }
+    #[cfg(not(target_vendor = "apple"))]
+    let _ = f;
 }
 
+/// A directory of saved prompt states for one model, kept under a size
+/// limit.
 pub struct DiskCache {
     dir: PathBuf,
     limit: u64,
@@ -119,6 +129,7 @@ pub struct DiskCache {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Hit {
     idx: usize,
+    /// Tokens the saved state holds (a prefix of the prompt).
     pub n: usize,
 }
 
@@ -156,6 +167,7 @@ impl DiskCache {
         Ok(c)
     }
 
+    /// Bytes of every file in the directory (other models' too).
     pub fn total_bytes(&self) -> u64 {
         self.entries.iter().map(|e| e.bytes).sum()
     }
@@ -276,9 +288,9 @@ impl DiskCache {
                 .min_by_key(|(_, e)| e.used).map(|(i, _)| i) else { break };
             let e = self.entries.remove(i);
             match fs::remove_file(&e.path) {
-                Ok(()) => eprintln!("[serve] cache: deleted {} ({:.0} MiB, least recently used)",
+                Ok(()) => eprintln!("[cache] deleted {} ({:.0} MiB, least recently used)",
                                     e.path.display(), e.bytes as f64 / (1u64 << 20) as f64),
-                Err(err) => eprintln!("[serve] cache: could not delete {}: {err}", e.path.display()),
+                Err(err) => eprintln!("[cache] could not delete {}: {err}", e.path.display()),
             }
         }
     }

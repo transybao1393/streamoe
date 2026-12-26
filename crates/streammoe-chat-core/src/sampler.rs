@@ -3,9 +3,9 @@
 //! per-request seedable stream.
 //!
 //! Temperature is applied before the top-p / min-p cut (as in Hugging
-//! Face and vLLM, and `tools/chat`'s `sample`), so a low temperature
-//! also narrows the nucleus. Shared-looking: no engine types, so it can
-//! move to a crate shared with `tools/chat`.
+//! Face and vLLM), so a low temperature also narrows the nucleus.
+//! `tools/chat`'s old sampler is this one with penalties, bias and
+//! min-p off and `top_k` at least 1.
 
 use std::collections::HashMap;
 
@@ -30,6 +30,7 @@ impl Rng {
         Self::seeded(t)
     }
 
+    /// The next 64 random bits.
     pub fn next_u64(&mut self) -> u64 {
         self.0 ^= self.0 >> 12;
         self.0 ^= self.0 << 25;
@@ -43,7 +44,8 @@ impl Rng {
     }
 }
 
-/// A request's sampling settings, validated (see `api.rs`).
+/// A request's sampling settings (validated by the caller: no NaN,
+/// `top_p` in (0, 1], `temperature` ≥ 0).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Params {
     /// 0 is greedy.
@@ -57,15 +59,17 @@ pub struct Params {
     /// OpenAI's penalties over the tokens generated so far:
     /// `logit -= frequency · count + presence · (count > 0)`.
     pub presence_penalty: f32,
+    /// See `presence_penalty`.
     pub frequency_penalty: f32,
     /// Added to a token's logit (OpenAI `logit_bias`, −100..100).
     pub logit_bias: Vec<(i32, f32)>,
+    /// Seed of the request's random stream (`None`: from the clock).
     pub seed: Option<u64>,
 }
 
 impl Default for Params {
-    /// Qwen's recommended settings for non-thinking chat (and
-    /// `tools/chat`'s defaults).
+    /// Qwen's recommended settings for non-thinking chat (and the chat
+    /// page's defaults).
     fn default() -> Self {
         Self {
             temperature: 0.7,

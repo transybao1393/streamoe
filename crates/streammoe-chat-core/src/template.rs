@@ -1,5 +1,10 @@
-//! Qwen chat templates, as `tools/chat` and `tools/chat/src/bin/quality.rs`
-//! build them, for a whole OpenAI `messages` list.
+//! Qwen and Nemotron-H chat templates for a whole OpenAI `messages`
+//! list ([`render`]), and the pieces of them a turn-by-turn caller
+//! needs ([`Kind::always_system`], [`Kind::answer_open`]).
+//!
+//! The template is chosen at run time by [`Kind`]: this crate has no
+//! model feature, so a front end maps its own build's model to a kind
+//! with [`Kind::for_build`].
 //!
 //! Nemotron-H (Nemotron-3-Nano) uses the same `<|im_start|>` turns
 //! with three differences from its `chat_template.jinja`: the system
@@ -27,25 +32,66 @@ pub enum Kind {
     Nemotron,
 }
 
-/// The template of the model this binary is built for.
-pub const KIND: Kind = if cfg!(feature = "qnext") {
-    Kind::Plain
-} else if cfg!(feature = "nh") {
-    Kind::Nemotron
-} else {
-    Kind::Think
-};
+impl Kind {
+    /// The kind for a front end's model build: Qwen3-Next and
+    /// Qwen3-Coder-Next (`qnext`) are [`Kind::Plain`], Nemotron-H (`nh`)
+    /// is [`Kind::Nemotron`], every other model is [`Kind::Think`]. A
+    /// front end calls it with its own features:
+    /// `Kind::for_build(cfg!(feature = "qnext"), cfg!(feature = "nh"))`.
+    pub const fn for_build(qnext: bool, nh: bool) -> Self {
+        if qnext {
+            Kind::Plain
+        } else if nh {
+            Kind::Nemotron
+        } else {
+            Kind::Think
+        }
+    }
 
+    /// The end-of-text token's name in the model's vocabulary
+    /// (`<|endoftext|>`; Nemotron-H: `</s>`).
+    pub const fn eos_token(self) -> &'static str {
+        match self {
+            Kind::Nemotron => "</s>",
+            Kind::Think | Kind::Plain => "<|endoftext|>",
+        }
+    }
+
+    /// The conversation starts with a system turn even when none is
+    /// given (an empty one).
+    pub const fn always_system(self) -> bool {
+        matches!(self, Kind::Nemotron)
+    }
+
+    /// What follows `<|im_start|>assistant\n` to open a new answer: a
+    /// think block for the model to fill with `think`, else the empty
+    /// one ("" for [`Kind::Plain`], which has none).
+    pub const fn answer_open(self, think: bool) -> &'static str {
+        match self {
+            Kind::Plain => "",
+            _ if think => "<think>\n",
+            _ => empty_think(self),
+        }
+    }
+}
+
+/// Who wrote a message.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Role {
+    /// The system prompt.
     System,
+    /// The user.
     User,
+    /// The model.
     Assistant,
 }
 
+/// One message of a conversation.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Message {
+    /// Who wrote it.
     pub role: Role,
+    /// Its text.
     pub content: String,
 }
 
@@ -53,7 +99,7 @@ const EMPTY_THINK: &str = "<think>\n\n</think>\n\n";
 const NEMOTRON_EMPTY_THINK: &str = "<think></think>";
 
 /// The empty think block of `kind` ("" without one).
-fn empty_think(kind: Kind) -> &'static str {
+const fn empty_think(kind: Kind) -> &'static str {
     match kind {
         Kind::Think => EMPTY_THINK,
         Kind::Plain => "",
@@ -67,7 +113,7 @@ fn empty_think(kind: Kind) -> &'static str {
 /// block for the model to fill (ignored by [`Kind::Plain`]).
 pub fn render(kind: Kind, messages: &[Message], think: bool) -> String {
     let mut s = String::new();
-    if kind == Kind::Nemotron && messages.first().is_none_or(|m| m.role != Role::System) {
+    if kind.always_system() && messages.first().is_none_or(|m| m.role != Role::System) {
         s += "<|im_start|>system\n<|im_end|>\n";
     }
     let n = messages.len();
@@ -88,9 +134,7 @@ pub fn render(kind: Kind, messages: &[Message], think: bool) -> String {
     }
     if messages.last().is_some_and(|m| m.role != Role::Assistant) {
         s += "<|im_start|>assistant\n";
-        if kind != Kind::Plain {
-            s += if think { "<think>\n" } else { empty_think(kind) };
-        }
+        s += kind.answer_open(think);
     }
     s
 }
@@ -165,6 +209,21 @@ mod tests {
             "<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\n"
         );
         assert!(opens_think(Kind::Nemotron, &s, true));
+    }
+
+    #[test]
+    fn kind_pieces() {
+        assert_eq!(Kind::for_build(false, false), Kind::Think);
+        assert_eq!(Kind::for_build(true, false), Kind::Plain);
+        assert_eq!(Kind::for_build(false, true), Kind::Nemotron);
+        assert_eq!(Kind::Nemotron.eos_token(), "</s>");
+        assert_eq!(Kind::Think.eos_token(), "<|endoftext|>");
+        assert_eq!(Kind::Think.answer_open(false), "<think>\n\n</think>\n\n");
+        assert_eq!(Kind::Think.answer_open(true), "<think>\n");
+        assert_eq!(Kind::Nemotron.answer_open(false), "<think></think>");
+        assert_eq!(Kind::Nemotron.answer_open(true), "<think>\n");
+        assert_eq!(Kind::Plain.answer_open(true), "");
+        assert!(Kind::Nemotron.always_system() && !Kind::Think.always_system());
     }
 
     #[test]

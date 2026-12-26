@@ -671,6 +671,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "streammoe-chat-core"
+version = "0.2.0-beta.4"
+dependencies = [
+ "libc",
+ "tokenizers",
+]
+
+[[package]]
 name = "streammoe-metal"
 version = "0.2.0-beta.4"
 dependencies = [
@@ -685,7 +693,7 @@ dependencies = [
  "libc",
  "serde_json",
  "streammoe",
- "tokenizers",
+ "streammoe-chat-core",
 ]
 
 [[package]]

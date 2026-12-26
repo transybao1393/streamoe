@@ -59,6 +59,8 @@ pub struct Reasoning {
 const END: &str = "</think>";
 
 impl Reasoning {
+    /// A split for an answer that starts inside a think block (`on`),
+    /// or not (everything is content).
     pub fn new(on: bool) -> Self {
         Self { on, inside: on, held: String::new(), trim: false }
     }
@@ -86,6 +88,7 @@ impl Reasoning {
         std::mem::take(&mut self.held)
     }
 
+    /// The answer started inside a think block.
     pub fn is_on(&self) -> bool {
         self.on
     }

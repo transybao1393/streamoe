@@ -6,7 +6,12 @@ Python and JS packages, Open WebUI, editors, agent tools) can use a
 streammoe model unchanged, under the same hard memory cap as the chat
 page. It has no web page; `GET /` answers with a short JSON pointer to
 the API. Like `tools/chat` it is a standalone crate (the engine gains
-no dependencies) built for one model at a time.
+no dependencies) built for one model at a time. Its chat templates,
+tokenizer loading, sampler, stop strings, prompt lookup (`--spec`),
+prefix-reuse planning and prompt cache on disk come from
+[`streammoe-chat-core`](../crates/streammoe-chat-core/README.md),
+shared with `tools/chat`; `tools/serve` itself holds the HTTP layer,
+the API validation and the engine thread with its slots.
 
 ```bash
 cd tools/serve

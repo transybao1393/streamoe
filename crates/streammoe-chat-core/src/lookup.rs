@@ -1,6 +1,6 @@
-//! Prompt-lookup drafting for speculative decoding — a copy of
-//! `tools/chat/src/lookup.rs`, shared there by the chat
-//! server (`--spec`, `spec.rs`) and `spec_bench`: look the last 3 (then
+//! Prompt-lookup drafting for speculative decoding, shared by
+//! streammoe-serve (`--spec`), the chat server (`--spec`,
+//! `tools/chat/src/spec.rs`) and `spec_bench`: look the last 3 (then
 //! 2) tokens up earlier in the history, draft the tokens that followed,
 //! and decide whether a draft is worth a verify pass. The caller
 //! verifies `[last, drafts..]` with `Ctx::eval_tokens` and undoes the
@@ -57,6 +57,7 @@ impl Default for Guard {
 /// Drafts one step at a time and counts what happened.
 #[derive(Default)]
 pub struct Drafter {
+    /// Longest draft to propose.
     pub max_draft: usize,
     /// `None` drafts on every lookup hit.
     pub guard: Option<Guard>,
@@ -64,16 +65,20 @@ pub struct Drafter {
     pub last_match: usize,
     full: bool,
     cool: usize,
-    /// Verify passes, plain steps, and plain steps the guard chose.
+    /// Verify passes.
     pub passes: usize,
+    /// Plain one-token steps.
     pub singles: usize,
+    /// Plain steps the guard chose (a draft was there).
     pub skipped: usize,
-    /// Draft tokens verified, and how many of them were kept.
+    /// Draft tokens verified.
     pub drafted: usize,
+    /// Draft tokens kept.
     pub accepted: usize,
 }
 
 impl Drafter {
+    /// A drafter of at most `max_draft` tokens, guarded by `guard`.
     pub fn new(max_draft: usize, guard: Option<Guard>) -> Self {
         Self { max_draft, guard, ..Self::default() }
     }
@@ -115,9 +120,11 @@ impl Drafter {
     }
 }
 
-/// Index of the largest logit (greedy sampling).
+/// Index of the largest logit (greedy sampling), the first one on
+/// ties: [`crate::sampler::argmax`] as a token id, so speculative and
+/// plain greedy decoding agree.
 pub fn argmax(v: &[f32]) -> i32 {
-    (0..v.len()).fold(0, |b, i| if v[i] > v[b] { i } else { b }) as i32
+    crate::sampler::argmax(v) as i32
 }
 
 #[cfg(test)]

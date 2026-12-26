@@ -452,6 +452,11 @@ ctx.eval_token(next_token, prompt_tokens.len(), 0, &mut logits)?;
 
 `eval_prompt`, `eval_token`, `state_save` and `state_load` are the
 public surface; `tools/chat` and `tools/serve` are complete examples.
+The chat-level code they share (chat templates, tokenizer loading,
+sampling, stop strings, prompt-lookup drafting, prefix reuse and the
+prompt cache on disk) is the `streammoe-chat-core` crate
+([crates/streammoe-chat-core](crates/streammoe-chat-core/README.md)),
+which needs no model feature.
 
 ## Troubleshooting
 
