@@ -9,6 +9,9 @@
 //!   ([`token_bytes`]; byte-fallback tokens and tokens holding part of
 //!   a UTF-8 character are their raw bytes), in a trie. Built once per
 //!   tokenizer.
+//! - [`Grammar::tool_calls`]: tool calls in the Qwen3.x /
+//!   Nemotron-3-Nano XML format, each call's arguments under its
+//!   tool's parameter schema (`crate::tools` plans and parses them).
 //! - [`Constraint`]: one answer's recognizer state. Per step,
 //!   [`Constraint::apply`] sets the logit of every token that would
 //!   break the JSON to −∞ (end-of-answer tokens only once the value is
@@ -58,7 +61,7 @@ use std::time::Instant;
 
 use serde_json::Value;
 
-pub use schema::{Grammar, SchemaError};
+pub use schema::{CallStart, Grammar, SchemaError, ToolSpec, raw_string_param};
 pub use vocab::{Vocab, token_bytes};
 
 use machine::{Machine, State};
@@ -222,7 +225,20 @@ impl Constraint {
 
     /// Nothing but the end may follow: the answer is complete.
     pub fn must_end(&self) -> bool {
-        self.m.state.must_end()
+        self.m.state.must_end(&self.g)
+    }
+
+    /// Advance past `bytes` (text the model wrote before the constraint
+    /// started, such as the rest of the token that opened a tool call).
+    /// `false`, and the state unchanged, if the grammar refuses them.
+    pub fn accept_bytes(&mut self, bytes: &[u8]) -> bool {
+        let mut m = Machine::at(self.m.state.clone());
+        if bytes.iter().all(|&b| m.push(&self.g, b)) {
+            self.m = m;
+            true
+        } else {
+            false
+        }
     }
 
     /// What the masks cost so far.
