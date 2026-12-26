@@ -110,7 +110,7 @@ impl Chat {
         target.extend(self.encode(&head));
         let end = stable_end(msg);
         if end > 0 {
-            let enc = self.tok.encode(msg, false).expect("tokenize");
+            let enc = self.tok.tok.encode(msg, false).expect("tokenize");
             target.extend(enc.get_ids().iter().zip(enc.get_offsets())
                 .take_while(|(_, o)| o.1 <= end).map(|(&i, _)| i as i32));
         }
