@@ -448,3 +448,40 @@ fn kv_format_state_round_trip() {
         assert!(o.state_load(&mut b, &snap).is_err(), "{other:?} loaded a {fmt:?} snapshot");
     }
 }
+
+/// Decode's cross-layer read ahead on both backends (asynchronous on
+/// Metal, waited at issue on the CPU): per-token logits identical to
+/// prefetch off, for 1 guess and all of them per layer.
+#[test]
+fn prefetch_is_bit_identical() {
+    let Some(dir) = tiny_dir() else {
+        eprintln!("[nh engine] STREAMMOE_NH_TINY unset: skipped");
+        return;
+    };
+    let gs = goldens(&dir);
+    let m = open_model(&dir);
+    let pool = io_pool();
+    let g = &gs[1];
+    let mut gb = metal(&dir);
+    let mut cb = cpu(&dir);
+    let slots = 3 * VARIANT.num_experts_per_tok;
+    let mut ge = engine(&mut gb, &m, 64, slots);
+    let mut ce = engine(&mut cb, &m, 64, slots);
+    let (want_g, want_c) = (per_token(&mut ge, &mut gb, &m, &pool, g), per_token(&mut ce, &mut cb, &m, &pool, g));
+    for n in [1, VARIANT.num_experts_per_tok] {
+        // At most top-k, and two sets after the demand slots.
+        let want = n.min((ge.staging_slots() - VARIANT.num_experts_per_tok) / 2);
+        assert!(want >= 1);
+        assert_eq!(ge.set_prefetch(n), want);
+        assert_eq!(ce.set_prefetch(n), want);
+        let before = m.experts.io_stats().prefetch_hits;
+        assert_eq!(per_token(&mut ge, &mut gb, &m, &pool, g), want_g, "metal, prefetch {n}");
+        assert_eq!(per_token(&mut ce, &mut cb, &m, &pool, g), want_c, "cpu, prefetch {n}");
+        let st = m.experts.io_stats();
+        eprintln!("[nh engine] prefetch {n}: {} used of {} read, guess {:?}", st.prefetch_hits - before, st.prefetch.reads, st.guess_cross.accuracy());
+        assert!(st.prefetch_hits > before, "prefetch {n}: nothing used");
+    }
+    // Staging too small for two read-ahead sets: off.
+    let mut small = engine(&mut gb, &m, 64, VARIANT.num_experts_per_tok + 1);
+    assert_eq!(small.set_prefetch(4), 0);
+}
