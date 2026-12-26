@@ -4,6 +4,7 @@ members = [
     "crates/streammoe",
     "crates/streammoe-metal",
     "crates/streammoe-net",
+    "crates/streammoe-chat-core",
 ]
 
 [workspace.package]
