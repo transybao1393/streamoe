@@ -48,6 +48,16 @@ impl Kind {
         }
     }
 
+    /// The kind for the engine's model name (`Ctx::model_name`,
+    /// `streammoe::riir::VARIANT.name`): Nemotron-H's is
+    /// [`Kind::Nemotron`], Qwen3-Next's and Qwen3-Coder-Next's
+    /// [`Kind::Plain`], every other [`Kind::Think`]. The same choice as
+    /// [`Kind::for_build`], made at run time.
+    pub fn for_model_name(name: &str) -> Self {
+        Self::for_build(name.starts_with("Qwen3-Next") || name.starts_with("Qwen3-Coder-Next"),
+                        name.contains("Nemotron"))
+    }
+
     /// The end-of-text token's name in the model's vocabulary
     /// (`<|endoftext|>`; Nemotron-H: `</s>`).
     pub const fn eos_token(self) -> &'static str {
@@ -151,6 +161,22 @@ mod tests {
 
     fn msg(role: Role, content: &str) -> Message {
         Message { role, content: content.into() }
+    }
+
+    #[test]
+    fn kind_from_the_engine_model_name() {
+        for (name, kind) in [
+            ("NVIDIA-Nemotron-3-Nano-30B-A3B-4bit", Kind::Nemotron),
+            ("Nemotron-H-tiny", Kind::Nemotron),
+            ("Qwen3-Next-80B-A3B-Instruct-4bit", Kind::Plain),
+            ("Qwen3-Coder-Next-4bit", Kind::Plain),
+            ("Qwen3-Next-tiny", Kind::Plain),
+            ("Qwen3.6-35B-A3B-4bit", Kind::Think),
+            ("Qwen3.8-Flash-Next-4bit", Kind::Think),
+            ("Qwen4-35B-A3B-4bit", Kind::Think),
+        ] {
+            assert_eq!(Kind::for_model_name(name), kind, "{name}");
+        }
     }
 
     #[test]
