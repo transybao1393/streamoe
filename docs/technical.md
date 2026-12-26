@@ -829,8 +829,9 @@ Nemotron-H (`nemotron_h`, feature `model-nemotron-h-30b-a3b`, `--features nh` in
   128K prefill, 81% of a decode token at 128K). Next: a split-K
   decode attention kernel (estimated 4.6 → 6–7 tok/s at 128K), then a
   prefill kernel with larger query tiles and the 16 query heads of a
-  KV head in one threadgroup (128K prefill ~20 → ~10 min), then
-  the external-SSD runs and a sharper read-ahead guess.
+  KV head in one threadgroup (128K prefill ~20 → ~10 min), then a
+  sharper read-ahead guess. All Nemotron-H numbers are from the
+  internal SSD.
 - **Router policy and per-expert precision**: per expert, 4-bit, 3-bit
   or skip, chosen at run time.
 - **Fewer, longer GPU bursts**: more than half of each token is GPU
