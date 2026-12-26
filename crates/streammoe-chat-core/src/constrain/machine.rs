@@ -13,6 +13,9 @@ use super::schema::{Grammar, MAX_DIGITS, MAX_EXP_DIGITS, NONE, Node, NodeId, UNB
 pub(crate) const MAX_DEPTH: usize = 128;
 /// Most `anyOf` alternatives kept alive at once.
 pub(crate) const MAX_STACKS: usize = 32;
+/// Most whitespace bytes in one gap between tokens of the JSON text
+/// (enough for pretty-printing a few levels deep, too few to wander).
+pub(crate) const MAX_WS: u8 = 32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum ObjSt {
@@ -80,6 +83,8 @@ pub(crate) enum Frame {
     Num { integer: bool, st: NumSt, digits: u8 },
     /// At a node of a literal trie.
     Lit { at: u32 },
+    /// Whitespace in a gap between tokens: `n` bytes so far.
+    Ws(u8),
 }
 
 /// A set of stacks, deduplicated; the buffers stay allocated.
@@ -200,8 +205,40 @@ impl State {
 /// `out`.
 fn feed(g: &Grammar, s: &mut Vec<Frame>, b: u8, out: &mut State) {
     loop {
+        let depth = s.len();
         let Some(top) = s.last_mut() else { return };
+        // Whitespace between tokens: before a value, after `{` `[` `,`
+        // `:` and before `,` `}` `]` (strings, numbers and literals see
+        // it below; a key's bytes run to its colon without any).
+        if matches!(b, b' ' | b'\n' | b'\t' | b'\r') {
+            match *top {
+                Frame::Ws(n) => {
+                    if n < MAX_WS {
+                        *top = Frame::Ws(n + 1);
+                        out.push(s);
+                    }
+                    return;
+                }
+                // Not before the root value: the answer starts with it.
+                Frame::Value(_) if depth == 1 => return,
+                Frame::Value(_) | Frame::Arr { .. } => {
+                    s.push(Frame::Ws(1));
+                    out.push(s);
+                    return;
+                }
+                Frame::Obj { st, .. } if !matches!(st, ObjSt::Key { .. }) => {
+                    s.push(Frame::Ws(1));
+                    out.push(s);
+                    return;
+                }
+                _ => {}
+            }
+        } else if let Frame::Ws(_) = top {
+            s.pop();
+            continue;
+        }
         match *top {
+            Frame::Ws(_) => unreachable!("handled above"),
             Frame::Value(n) => {
                 s.pop();
                 if s.len() >= MAX_DEPTH {

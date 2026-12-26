@@ -2,8 +2,8 @@
 //! graph of [`Node`]s the byte recognizer (`machine.rs`) walks.
 //!
 //! Everything the grammar accepts is a valid JSON text that validates
-//! against the schema, written compactly (no whitespace) with an
-//! object's properties in the schema's order. It accepts a subset of
+//! against the schema, with an object's properties in the schema's
+//! order and at most `MAX_WS` whitespace bytes between two tokens. It accepts a subset of
 //! the valid texts, never more: additional properties are never
 //! generated, numbers have bounded digits, `\u` escapes of surrogates
 //! are refused.

@@ -19,8 +19,9 @@
 //! The recognizer is a pushdown automaton over bytes (`machine.rs`);
 //! the mask walks the vocabulary trie with it, skipping a refused
 //! byte's whole subtree, and is cached by recognizer state (inside a
-//! string the state repeats). The text it accepts is compact (no
-//! whitespace outside strings), properties come in the schema's order,
+//! string the state repeats). The text it accepts has at most 32
+//! whitespace bytes between two JSON tokens (none after the value, none
+//! between a key and its colon), properties come in the schema's order,
 //! numbers have at most 16 integer, 16 fraction and 2 exponent digits,
 //! and additional properties are never written.
 //!

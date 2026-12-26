@@ -74,25 +74,31 @@ fn valid(root: &Value, s: &Value, v: &Value) -> bool {
 }
 
 #[test]
-fn json_object_accepts_compact_json() {
+fn json_object_accepts_json() {
     let g = Grammar::json_object();
     for t in [
         "{}", r#"{"a":1}"#, r#"{"a":[1,2,{"b":null}],"c":"x"}"#, r#"{"":""}"#, r#"{"a":-0.5e+10}"#,
         r#"{"a":"\"\\\/\b\f\n\r\téꯍ"}"#, r#"{"é":"日本語 🎉"}"#, r#"{"a":true,"b":false}"#, r#"{"a":{}}"#,
         r#"{"a":[]}"#, r#"{"a":0}"#, r#"{"a":1E5}"#, r#"{"a":12.25}"#, "{\"a\":\"\x7f\"}",
+        r#"{ "a":1}"#, r#"{"a": 1}"#, "{\"a\": [1 , 2],\n  \"b\": {\"c\" : null}\n}", "{\n\t\"a\": -1.5e3 }",
+        "{\r\n}",
     ] {
         ok(&g, t);
     }
     for t in [
         "", "[]", "1", r#""a""#, "{", r#"{"a"}"#, r#"{"a":}"#, r#"{"a":1,}"#, r#"{a:1}"#, r#"{"a":01}"#,
         r#"{"a":1.}"#, r#"{"a":.5}"#, r#"{"a":1e}"#, r#"{"a":+1}"#, r#"{"a":"\x"}"#, r#"{"a":"\u12"}"#,
-        "{\"a\":\"\n\"}", r#"{"a":tru}"#, r#"{"a":nul}"#, r#"{"a":1} "#, r#"{ "a":1}"#,
-        r#"{"a": 1}"#, r#"{"a":1}{}"#, r#"{"a":--1}"#, r#"{"a":[1,]}"#, r#"{"a":"x"#,
+        "{\"a\":\"\n\"}", r#"{"a":tru}"#, r#"{"a":nul}"#, r#"{"a":1} "#, "{\"a\":1}\n", " {}",
+        r#"{"a":1}{}"#, r#"{"a":1 2}"#, r#"{"a":t rue}"#, r#"{"a":- 1}"#, r#"{"a":--1}"#, r#"{"a":[1,]}"#, r#"{"a":"x"#,
     ] {
         no(&g, t);
     }
+    // At most 32 whitespace bytes in a gap.
+    ok(&g, &format!("{{{}\"a\":1}}", " ".repeat(32)));
+    no(&g, &format!("{{{}\"a\":1}}", " ".repeat(33)));
     // `\u` escapes of surrogates (a pair too: write the character).
     let u = "\\u";
+    ok(&g, &format!("{{\"a\":\"{u}00e9{u}ABCD\"}}"));
     no(&g, &format!("{{\"a\":\"{u}D83D{u}DE00\"}}"));
     no(&g, &format!("{{\"a\":\"{u}dfff\"}}"));
     ok(&g, &format!("{{\"a\":\"{u}D7FF{u}E000\"}}"));
