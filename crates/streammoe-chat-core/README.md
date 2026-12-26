@@ -14,6 +14,38 @@ kept its own copy.
 | `lookup` | Prompt-lookup drafting for speculative decoding (`Drafter`, `Guard`) |
 | `reuse` | Prefix reuse along a prompt: which slot and how much of it a prompt reuses, where a prefill checkpoints, which checkpoint to drop |
 | `cache` | `DiskCache`: prompt states on disk, longest saved prefix first, kept under a size limit |
+| `constrain` | Structured output: `parse_response_format` / `Grammar::from_schema` compile OpenAI's `response_format` (`json_object`, `json_schema`) into a byte-level pushdown recognizer; `Vocab` holds the tokenizer's tokens as raw bytes in a trie; `Constraint` masks the logits each step to the tokens that keep the answer valid JSON (end tokens only once it is complete) and follows the sampled token |
+
+## Structured output (`constrain`)
+
+```rust
+use std::sync::Arc;
+use streammoe_chat_core::constrain::{Constraint, Vocab, parse_response_format};
+
+// Once per tokenizer (~0.1 s for Nemotron-H's 131K tokens, ~0.23 s for Qwen's 248K).
+let vocab = Arc::new(Vocab::from_tokenizer(&tok.tok, &[tok.im_end, tok.eos]));
+// Per request: None for free text; an Err is a 400 (it says where in the schema).
+let g = parse_response_format(&body["response_format"])?.map(Arc::new);
+let mut c = g.map(|g| Constraint::new(g, vocab.clone()));
+// Per step, before sampling:
+if let Some(c) = &mut c { c.apply(&mut logits); }
+let t = sampler::sample(&mut logits, &params, &counts, &mut rng);
+if let Some(c) = &mut c { c.accept(t)?; if c.must_end() { /* the JSON is complete */ } }
+```
+
+The recognizer accepts JSON with at most 32 whitespace bytes between
+two tokens (the model writes `": "` and pretty-prints as it likes) and
+an object's properties in the schema's order; a mask over the
+vocabulary is one walk of the token trie, a refused byte skipping its
+whole subtree; inside an unbounded string only the tokens holding a
+`"` or `\` are walked (the rest are allowed as a precomputed set), and
+masks are cached by recognizer state. Token bytes are the raw bytes
+(byte-level BPE mapped back; a token holding part of a UTF-8 character
+is that part), and the recognizer checks UTF-8 inside strings, so the
+decoded text is exactly the JSON. The supported schema subset and the
+measured cost are in [docs/serve.md](../../docs/serve.md#structured-output);
+`cargo run --release -p streammoe-chat-core --example constrain_bench --
+MODEL_DIR [nh]` measures the mask on a model folder's tokenizer.
 
 ## No model feature
 
