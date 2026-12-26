@@ -99,7 +99,7 @@ impl Chat {
         let cur = self.draft.cur.as_ref().expect("set above");
         // The turn's head as `begin_inner` builds it.
         let mut head = String::new();
-        if cur.base == 0 && cur.pending.is_empty() && !system.is_empty() {
+        if cur.base == 0 && cur.pending.is_empty() && (!system.is_empty() || super::KIND.always_system()) {
             head += &format!("<|im_start|>system\n{system}<|im_end|>\n");
         }
         if cur.base > 0 {
