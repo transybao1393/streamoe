@@ -4710,6 +4710,60 @@ impl RsCtx<MetalBackend> {
         self.state_load_active(buf)
     }
 
+    /// [`Self::state_save`] streamed to `w` (a prompt-cache file):
+    /// the same bytes. Nemotron-H writes each buffer straight from the
+    /// GPU's shared storage, with no host copy of the state; the other
+    /// families save into a [`Self::state_size`] host buffer first
+    /// (count it against a cap). Returns the bytes written.
+    pub fn state_write(&mut self, w: &mut dyn std::io::Write) -> std::io::Result<u64> {
+        self.activate_slot(0);
+        #[cfg(feature = "model-nemotron-h-30b-a3b")]
+        return self.nh_state_write(w);
+        #[cfg(not(feature = "model-nemotron-h-30b-a3b"))]
+        {
+            let mut buf = vec![0u8; self.state_size()];
+            let n = self.state_save(&mut buf)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
+            w.write_all(&buf[..n])?;
+            Ok(n as u64)
+        }
+    }
+
+    /// [`Self::state_load`] from `r` (`len` bytes, as
+    /// [`Self::state_write`] wrote them). Nemotron-H reads each buffer
+    /// straight into the GPU's shared storage (no host copy); a read
+    /// that fails past the header leaves the sequence empty. The
+    /// checkpoints are dropped either way.
+    pub fn state_read(&mut self, r: &mut dyn std::io::Read, len: usize) -> std::io::Result<()> {
+        self.memory_clear();
+        #[cfg(feature = "model-nemotron-h-30b-a3b")]
+        {
+            let _ = len;
+            return self.nh_state_read(r);
+        }
+        #[cfg(not(feature = "model-nemotron-h-30b-a3b"))]
+        {
+            let mut buf = vec![0u8; len];
+            r.read_exact(&mut buf)?;
+            self.state_load(&buf).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))
+        }
+    }
+
+    /// Bytes one checkpoint buffer takes at `n_ctx`, where that is
+    /// known before open: Nemotron-H's (its Mamba state, any length)
+    /// and Qwen3.8-Flash-Next's (the whole state at `n_ctx`). `None`
+    /// for the other families (a full snapshot of their KV cache).
+    pub fn checkpoint_slot_size(n_ctx: usize) -> Option<usize> {
+        let _ = n_ctx;
+        #[cfg(feature = "model-nemotron-h-30b-a3b")]
+        let size = Some(model_layer::nemotron_h::engine::checkpoint_size());
+        #[cfg(feature = "model-qwen3-8-flash-next")]
+        let size = Some(model_layer::qwen3_8_flash_next::engine::state_size_at(n_ctx));
+        #[cfg(not(any(feature = "model-nemotron-h-30b-a3b", feature = "model-qwen3-8-flash-next")))]
+        let size = None;
+        size
+    }
+
     /// Admit request `req` into a free pool slot, with empty state
     /// (plan phase 4). Fails with [`RsError::PoolFull`] when every slot
     /// ([`OpenConfig::max_requests`]) is taken — nothing is allocated;

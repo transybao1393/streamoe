@@ -198,6 +198,62 @@ fn state_save_load_continues_on_goldens() {
     assert_eq!(run(&mut ctx), first, "state_load");
 }
 
+/// The prompt cache's path: `state_write` streams the same bytes as
+/// `state_save`; `state_read` into a second context (a server after a
+/// restart) continues bit for bit, drops the checkpoints, and a short
+/// or foreign file is refused (the sequence left empty, not wrong).
+#[test]
+fn state_write_read_streams_the_snapshot() {
+    let _serial = serial();
+    let Some(dir) = tiny_dir() else {
+        eprintln!("[nemotron_h_engine] STREAMMOE_NH_TINY unset: skipped");
+        return;
+    };
+    let gs = goldens(&dir);
+    let g = &gs[1];
+    let model = dir.join("streammoe");
+    let cfg = OpenConfig { n_ctx: 64, mem_cap: Some(2 * GIB), max_checkpoints: 1, ..OpenConfig::default() };
+    let mut ctx = open_cfg(&model, &cfg).expect("open");
+    let v = ctx.n_vocab();
+    let mut logits = vec![0.0f32; v];
+    let cut = 20;
+    ctx.eval_prompt(&g.ids[..cut], 0, 0, &mut logits).unwrap();
+    let mut snap = vec![0u8; ctx.state_size()];
+    let n = ctx.state_save(&mut snap).unwrap();
+    let mut file = Vec::new();
+    assert_eq!(ctx.state_write(&mut file).unwrap(), n as u64);
+    assert_eq!(file, snap[..n], "state_write bytes");
+    let tail: Vec<i32> = g.ids[cut..].iter().chain(&g.decode).copied().collect();
+    let run = |ctx: &mut Ctx| -> Vec<Vec<f32>> {
+        tail.iter()
+            .enumerate()
+            .map(|(i, &t)| {
+                let mut l = vec![0.0f32; v];
+                ctx.eval_token(t, cut + i, 0, &mut l).unwrap();
+                l
+            })
+            .collect()
+    };
+    let first = run(&mut ctx);
+    for (i, row) in first.iter().enumerate() {
+        assert!(rel_err(row, &g.rows[cut + i]) <= TOL, "row {}", cut + i);
+    }
+    drop(ctx);
+
+    let mut ctx = open_cfg(&model, &cfg).expect("reopen");
+    ctx.eval_prompt(&g.ids[..5], 0, 0, &mut logits).unwrap();
+    ctx.checkpoint_pos(5).unwrap();
+    // Short file: refused past the header, the sequence left empty.
+    assert!(ctx.state_read(&mut &file[..file.len() - 7], file.len() - 7).is_err());
+    assert_eq!(ctx.memory_seq_pos_max(0), -1);
+    assert_eq!(ctx.checkpoint_count(), 0);
+    // Foreign bytes: refused at the header.
+    assert!(ctx.state_read(&mut &[7u8; 64][..], 64).is_err());
+    ctx.state_read(&mut &file[..], file.len()).unwrap();
+    assert_eq!(ctx.memory_seq_pos_max(0), cut as i32 - 1);
+    assert_eq!(run(&mut ctx), first, "state_read");
+}
+
 /// The Mamba state cannot be cut at a middle position: `memory_seq_rm`
 /// refuses it (`false`) and leaves the sequence alone, while removing
 /// everything, or nothing past the end, succeeds. A position that does

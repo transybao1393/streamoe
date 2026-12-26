@@ -1047,6 +1047,68 @@ impl<B: NhExec> NhEngine<B> {
         Ok(())
     }
 
+    /// [`Self::state_save`] streamed to `w`: the same bytes, each part
+    /// written straight from its GPU buffer (shared storage), so no
+    /// host copy of the state is made. Returns the bytes written.
+    pub fn state_write(&self, b: &mut B, w: &mut dyn std::io::Write) -> std::io::Result<u64> {
+        let mut head = [0u8; HEADER];
+        head[0..4].copy_from_slice(&NH_STATE_MAGIC.to_le_bytes());
+        head[4..8].copy_from_slice(&NH_STATE_VERSION.to_le_bytes());
+        head[8..12].copy_from_slice(&(self.pos as u32).to_le_bytes());
+        head[12..16].copy_from_slice(&(self.layers.len() as u32).to_le_bytes());
+        w.write_all(&head)?;
+        let mut n = HEADER as u64;
+        for (id, len) in self.state_parts(self.pos, true) {
+            b.pool_mut().with_bytes_mut(id, |bytes| w.write_all(&bytes[..len]))
+                .map_err(|e| std::io::Error::other(format!("state buffer: {e}")))??;
+            n += len as u64;
+        }
+        Ok(n)
+    }
+
+    /// Restore a [`Self::state_save`] / [`Self::state_write`] snapshot
+    /// from `r`, each part read straight into its GPU buffer (no host
+    /// copy). The header is checked before anything changes; a read
+    /// that fails after it leaves the sequence reset to empty.
+    pub fn state_read(&mut self, b: &mut B, r: &mut dyn std::io::Read) -> std::io::Result<()> {
+        let bad = |e: SnapErr| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string());
+        let mut head = [0u8; HEADER];
+        r.read_exact(&mut head)?;
+        let u32_at = |o: usize| u32::from_le_bytes(head[o..o + 4].try_into().unwrap());
+        if u32_at(0) != NH_STATE_MAGIC {
+            return Err(bad(SnapErr::BadMagic { got: u32_at(0), want: NH_STATE_MAGIC }));
+        }
+        if u32_at(4) != NH_STATE_VERSION {
+            return Err(bad(SnapErr::BadVersion { got: u32_at(4), want: NH_STATE_VERSION }));
+        }
+        let (pos, n_layers) = (u32_at(8) as usize, u32_at(12));
+        if n_layers as usize != self.layers.len() {
+            return Err(bad(SnapErr::ShapeMismatch { field: "num_layers", got: n_layers, want: self.layers.len() as u32 }));
+        }
+        if pos > self.n_ctx {
+            return Err(bad(SnapErr::LenOverflow { layer: 0, len: pos as i32, max: self.n_ctx }));
+        }
+        let mut res = Ok(());
+        for (id, len) in self.state_parts(pos, true) {
+            res = b.pool_mut().with_bytes_mut(id, |bytes| r.read_exact(&mut bytes[..len]))
+                .map_err(|e| std::io::Error::other(format!("state buffer: {e}")))
+                .and_then(|x| x);
+            if res.is_err() {
+                break;
+            }
+        }
+        if let Err(e) = res {
+            // Some buffers hold the file's bytes, some the old state.
+            let _ = self.reset(b);
+            self.kv_written_from(0);
+            return Err(e);
+        }
+        self.rewind_pending = false;
+        self.kv_written_from(0);
+        self.pos = pos;
+        Ok(())
+    }
+
     // --- Checkpoints ---------------------------------------------------------
 
     /// Record that K / V rows from `from` on are rewritten (the first
