@@ -1,6 +1,6 @@
 [package]
 name          = "streammoe-chat-core"
-description   = "Chat-level code shared by streammoe's front ends: sampling, chat templates, stop strings, tokenizer, prompt-lookup drafting, prompt cache on disk, prefix-reuse planning, structured output (JSON schema)."
+description   = "Chat-level code shared by streammoe's front ends: sampling, chat templates, stop strings, tokenizer, prompt-lookup drafting, prompt cache on disk, prefix-reuse planning, structured output (JSON schema), and with `engine` the Session API: a conversation on a model in a few lines."
 version       = { workspace = true }
 edition       = { workspace = true }
 rust-version  = { workspace = true }
@@ -9,12 +9,33 @@ repository    = { workspace = true }
 authors       = { workspace = true }
 publish       = false
 
-# No model feature and no engine dependency: everything here works on
-# token ids, logits and byte streams, so the crate builds and tests on
-# its own (`cargo test -p streammoe-chat-core`) and a front end picks
-# the model through its own `streammoe` dependency. The model family's
-# chat format is a runtime value (`template::Kind`).
+# No model feature, and by default no engine dependency: everything
+# but `engine` / `session` works on token ids, logits and byte streams,
+# so the crate builds and tests on its own (`cargo test -p
+# streammoe-chat-core`) and a front end picks the model through its own
+# `streammoe` dependency. The model family's chat format is a runtime
+# value (`template::Kind`).
+[features]
+# `Session` and `EvalCtx for streammoe::Ctx`. Selects no model: the
+# program enabling it enables one `model-*` feature on its own
+# `streammoe` dependency (as tools/serve does), or one of the
+# forwarding features below.
+engine = ["dep:streammoe"]
+# For this crate's own example and tests: `engine` plus one model.
+a3b = ["engine", "streammoe/model-qwen3-6-35b-a3b"]
+a17b = ["engine", "streammoe/model-qwen3-5-a17b"]
+q38 = ["engine", "streammoe/model-qwen3-8-flash-next"]
+q4 = ["q38", "streammoe/model-qwen4-35b-a3b"]
+qnext = ["engine", "streammoe/model-qwen3-next-80b-a3b"]
+qcn = ["qnext", "streammoe/model-qwen3-coder-next"]
+nh = ["engine", "streammoe/model-nemotron-h-30b-a3b"]
+
+[[example]]
+name = "chat"
+required-features = ["engine"]
+
 [dependencies]
+streammoe  = { path = "../streammoe", optional = true }
 libc       = { workspace = true }
 # preserve_order: a schema's properties are generated in its order.
 serde_json = { workspace = true, features = ["preserve_order"] }

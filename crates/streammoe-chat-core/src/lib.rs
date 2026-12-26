@@ -14,11 +14,21 @@
 //! - [`cache`]: prompt states on disk.
 //! - [`constrain`]: structured output (JSON, JSON schema): per step, the
 //!   tokens that keep the answer valid.
+//! - [`sequence`]: one sequence on a context (`Sequence`): admit a
+//!   prompt (reuse, checkpoints, disk cache), prefill, checkpoint.
+//! - [`answer`]: the decode side of one request (`Answer`), fed one row
+//!   of logits at a time.
+//! - `session` (feature `engine`): `Session`, one conversation on a
+//!   model with `chat(&messages, &params, on_delta)`.
 //!
-//! The crate has no model feature and does not depend on the engine:
-//! it builds and tests on its own, and a front end chooses the model
-//! through its own `streammoe` dependency (and the template with
-//! [`template::Kind::for_build`]).
+//! Without the `engine` feature the crate does not depend on the
+//! engine: it builds and tests on its own, and a front end chooses the
+//! model through its own `streammoe` dependency (and the template with
+//! [`template::Kind::for_build`]). [`sequence::Sequence`] calls the
+//! engine through the [`sequence::EvalCtx`] trait, which the `engine`
+//! feature implements for `streammoe::Ctx`. That feature selects no
+//! model: the program that enables it also enables one `model-*`
+//! feature on its own `streammoe` dependency (Cargo merges the two).
 //!
 //! ```
 //! use std::collections::HashMap;
@@ -44,11 +54,17 @@
 
 #![warn(missing_docs)]
 
+pub mod answer;
 pub mod cache;
 pub mod constrain;
+#[cfg(feature = "engine")]
+pub mod engine;
 pub mod lookup;
 pub mod reuse;
 pub mod sampler;
+pub mod sequence;
+#[cfg(feature = "engine")]
+pub mod session;
 pub mod stop;
 pub mod template;
 pub mod tok;
