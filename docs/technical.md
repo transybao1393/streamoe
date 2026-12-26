@@ -721,6 +721,25 @@ Nemotron-H (`nemotron_h`, feature `model-nemotron-h-30b-a3b`, `--features nh` in
 
   Peak footprint 3.65 GiB of the 4 GiB cap (open 3.54). Before, the 32K prompt's first decode failed at 5 GiB with `peak footprint 5.05 GiB since open exceeds cap`: the end-of-prompt checkpoint copied the whole sequence state (0.42 GiB) once more on the host ([known issues](known-issues.md)).
 - **Where prefill time goes**: `STREAMMOE_GPU_TIMING` on the 1,058-token summary at 5 GiB. Before: 26.3 s = 15.7 s of expert reads + 10.6 s of GPU, 7.5 s of it in the routed experts, which read each expert's weights once per row; with `STREAMMOE_NH_STAGE_SPLIT=1` the Mamba-2 scan was 0.27 s and the conv 0.01 s, so a chunked scan would save 1%. Now multi-row expert buckets run as one `qmm_t` GEMM (2.5 s) and the chunk is 1024 tokens: 10.5 s = 7.3 s of reads + 3.3 s of GPU, 102 tok/s (51 at chunk 256, 73 at 512). The reads and the GPU still take turns. The 1024-token chunk's pass buffers (0.37 GiB, 0.09 at 256) shrink the hot tier: at 4 GiB, n_ctx 4096, decode reads 6–8% more per token and runs 2–3% slower than with `STREAMMOE_NH_CHUNK=256` (same build, same session); the three answers are identical either way and to the table above.
+- **Compact KV (`--kv f16|turbo4|turbo3`, 2026-12-26)**: the 6 attention layers' K / V can be stored as F16 or TurboQuant 4- / 3-bit, the formats of the Qwen path (`attn::kv_quant`, same kernels). Each pass appends its K / V rows to one f32 scratch shared by the attention layers, quantizes them into the layer's store, then dequantizes every row up to the pass's end back into the scratch for the unchanged SDPA. Bytes per token, K + V over the 6 layers, plus the scratch (2 KiB / token, once):
+
+  | Format | Cache / token | With scratch | 32K tokens | 128K tokens | 128K at 4 GiB: hot tier | Snapshot at 32K (K / V) |
+  | --- | --- | --- | --- | --- | --- | --- |
+  | F32 | 12 KiB | 12 KiB | 0.38 GiB | 1.50 GiB | 0.33 GiB | 0.38 GiB |
+  | F16 | 6 KiB | 8 KiB | 0.25 GiB | 1.00 GiB | 0.83 GiB | 0.19 GiB |
+  | Turbo4 | 1.6 KiB | 3.6 KiB | 0.11 GiB | 0.45 GiB | 1.38 GiB | 0.05 GiB |
+  | Turbo3 | 1.2 KiB | 3.2 KiB | 0.10 GiB | 0.40 GiB | 1.43 GiB | 0.04 GiB |
+
+  All four open at n_ctx 131,072 under a 4 GiB cap (open footprint 3.52–3.53 GiB; open only, no 128K prompt run yet). *Setup: as the long prompts above (n_ctx 33,000, cap 4 GiB, internal SSD, greedy, one run per format, a fresh server each), this branch; the last column is the three short prompts at n_ctx 4096, cap 4.*
+
+  | Format | Passphrase 8K / 32K | Prefill 8K / 32K | Decode at 8K / 32K (story, ~120 tokens) | Hot-tier hits at 32K | Short prompts vs F32 |
+  | --- | --- | --- | --- | --- | --- |
+  | F32 | found / found | 157 / 142 tok/s | 7.32 / 6.54 tok/s | 30% | (baseline: identical to the table above) |
+  | F16 | found / found | 158 / 144 tok/s | 7.48 / 6.57 tok/s | 32% | all three identical |
+  | Turbo4 | found / found | 155 / 141 tok/s | 7.22 / 7.09 tok/s | 34% | fact, code identical; summary reworded after 8 words, still accurate |
+  | Turbo3 | found / found | 159 / 143 tok/s | 7.94 / 6.97 tok/s | 34% | fact identical; `is_prime` correct but simpler (no even-number shortcut); summary reworded, still accurate |
+
+  The stories differ by format from F16 on (F16's 8K and 32K stories are word for word F32's). Decode is not slower with a compact format, though each decode token now dequantizes the whole prefix in every attention layer (at 32K, ~0.4 GB of GPU writes per token); decode is disk-bound, and the hot tier gains what the KV gives back (0.13–0.27 GiB at 33K, 0.5–1.1 GiB at 128K). Single runs on a shared host: the decode differences between formats at 32K are within run-to-run noise. On the tiny model, logits vs F32 over 365 rows: F16 worst 1.4e-4 relative (cosine 1.000000, every greedy pick the same), Turbo4 0.31 (cosine 0.963, 343 / 365 picks), Turbo3 0.40 (0.921, 328 / 365): random weights make attention unusually sensitive.
 - **Packed 3-bit, several requests at once and `--spec` are refused at open.** Not loaded: the MTP head.
 
 ## Roadmap

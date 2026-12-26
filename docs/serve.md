@@ -35,7 +35,7 @@ Names follow `llama-server` where the meaning is the same.
 | `--port N` | 8080 | |
 | `--api-key KEY` | none | require `Authorization: Bearer KEY` on every endpoint except `/`, `/health` |
 | `--alias NAME` (`-a`) | the model folder's name | the model id `/v1/models` and responses report; requests may name any model |
-| `--kv f32\|f16\|turbo4\|turbo3` | f32 | KV cache format, as in `tools/chat` |
+| `--kv f32\|f16\|turbo4\|turbo3` | f32 | KV cache format, as in `tools/chat` (Nemotron-H too: f16 / turbo4 leave 0.5 / 1.0 GiB more hot tier at `-c 131072`) |
 | `--prefetch N` | 6 (4 for q38, qnext, qcn) | experts read ahead per layer |
 | `--guess cross\|prev` | cross | how the prefetch guesses the next experts |
 | `--spec`, `--spec-min-match N` | off, 8 | prompt-lookup speculative decoding for greedy requests, `-np 1` only ([chat page notes](chat-page.md#speculative-decoding---spec)) |
