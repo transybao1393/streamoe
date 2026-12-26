@@ -119,6 +119,13 @@ expert_index_*.json
 # Expert index written by the README setup steps
 expert_index.json
 
+# tools/get_model.py and the per-shard converters: partial downloads,
+# the MLX download folder and resume markers (models go outside the repo)
+*.part
+mlx-4bit/
+.convert_state.json
+.get_model_done
+
 # Requantized expert copies (tools/requant_experts.py → root-3bit/) and
 # quality-harness outputs (tools/chat `quality`: --save-ref log-probs,
 # per-run result JSON)
