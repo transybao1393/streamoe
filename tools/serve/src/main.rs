@@ -814,7 +814,7 @@ fn main() {
         eprintln!("[serve] interval checkpoints: {interval}, every {stride} tokens");
     }
     let cache = o.cache_dir.as_ref().filter(|_| o.parallel == 1).and_then(|d| {
-        let id = model_identity(&ctx, &art, o.precision, o.kv);
+        let id = streammoe_chat_core::engine::cache_identity(&ctx, &art, o.precision, o.kv);
         match cache::DiskCache::open(d, (o.cache_gib * GIB) as u64, &id) {
             Ok(c) => {
                 eprintln!("[serve] cache: {} ({} prompts of this model, {:.2} GiB of {} GiB)", d.display(), c.len(),
@@ -836,17 +836,6 @@ fn main() {
     eprintln!("[serve] ready: http://{}:{}/v1 (model \"{alias}\")", o.host, o.port);
     drop(server);
     engine.run(rx);
-}
-
-/// What a prompt-cache file must match to be loaded: the variant, the
-/// expert precision, the KV format, the vocabulary and the weight
-/// file (its size and time).
-fn model_identity(ctx: &Ctx, art: &std::path::Path, precision: u32, kv: KvFormat) -> String {
-    let w = std::fs::metadata(art.join("model_weights.bin")).ok();
-    let mtime = w.as_ref().and_then(|m| m.modified().ok())
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
-    format!("{}|{precision}-bit|kv {kv:?}|vocab {}|weights {}:{mtime}|state v1", ctx.model_name(), ctx.n_vocab(),
-            w.map_or(0, |m| m.len()))
 }
 
 #[cfg(test)]

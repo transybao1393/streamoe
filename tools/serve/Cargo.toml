@@ -13,8 +13,10 @@ path = "src/main.rs"
 [dependencies]
 streammoe = { path = "../../crates/streammoe" }
 # Template, sampler, tokenizer, stop strings, prompt lookup, prompt
-# cache and prefix-reuse planning, shared with tools/chat.
-streammoe-chat-core = { path = "../../crates/streammoe-chat-core" }
+# cache and prefix-reuse planning, shared with tools/chat; with
+# `engine`, each slot's Sequence and each request's Answer (the model
+# is the feature chosen on `streammoe` here).
+streammoe-chat-core = { path = "../../crates/streammoe-chat-core", features = ["engine"] }
 serde_json = "1"
 libc = "0.2"
 
