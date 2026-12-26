@@ -193,11 +193,13 @@ Supported: chat and text completions, streaming, temperature, top-p,
 top-k, min-p, seed, stop strings, presence and frequency penalties,
 thinking on or off per request, JSON output that follows a schema
 (`response_format`, [structured output](docs/serve.md#structured-output)),
+tool calling (`tools`, `tool_choice`, `parallel_tool_calls`, streamed
+or not, in each model's own call format: [tool calling](docs/serve.md#tool-calling)),
 `/v1/models`, `/health`, `/tokenize`,
 `/slots` and Prometheus `/metrics`. A continued conversation reuses
 what the server already computed, so only the new message is
-processed. Not supported yet: JSON mode and grammars, tool calls,
-images and embeddings through the API.
+processed. Not supported yet: grammars other than JSON, tool calls on
+Qwen3-Next builds, images and embeddings through the API.
 
 ## Choose a memory cap
 
@@ -460,15 +462,17 @@ use streammoe_chat_core::session::{Params, Session, SessionConfig};
 use streammoe_chat_core::template::{Message, Role};
 
 let mut s = Session::open(model_dir, SessionConfig { cap_gib: Some(4.0), n_ctx: 8192, ..Default::default() })?;
-let mut messages = vec![Message { role: Role::User, content: "What is the capital of France?".into() }];
+let mut messages = vec![Message::new(Role::User, "What is the capital of France?")];
 let out = s.chat(&messages, &Params { temperature: 0.7, ..Default::default() }, |delta| print!("{delta}"))?;
 // out.text, out.reasoning, out.finish, out.prompt_tokens, out.cached_tokens, out.completion_tokens, timings
-messages.push(Message { role: Role::Assistant, content: out.text });
-messages.push(Message { role: Role::User, content: "And of Italy?".into() });
+messages.push(Message::new(Role::Assistant, out.text));
+messages.push(Message::new(Role::User, "And of Italy?"));
 s.chat(&messages, &Params::greedy(), |delta| print!("{delta}"))?; // prefills only the new turn
 ```
 
 `Params::format` takes a JSON-schema grammar for structured output;
+`Params::tools` (with `tool_choice`) lets the model call functions, which
+come back in `out.tool_calls`;
 `on_delta` returning `Flow::Stop` (or setting `Params::cancel`) ends an
 answer. `cargo run --release -p streammoe-chat-core --features nh
 --example chat -- ~/models/nemotron-h-30b-a3b --cap 4` is a terminal
