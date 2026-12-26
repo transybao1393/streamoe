@@ -48,6 +48,7 @@ use std::time::Instant;
 use streammoe::{Ctx, ExpertIoStats, ReqId, StageInput, StageOutput};
 
 use streammoe_chat_core::cache::DiskCache;
+use streammoe_chat_core::constrain::Constraint;
 use streammoe_chat_core::lookup::{Drafter, Guard, argmax};
 use streammoe_chat_core::reuse::{CACHE_MIN, Ckpts, DISK_MARGIN, Reuse, SlotView, choose_slot, prefix_point, split_points,
                                  victim};
@@ -75,6 +76,8 @@ pub struct Job {
     /// At most `n_ctx - prompt.len()`.
     pub max_tokens: usize,
     pub stop: Vec<String>,
+    /// `response_format`: the answer's grammar state (`None`: free text).
+    pub constraint: Option<Constraint>,
     pub events: mpsc::Sender<Event>,
     /// Set by the HTTP thread when its client goes away.
     pub cancel: Arc<AtomicBool>,
@@ -111,6 +114,7 @@ struct Active {
     t1: Instant,
     st_pre: ExpertIoStats,
     spec: Option<Drafter>,
+    constraint: Option<Constraint>,
 }
 
 pub struct Engine {
@@ -259,7 +263,7 @@ impl Engine {
 
     /// Put `job` on a slot and prefill what the slot does not hold.
     /// `None` if it ended there (its client was told why).
-    fn admit(&mut self, job: Job) -> Option<Active> {
+    fn admit(&mut self, mut job: Job) -> Option<Active> {
         let (k, reuse) = choose_slot(&self.view(), &job.prompt).expect("an idle slot");
         let mut logits = vec![0f32; self.vocab];
         let mut disk_ms = None;
@@ -337,14 +341,19 @@ impl Engine {
         };
         eprintln!("[serve] slot {k}: prompt {n} tok, {n_cached} reused ({how}), {} prefilled in {prefill_ms:.0} ms",
                   n - n_cached);
+        // A constrained answer is not drafted: a draft is checked
+        // against the plain argmax, not the masked one.
+        let constraint = job.constraint.take();
         let spec = match self.spec {
-            Some(g) if job.params.is_plain_greedy() && self.slots.len() == 1 => Some(Drafter::new(3, Some(g))),
+            Some(g) if job.params.is_plain_greedy() && self.slots.len() == 1 && constraint.is_none() => {
+                Some(Drafter::new(3, Some(g)))
+            }
             _ => None,
         };
         let rng = job.params.seed.map_or_else(Rng::from_time, Rng::seeded);
         Some(Active {
             k, job, logits, generated: Vec::new(), counts: HashMap::new(), sent: 0, rng, finish: None, cut: false,
-            n_cached, prefill_ms, t1: Instant::now(), st_pre, spec,
+            n_cached, prefill_ms, t1: Instant::now(), st_pre, spec, constraint,
         })
     }
 
@@ -412,10 +421,21 @@ impl Engine {
             a.finish = Some("length");
             return None;
         }
+        if let Some(c) = &mut a.constraint {
+            c.apply(&mut a.logits);
+        }
         let tok = sampler::sample(&mut a.logits, &a.job.params, &a.counts, &mut a.rng);
         if tok == self.tok.im_end || tok == self.tok.eos {
             a.finish = Some("stop");
             return None;
+        }
+        if let Some(c) = &mut a.constraint {
+            if let Err(e) = c.accept(tok) {
+                // Cannot happen: the mask allowed it.
+                eprintln!("[serve] slot {}: {e}; answer ended", a.k);
+                a.finish = Some("stop");
+                return None;
+            }
         }
         a.generated.push(tok);
         *a.counts.entry(tok).or_insert(0) += 1;
@@ -436,6 +456,12 @@ impl Engine {
                     let piece = text[a.sent..end].to_string();
                     a.sent = end;
                     self.send(a, Event::Text(piece));
+                }
+                // The value is complete: end now, without evaluating
+                // the token only an end token could follow.
+                if a.constraint.as_ref().is_some_and(Constraint::must_end) {
+                    a.finish = Some("stop");
+                    return None;
                 }
                 Some(tok)
             }
@@ -475,6 +501,7 @@ impl Engine {
             slot: a.k,
             disk_mib_per_token: (dec > 0).then(|| disk as f64 / dec as f64 / (1u64 << 20) as f64),
             hot_hit_rate: hot,
+            constrain: a.constraint.as_ref().map(Constraint::stats),
         };
         let s = &mut self.slots[a.k];
         s.busy = false;
@@ -482,7 +509,11 @@ impl Engine {
         s.used = self.tick;
         s.last = Some(t.clone());
         let tok_s = t.predicted_n as f64 / (t.predicted_ms / 1e3).max(1e-9);
-        let spec = a.spec.as_ref().map_or(String::new(), |d| format!(", spec {} of {} drafts kept", d.accepted, d.drafted));
+        let mut spec = a.spec.as_ref().map_or(String::new(), |d| format!(", spec {} of {} drafts kept", d.accepted, d.drafted));
+        if let Some(c) = &t.constrain {
+            spec += &format!(", response_format mask {:.2} ms/token (max {:.2}, {} of {} walked)",
+                             c.total_ms / c.steps.max(1) as f64, c.max_ms, c.walks, c.steps);
+        }
         eprintln!("[serve] slot {}: {finish}, {} tok at {tok_s:.2} tok/s, disk {} MiB/tok, hot hits {}{spec}",
                   a.k, t.predicted_n, t.disk_mib_per_token.map_or("-".into(), |d| format!("{d:.0}")),
                   t.hot_hit_rate.map_or("-".into(), |h| format!("{:.0}%", h * 100.0)));

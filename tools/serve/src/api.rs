@@ -1,7 +1,10 @@
 //! The OpenAI wire format: request parsing and validation, response
 //! and stream-chunk objects, and errors.
 
+use std::sync::Arc;
+
 use serde_json::{Value, json};
+use streammoe_chat_core::constrain::{self, Grammar};
 
 use crate::sampler::Params;
 use crate::template::{Message, Role};
@@ -81,6 +84,9 @@ pub struct Gen {
     pub max_tokens: Option<usize>,
     pub params: Params,
     pub stop: Vec<String>,
+    /// `response_format` `json_object` / `json_schema`: the grammar the
+    /// answer follows (`None`: free text).
+    pub format: Option<Arc<Grammar>>,
 }
 
 /// Server-side defaults for fields a request leaves out.
@@ -140,10 +146,9 @@ fn common(v: &Value, d: &Defaults, prompt: Prompt) -> Result<Gen, ApiError> {
     if v.get("best_of").is_some_and(|b| b.as_i64() != Some(1) && !b.is_null()) {
         return Err(ApiError::bad("best_of", "only best_of = 1 is supported"));
     }
-    match v["response_format"]["type"].as_str() {
-        None | Some("text") => {}
-        Some(t) => return Err(ApiError::bad("response_format", format!("response_format {t} is not supported yet"))),
-    }
+    let format = constrain::parse_response_format(&v["response_format"])
+        .map_err(|e| ApiError::bad("response_format", format!("response_format: {e}")))?
+        .map(Arc::new);
     let mut p = d.params.clone();
     if let Some(x) = num(v, "temperature", 0.0, 2.0)? {
         p.temperature = x as f32;
@@ -209,7 +214,7 @@ fn common(v: &Value, d: &Defaults, prompt: Prompt) -> Result<Gen, ApiError> {
     }
     let stream = flag(v, "stream")?.unwrap_or(false);
     let include_usage = stream && v["stream_options"]["include_usage"].as_bool() == Some(true);
-    Ok(Gen { prompt, stream, include_usage, max_tokens, params: p, stop })
+    Ok(Gen { prompt, stream, include_usage, max_tokens, params: p, stop, format })
 }
 
 /// A message's text: a string, null (an assistant message with only
@@ -266,7 +271,15 @@ pub fn parse_chat(v: &Value, d: &Defaults) -> Result<Gen, ApiError> {
     if let Some(t) = v["chat_template_kwargs"]["enable_thinking"].as_bool() {
         think = t;
     }
-    common(v, d, Prompt::Chat { messages, think })
+    let mut g = common(v, d, Prompt::Chat { messages, think })?;
+    // A constrained answer is the JSON alone: no think block before it.
+    if g.format.is_some() {
+        g.prompt = match g.prompt {
+            Prompt::Chat { messages, .. } => Prompt::Chat { messages, think: false },
+            p => p,
+        };
+    }
+    Ok(g)
 }
 
 /// `POST /v1/completions`: a string, a one-string array, or token ids.
@@ -310,6 +323,8 @@ pub struct Timings {
     /// shared with the others).
     pub disk_mib_per_token: Option<f64>,
     pub hot_hit_rate: Option<f64>,
+    /// `response_format`: the masks' cost.
+    pub constrain: Option<constrain::Stats>,
 }
 
 impl Timings {
@@ -327,6 +342,12 @@ impl Timings {
             "slot": self.slot,
             "disk_mib_per_token": self.disk_mib_per_token,
             "hot_hit_rate": self.hot_hit_rate,
+            "constrain": self.constrain.map(|c| json!({
+                "steps": c.steps,
+                "walks": c.walks,
+                "mask_ms_per_token": c.total_ms / c.steps.max(1) as f64,
+                "mask_ms_max": c.max_ms,
+            })),
         })
     }
 }
@@ -476,7 +497,7 @@ mod tests {
         assert_eq!(bad(json!({"messages": user, "max_tokens": 0})).param, Some("max_tokens"));
         assert_eq!(bad(json!({"messages": user, "stop": [1]})).param, Some("stop"));
         assert_eq!(bad(json!({"messages": user, "tools": [{"type": "function"}]})).param, Some("tools"));
-        assert_eq!(bad(json!({"messages": user, "response_format": {"type": "json_object"}})).param,
+        assert_eq!(bad(json!({"messages": user, "response_format": {"type": "grammar"}})).param,
                    Some("response_format"));
         assert_eq!(bad(json!({"messages": [{"role": "tool", "content": "x"}]})).param, Some("messages"));
         let img = json!([{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "x"}}]}]);
@@ -488,6 +509,66 @@ mod tests {
         let ok = json!({"messages": [{"role": "user", "content": "Hi"}, {"role": "assistant", "content": null}],
                         "tools": [{"type": "function"}], "tool_choice": "none"});
         assert!(parse_chat(&ok, &d()).is_ok());
+    }
+
+    #[test]
+    fn response_format_requests() {
+        let user = json!([{"role": "user", "content": "Hi"}]);
+        // text and no response_format: free text, the same request as before.
+        for rf in [Value::Null, json!({"type": "text"})] {
+            let mut v = json!({"messages": user});
+            if !rf.is_null() {
+                v["response_format"] = rf;
+            }
+            assert_eq!(parse_chat(&v, &d()).unwrap().format, None);
+        }
+        // json_object: any object, and thinking is off for it.
+        let v = json!({"messages": user, "response_format": {"type": "json_object"},
+                       "chat_template_kwargs": {"enable_thinking": true}});
+        let g = parse_chat(&v, &d()).unwrap();
+        let f = g.format.expect("a grammar");
+        assert!(f.matches(br#"{"a":[1]}"#) && !f.matches(b"[1]"));
+        assert!(matches!(g.prompt, Prompt::Chat { think: false, .. }));
+        let think = Defaults { think: true, ..d() };
+        assert!(matches!(parse_chat(&v, &think).unwrap().prompt, Prompt::Chat { think: false, .. }));
+        // json_schema, strict, on both endpoints.
+        let rf = json!({"type": "json_schema", "json_schema": {"name": "city", "strict": true, "schema": {
+            "type": "object", "properties": {"city": {"type": "string"}, "pop": {"type": "integer"}},
+            "required": ["city", "pop"], "additionalProperties": false}}});
+        let f = parse_chat(&json!({"messages": user, "response_format": rf}), &d()).unwrap().format.unwrap();
+        assert!(f.matches(br#"{"city":"Oslo","pop":709000}"#) && !f.matches(br#"{"pop":1,"city":"Oslo"}"#));
+        let c = parse_completion(&json!({"prompt": "x", "response_format": rf}), &d()).unwrap();
+        assert!(c.format.is_some());
+        // 400s: an unsupported keyword under strict, a bad type, a
+        // missing schema; the message says where.
+        let bad = |rf: Value| parse_chat(&json!({"messages": user, "response_format": rf}), &d()).unwrap_err();
+        let e = bad(json!({"type": "json_schema", "json_schema": {"name": "x", "strict": true, "schema": {
+            "type": "object", "properties": {"email": {"type": "string", "format": "email"}}}}}));
+        assert_eq!((e.status, e.param), (400, Some("response_format")));
+        assert!(e.message.contains("/json_schema/schema/properties/email/format") && e.message.contains("not supported"),
+                "{}", e.message);
+        for rf in [json!({"type": "grammar"}), json!({"type": "json_schema"}), json!("json"),
+                   json!({"type": "json_schema", "json_schema": {"name": "x", "schema": {"type": "wat"}}}),
+                   json!({"type": "json_schema", "json_schema": {"name": "x", "schema": {"type": "string", "minLength": 5,
+                          "maxLength": 1}}})] {
+            assert_eq!(bad(rf.clone()).param, Some("response_format"), "{rf}");
+        }
+        // Not strict: the unsupported keyword is ignored.
+        let lax = json!({"type": "json_schema", "json_schema": {"name": "x", "schema": {
+            "type": "string", "pattern": "^a"}}});
+        assert!(parse_chat(&json!({"messages": user, "response_format": lax}), &d()).unwrap().format.is_some());
+        let e = parse_completion(&json!({"prompt": "x", "response_format": {"type": "json_object", "schema": 5}}), &d());
+        assert_eq!(e.unwrap_err().param, Some("response_format"));
+    }
+
+    #[test]
+    fn constrain_timings() {
+        let t = Timings { constrain: Some(constrain::Stats { steps: 4, walks: 2, total_ms: 2.0, max_ms: 1.5 }),
+                          ..Timings::default() };
+        let j = t.to_json();
+        assert_eq!(j["constrain"]["mask_ms_per_token"], 0.5);
+        assert_eq!(j["constrain"]["walks"], 2);
+        assert!(Timings::default().to_json()["constrain"].is_null());
     }
 
     #[test]
