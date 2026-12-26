@@ -757,7 +757,7 @@ Nemotron-H (`nemotron_h`, feature `model-nemotron-h-30b-a3b`, `--features nh` in
   | Turbo4 | 1.6 KiB | 3.6 KiB | 0.11 GiB | 0.45 GiB | 1.38 GiB | 0.05 GiB |
   | Turbo3 | 1.2 KiB | 3.2 KiB | 0.10 GiB | 0.40 GiB | 1.43 GiB | 0.04 GiB |
 
-  All four open at n_ctx 131,072 under a 4 GiB cap (open footprint 3.52–3.53 GiB; open only, no 128K prompt run yet). *Setup: as the long prompts above (n_ctx 33,000, cap 4 GiB, internal SSD, greedy, one run per format, a fresh server each), this branch; the last column is the three short prompts at n_ctx 4096, cap 4.*
+  All four open at n_ctx 131,072 under a 4 GiB cap (open footprint 3.52–3.53 GiB; 128K prompts in F32, F16 and Turbo4 are in the 128K bullet below). *Setup: as the long prompts above (n_ctx 33,000, cap 4 GiB, internal SSD, greedy, one run per format, a fresh server each), this branch; the last column is the three short prompts at n_ctx 4096, cap 4.*
 
   | Format | Passphrase 8K / 32K | Prefill 8K / 32K | Decode at 8K / 32K (story, ~120 tokens) | Hot-tier hits at 32K | Short prompts vs F32 |
   | --- | --- | --- | --- | --- | --- |
@@ -825,6 +825,12 @@ Nemotron-H (`nemotron_h`, feature `model-nemotron-h-30b-a3b`, `--features nh` in
   cross-layer guess (+34% decode) and packed 3-bit experts (+23%,
   KL 0.025) landed; next are images and MTP speculative decoding
   ([notes](design-notes.md#qwen38-flash-next)).
+- **Nemotron-H long contexts**: attention is now the limit (76% of a
+  128K prefill, 81% of a decode token at 128K). Next: a split-K
+  decode attention kernel (estimated 4.6 → 6–7 tok/s at 128K), then a
+  prefill kernel with larger query tiles and the 16 query heads of a
+  KV head in one threadgroup (128K prefill ~20 → ~10 min), then
+  the external-SSD runs and a sharper read-ahead guess.
 - **Router policy and per-expert precision**: per expert, 4-bit, 3-bit
   or skip, chosen at run time.
 - **Fewer, longer GPU bursts**: more than half of each token is GPU

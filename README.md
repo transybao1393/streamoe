@@ -230,13 +230,25 @@ streammoe-serve --model ~/models/nemotron-h-30b-a3b --cap-gib 4 -c 33000
   does not fit, the server refuses to start.
 - **Nemotron-3-Nano suits long prompts best.** Only 6 of its 52 layers
   are attention layers, so the context costs 12 KiB per token (0.4 GiB
-  at 32K); the Mamba-2 layers keep a fixed 48 MiB state.
+  at 32K, 1.5 GiB at 128K); the Mamba-2 layers keep a fixed 48 MiB
+  state. `--kv f16` halves the context's memory with the same answers,
+  `--kv turbo4` cuts it to about a third; either leaves more experts
+  in RAM. A 128K context fits a 4 GiB cap in every format.
 - **Only the first read of a long prompt is slow.** The server keeps
   what it already read ([prompt cache](docs/serve.md#prompt-cache)):
   a new question about the same document, or the next turn of a chat,
   reads only the new text. Put the long part first and the changing
-  question at the end. With Nemotron, a change more than about 300
-  tokens before the end reads the prompt again from the start.
+  question at the end. With Nemotron the server also saves a
+  checkpoint every 4,096 tokens, so an edit in the middle of a
+  document reads again only from the checkpoint before it.
+- **Keep long prompts across restarts** with `--cache-dir DIR`: the
+  server saves a long prompt's state to disk (about 420 MiB at 32K)
+  and loads it again in a fraction of a second
+  ([prompt cache on disk](docs/serve.md#prompt-cache-on-disk)).
+- **Very long contexts slow down.** At 128K, attention takes three
+  quarters of the prompt read and most of each answer token; faster
+  attention kernels are the next step
+  ([details](docs/technical.md#running-nemotron-3-nano-30b-a3b-in-46-gib)).
 
 NVIDIA-Nemotron-3-Nano-30B-A3B, a document with a passphrase hidden
 in the middle:
@@ -245,10 +257,12 @@ in the middle:
 | --- | --- | --- | --- | --- |
 | 8K tokens | 27 s (296 tok/s) | yes | 7.4 tok/s | 4.5 s |
 | 32K tokens | 2 min 10 s (246 tok/s) | yes | 6.3 tok/s | 4.7 s |
+| 128K tokens | 20 min 34 s (104 tok/s) | yes | 4.6 tok/s | 7.1 s |
 
 *Setup: M3 Pro 18 GB with other apps open, model on the internal SSD,
 `streammoe-serve` with one slot, `--cap-gib 4`, `-c 33000`, greedy,
-one run, 2026-12-26. Answer speed is the 117–118-token answer to the new
+one run, 2026-12-26; the 128K row with `-c 131500` and `--kv f16`
+(found at 10%, 50% and 90% depth). Answer speed is the 117–118-token answer to the new
 question; more runs and the setup in
 [Technical details](docs/technical.md#running-nemotron-3-nano-30b-a3b-in-46-gib).*
 
@@ -375,7 +389,7 @@ After converting, the `*.safetensors` shards in `mlx-4bit/` can be deleted; keep
 <details>
 <summary><b>NVIDIA-Nemotron-3-Nano-30B-A3B</b> (experimental): download and convert</summary>
 
-NVIDIA's hybrid model (`nemotron_h`): 23 Mamba-2 layers, 23 MoE layers (128 experts, 6 per token) and 6 attention layers. It has its own engine (`--features nh`) and converter; the same build should open Nemotron-Cascade and Nemotron 3.5 Lightning-30B-A3B, which share the layout, but only Nemotron-3-Nano has been set up. The engine matches the MLX reference on a tiny random-weight model of the same design. The real model decodes 8.5–9.2 tok/s in a 4 GiB cap and 8.9–10.8 in 6 GiB from the internal SSD, with correct answers, and prefills 8K–32K-token prompts at 246–296 tok/s in 4 GiB; `streammoe-serve` reuses a long prompt whose last few hundred tokens change ([details](docs/technical.md#running-nemotron-3-nano-30b-a3b-in-46-gib)).
+NVIDIA's hybrid model (`nemotron_h`): 23 Mamba-2 layers, 23 MoE layers (128 experts, 6 per token) and 6 attention layers. It has its own engine (`--features nh`) and converter; the same build should open Nemotron-Cascade and Nemotron 3.5 Lightning-30B-A3B, which share the layout, but only Nemotron-3-Nano has been set up. The engine matches the MLX reference on a tiny random-weight model of the same design and on the real model (layer by layer, 1,093 rows: the same top token on every row, cosine ≥ 0.99993; [how](tools/model_layer/nemotron_h/README.md#compare-the-real-model-with-mlx)). The real model decodes 8.5–9.2 tok/s in a 4 GiB cap and 8.9–10.8 in 6 GiB from the internal SSD, with correct answers, and prefills 8K–32K-token prompts at 246–296 tok/s in 4 GiB and opens a 128K context in 4 GiB; `streammoe-serve` reuses a long prompt whose last few hundred tokens change ([details](docs/technical.md#running-nemotron-3-nano-30b-a3b-in-46-gib)).
 
 ```bash
 M=~/models/nemotron-h-30b-a3b
