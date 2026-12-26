@@ -1,6 +1,6 @@
 [package]
 name          = "streammoe-chat-core"
-description   = "Chat-level code shared by streammoe's front ends: sampling, chat templates, stop strings, tokenizer, prompt-lookup drafting, prompt cache on disk, prefix-reuse planning."
+description   = "Chat-level code shared by streammoe's front ends: sampling, chat templates, stop strings, tokenizer, prompt-lookup drafting, prompt cache on disk, prefix-reuse planning, structured output (JSON schema)."
 version       = { workspace = true }
 edition       = { workspace = true }
 rust-version  = { workspace = true }
@@ -16,4 +16,6 @@ publish       = false
 # chat format is a runtime value (`template::Kind`).
 [dependencies]
 libc       = { workspace = true }
+# preserve_order: a schema's properties are generated in its order.
+serde_json = { workspace = true, features = ["preserve_order"] }
 tokenizers = { version = "0.21", default-features = false, features = ["fancy-regex"] }

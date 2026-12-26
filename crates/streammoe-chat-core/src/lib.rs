@@ -12,6 +12,8 @@
 //! - [`lookup`]: prompt-lookup drafting for speculative decoding.
 //! - [`reuse`]: prefix reuse along a prompt (slot choice, checkpoints).
 //! - [`cache`]: prompt states on disk.
+//! - [`constrain`]: structured output (JSON, JSON schema): per step, the
+//!   tokens that keep the answer valid.
 //!
 //! The crate has no model feature and does not depend on the engine:
 //! it builds and tests on its own, and a front end chooses the model
@@ -43,6 +45,7 @@
 #![warn(missing_docs)]
 
 pub mod cache;
+pub mod constrain;
 pub mod lookup;
 pub mod reuse;
 pub mod sampler;

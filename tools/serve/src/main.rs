@@ -28,13 +28,13 @@ mod http;
 mod mem;
 mod status;
 
-use streammoe_chat_core::{cache, lookup, reuse, sampler, stop, template, tok};
+use streammoe_chat_core::{cache, constrain, lookup, reuse, sampler, stop, template, tok};
 
 use std::io::{BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -261,6 +261,9 @@ struct Server {
     created: u64,
     ids: AtomicUsize,
     connections: AtomicUsize,
+    /// The vocabulary as byte strings, for `response_format`; built on
+    /// the first request that needs it.
+    vocab: OnceLock<Arc<constrain::Vocab>>,
 }
 
 fn now_secs() -> u64 {
@@ -270,6 +273,16 @@ fn now_secs() -> u64 {
 impl Server {
     fn ready(&self) -> bool {
         self.status.lock().unwrap().ready
+    }
+
+    fn vocab(&self) -> Arc<constrain::Vocab> {
+        self.vocab.get_or_init(|| {
+            let t = Instant::now();
+            let v = constrain::Vocab::from_tokenizer(&self.tok.tok, &[self.tok.im_end, self.tok.eos]);
+            eprintln!("[serve] response_format: vocabulary of {} tokens as a {}-node trie in {:.0} ms", v.len(),
+                      v.nodes(), t.elapsed().as_secs_f64() * 1e3);
+            Arc::new(v)
+        }).clone()
     }
 
     /// A response id: `prefix`-<24 hex digits>.
@@ -424,7 +437,9 @@ impl Server {
         let max_tokens = g.max_tokens.map_or(room, |m| m.min(room));
         let (tx, rx) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
-        let job = Job { prompt, params: g.params, max_tokens, stop: g.stop, events: tx, cancel: cancel.clone() };
+        let constraint = g.format.map(|f| constrain::Constraint::new(f, self.vocab()));
+        let job = Job { prompt, params: g.params, max_tokens, stop: g.stop, constraint, events: tx,
+                        cancel: cancel.clone() };
         if self.jobs.lock().unwrap().send(job).is_err() {
             return fail(s, ApiError::new(503, "unavailable_error", "the engine stopped"));
         }
@@ -637,6 +652,7 @@ fn main() {
         created: now_secs(),
         ids: AtomicUsize::new(0),
         connections: AtomicUsize::new(0),
+        vocab: OnceLock::new(),
     });
     {
         let server = server.clone();

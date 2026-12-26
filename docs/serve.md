@@ -95,6 +95,10 @@ Request fields:
   thinking on or off for this request. With thinking on, the answer's
   think block comes back as `reasoning_content` (in the message, or in
   stream deltas) and `content` holds the rest.
+- `response_format`: `{"type": "text"}` (the default),
+  `{"type": "json_object"}` or `{"type": "json_schema", ...}`: see
+  [Structured output](#structured-output). `/v1/completions` takes it
+  too.
 
 The response is OpenAI's: `id`, `object` (`chat.completion` or
 `chat.completion.chunk`), `created`, `model`, `choices[0]` with
@@ -260,6 +264,145 @@ counts as a use), and files of other models in the directory count
 toward it too. Files are written under a `.tmp` name and renamed, so
 a crash leaves no partial file.
 
+## Structured output
+
+`response_format` constrains the answer to JSON, as in OpenAI's API:
+
+- `{"type": "json_object"}`: any JSON object.
+- `{"type": "json_schema", "json_schema": {"name": "…", "schema": {…},
+  "strict": true}}`: a value that validates against the schema. With
+  `strict: true` a keyword outside the [supported
+  subset](#supported-schema-subset) is a 400 that names it and where it
+  is; without it such keywords are ignored (the answer then validates
+  against the schema without them). Annotations (`title`,
+  `description`, `default`, `examples`, `$comment`, …) are always fine.
+- llama.cpp's `{"type": "json_object", "schema": {…}}` is that schema,
+  not strict.
+
+At every step the server masks the logits: a token whose bytes would
+make the text invalid gets −∞, and the end of the answer is allowed
+only once the value is complete; sampling (penalties, `logit_bias`,
+temperature, top-k / top-p / min-p, the seed) then runs as usual over
+the allowed tokens, so greedy stays deterministic. When the value is
+complete the answer ends at once (`finish_reason` `stop`) without
+another decode step. An answer cut by `max_tokens` (`finish_reason`
+`length`) or by a `stop` string is incomplete JSON, as in OpenAI's API.
+
+```bash
+curl http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' -d '{
+  "messages": [{"role": "user", "content": "Describe three fruits and their colors as a JSON object."}],
+  "response_format": {"type": "json_object"}, "max_tokens": 200, "temperature": 0}'
+
+curl http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' -d '{
+  "messages": [{"role": "user", "content": "Extract the person: Maria Chen, 34, a senior data engineer at Northwind in Seattle since 2021, codes in Python, SQL and Rust."}],
+  "max_tokens": 300, "temperature": 0,
+  "response_format": {"type": "json_schema", "json_schema": {"name": "person", "strict": true, "schema": {
+    "type": "object",
+    "properties": {
+      "name": {"type": "string"},
+      "age": {"type": "integer"},
+      "employer": {"type": "object", "properties": {"company": {"type": "string"}, "city": {"type": "string"}},
+                   "required": ["company", "city"], "additionalProperties": false},
+      "seniority": {"enum": ["junior", "mid", "senior", "principal"]},
+      "languages": {"type": "array", "items": {"type": "string"}, "maxItems": 5}
+    },
+    "required": ["name", "age", "employer", "seniority", "languages"],
+    "additionalProperties": false}}}}'
+```
+
+With the `openai` package, `client.chat.completions.create(...,
+response_format={"type": "json_schema", "json_schema": {...}})`, and
+`client.beta.chat.completions.parse(..., response_format=MyModel)`
+(Pydantic: its `$defs` / `$ref` are supported) work unchanged.
+
+### Supported schema subset
+
+| Keyword | |
+| --- | --- |
+| `type` | `object`, `array`, `string`, `number`, `integer`, `boolean`, `null`, or an array of them (`["string", "null"]`) |
+| `properties`, `required` | the listed properties only, **in the schema's order**; optional ones may be left out; a `required` name must be listed |
+| `additionalProperties` | `false` (or anything, with `properties`: extra keys are never written); an object without `properties` takes any keys, with values of the `additionalProperties` schema (`false`: only `{}`) |
+| `items`, `minItems`, `maxItems` | one schema for every item (no tuple form) |
+| `minLength`, `maxLength` | in code points |
+| `enum`, `const` | any JSON values, written exactly as serialized compactly (`["a",1]`) |
+| `anyOf` | alternatives, also nested and overlapping (several are followed until the text decides) |
+| `allOf` | with one schema only |
+| `$ref`, `$defs`, `definitions` | local references (`#/$defs/X`, any JSON pointer, `#`), recursion included |
+
+Refused under `strict`: `pattern`, `format`, `minimum` / `maximum`,
+`multipleOf`, `oneOf`, `not`, `if` / `then`, `prefixItems`,
+`uniqueItems`, `patternProperties`, `propertyNames`,
+`min/maxProperties`, `dependentRequired`, remote `$ref`. Also a 400: a
+schema no finite value satisfies (`minLength` above `maxLength`, an
+empty `enum`, a required property that needs itself forever) and a
+`$ref` / `anyOf` loop with no value in between.
+
+Whitespace is the model's: up to 32 bytes (space, tab, newline, CR)
+between two JSON tokens, so it writes `{"name": "Maria"}` or
+pretty-prints as it was trained to; none before the value, after it,
+or between a key and its colon. (A compact-only first version made
+Nemotron-H write `{"name":", Maria Chen"` and empty keys: the tokens
+it wanted, `": "` and newlines, were refused.) Numbers have at most 16 integer
+digits, 16 fraction digits and a 2-digit exponent (every one fits an
+f64), and an integer is never `-0`. Strings are valid UTF-8 (a token
+that holds part of a character is allowed where the character may
+continue), escapes are JSON's, and `\u` escapes of surrogates are
+refused (a character outside the BMP is written as itself). Nesting
+is limited to 128 levels.
+
+### Thinking and drafts
+
+A request with `response_format` (`json_object` or `json_schema`)
+runs with thinking off, whatever `enable_thinking` or `--think` say:
+the template opens the answer with the empty think block and the
+constraint starts at the answer's first token. Constraining the text
+after a think block would also work but costs the whole reasoning
+before the JSON; ask without `response_format` for that.
+
+`--spec` (prompt-lookup drafting) is off for constrained requests: a
+draft is checked against the plain argmax, not the masked one.
+Unconstrained requests run the same code path as before, with no mask.
+
+### Cost
+
+The mask runs on the CPU between decode steps. Its vocabulary (every
+token's raw bytes in a trie) is built on the first constrained request:
+131,072 tokens / 266,358 nodes in 0.11 s for Nemotron-H, 248,077 /
+591,650 in 0.23 s for Qwen3.6. A step walks the trie with the
+recognizer, skipping a refused byte's whole subtree; inside a string
+without length bounds the tokens free of `"` and `\` are a precomputed
+set and only the rest is walked; masks are cached by recognizer state.
+Measured on the tokenizers alone (`cargo run --release -p
+streammoe-chat-core --example constrain_bench -- MODEL_DIR [nh]`,
+random walks): 0.05–0.3 ms per walked step (p99 0.26 ms Nemotron-H,
+0.33 ms Qwen), 0.05 ms from the cache; a string with `minLength` /
+`maxLength` counts its characters and takes the slow walk, up to
+~6.6 ms (Nemotron-H) per step.
+
+On the model (NVIDIA-Nemotron-3-Nano-30B-A3B, `nh`):
+
+Setup: M3 Pro 18 GB, other apps open, internal SSD, `--cap-gib 4 -c
+4096`, one slot, default flags, 2026-12-26, same server for every row.
+
+| Request | Sampling | Tokens | Decode tok/s | Mask ms/token (max) | Valid |
+| --- | --- | --- | --- | --- | --- |
+| extract a person (nested object, array, enum, `anyOf` null) | greedy | 101 | 8.41 | 0.11 (0.56) | yes |
+| same, streamed | greedy | 101 | 8.63 | 0.11 (0.29) | yes |
+| same | t 0.7, seed 7 | 95 | 8.34 | 0.10 (0.28) | yes |
+| `json_object`: three fruits | greedy | 67 | 9.19 | 0.12 (0.34) | yes |
+| same | t 0.7 | 67 | 8.98 | 0.12 (0.35) | yes |
+| unnatural schema (`zz_score`, enum `QX-1..3`, 3 codes of ≤ 4 chars) for "What is the capital of France?" | greedy | 65 | 8.85 | 0.44 (3.97) | yes |
+| same | t 0.7 | 46 | 8.95 | 0.45 (3.92) | yes |
+| the extraction prompt, no `response_format` | greedy | 163 | 8.54 | – | – |
+
+Every answer parsed and validated (Python `jsonschema`); the mask is
+0.1% of a ~110 ms decode step (0.4% with bounded strings), within the
+run-to-run noise of decode speed. The three short prompts of the
+Nemotron-H baseline, unconstrained, gave the same answers as before
+the change. Without `response_format` the free answer to the
+extraction prompt invents its own keys (`current_position`,
+`start_date`, …); with it the model fills the schema's.
+
 ## `/metrics`
 
 Prometheus text, names prefixed `streammoe:` (llama-server's
@@ -277,8 +420,8 @@ footprint), `memory_cap_bytes`, `memory_cap_ratio` and
 
 ## Not supported yet
 
-- JSON mode, JSON schema and grammars (`response_format` other than
-  `text` is a 400).
+- Grammars other than JSON (GBNF, regex), and the schema keywords
+  outside the [supported subset](#supported-schema-subset).
 - Tool calls (`tools` is a 400 unless `tool_choice` is `none`) and
   the `tool` role.
 - Images (`image_url` parts; the chat page has the vision encoder),
