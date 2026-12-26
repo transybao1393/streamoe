@@ -22,6 +22,7 @@
 
 mod api;
 mod banner;
+mod cache;
 mod engine;
 mod http;
 mod lookup;
@@ -87,6 +88,12 @@ streammoe-serve: OpenAI-compatible server for a streammoe model (docs/serve.md)
   --prefix-checkpoint  -np 1: also checkpoint a prompt 64-320 tokens before its end,
                        so a prompt that changes only there reuses the rest [on for nh]
   --no-prefix-checkpoint
+  --checkpoint-every N -np 1: also checkpoint a long prompt every N tokens (as many as
+                       1/16 of the cap holds), so an edit anywhere reuses the
+                       text before it; 0 = off                       [4096 for nh, else 0]
+  --cache-dir DIR      -np 1: save long prompts' states in DIR and reuse them, also
+                       after a restart                                [off]
+  --cache-size GIB     --cache-dir's size limit, least recently used files go first [8]
   --think              thinking on by default (chat_template_kwargs.enable_thinking)
   --temp X --top-k N --top-p X --min-p X   sampling defaults        [0.7 20 0.8 0]
   --no-banner          skip the startup logo (STREAMMOE_NO_ANIM=1: no animation)
@@ -122,6 +129,10 @@ struct Opts {
     checkpoint: bool,
     /// `None`: on where a checkpoint is small (Nemotron-H).
     prefix_checkpoint: Option<bool>,
+    /// `None`: 4096 where a checkpoint is small (Nemotron-H), else 0.
+    checkpoint_every: Option<usize>,
+    cache_dir: Option<PathBuf>,
+    cache_gib: f64,
     think: bool,
     temp: f32,
     top_k: usize,
@@ -152,6 +163,9 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
         attn_threads: None,
         checkpoint: true,
         prefix_checkpoint: None,
+        checkpoint_every: None,
+        cache_dir: None,
+        cache_gib: 8.0,
         think: false,
         temp: 0.7,
         top_k: 20,
@@ -205,6 +219,9 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
             "--no-prompt-checkpoint" => o.checkpoint = false,
             "--prefix-checkpoint" => o.prefix_checkpoint = Some(true),
             "--no-prefix-checkpoint" => o.prefix_checkpoint = Some(false),
+            "--checkpoint-every" => o.checkpoint_every = Some(num(a, val()?)?),
+            "--cache-dir" => o.cache_dir = Some(PathBuf::from(val()?)),
+            "--cache-size" => o.cache_gib = num(a, val()?)?,
             "--think" => o.think = true,
             "--temp" => o.temp = num(a, val()?)?,
             "--top-k" => o.top_k = num(a, val()?)?,
@@ -652,11 +669,16 @@ fn main() {
     // length); a Qwen hybrid's hold the whole KV cache, so a second one
     // is opt-in there.
     let prefix = ckpt && o.prefix_checkpoint.unwrap_or(cfg!(feature = "nh"));
+    // Interval checkpoints: on where a checkpoint is small, within
+    // 1/16 of the cap.
+    let every = if ckpt { o.checkpoint_every.unwrap_or(if cfg!(feature = "nh") { 4096 } else { 0 }) } else { 0 };
+    let (interval, _) = engine::interval_plan(o.n_ctx, every, cap.map(|g| (g * GIB) as u64),
+                                              Ctx::checkpoint_slot_size(o.n_ctx));
     let mut cfg = OpenConfig {
         n_ctx: o.n_ctx,
         mem_cap: cap.map(|g| (g * GIB) as u64),
         kv_format: o.kv,
-        max_checkpoints: ckpt as usize + prefix as usize,
+        max_checkpoints: ckpt as usize + prefix as usize + interval,
         max_requests: o.parallel,
         max_decode_tokens: o.parallel,
         prefetch_guess: o.guess,
@@ -699,8 +721,22 @@ fn main() {
         false,
         cfg,
     );
-    let (mut ckpt, mut prefix) = (ckpt, prefix);
-    let first = match open(&cfg) {
+    let (mut ckpt, mut prefix, mut interval) = (ckpt, prefix, interval);
+    let mut opened = open(&cfg);
+    // Fewer interval checkpoints while they don't fit the cap.
+    while interval > 0 {
+        match opened {
+            Err(e) => {
+                let fewer = interval / 2;
+                eprintln!("[serve] open with {interval} interval checkpoints failed ({e}): trying {fewer}");
+                interval = fewer;
+                cfg.max_checkpoints = ckpt as usize + prefix as usize + interval;
+                opened = open(&cfg);
+            }
+            Ok(_) => break,
+        }
+    }
+    let first = match opened {
         Err(e) if prefix => {
             eprintln!("[serve] open with a prefix checkpoint failed ({e}): opening with the prompt checkpoint only");
             prefix = false;
@@ -737,6 +773,8 @@ fn main() {
         "spec": spec.is_some(),
         "prompt_checkpoint": ckpt,
         "prefix_checkpoint": prefix,
+        "interval_checkpoints": interval,
+        "cache_dir": o.cache_dir.as_ref().map(|d| d.display().to_string()),
         "fast_dir": fast_dir.as_ref().map(|d| d.display().to_string()),
         "warm_experts": ctx.warm_experts(),
         "n_vocab": ctx.n_vocab(),
@@ -749,11 +787,44 @@ fn main() {
         let mut st = status.lock().unwrap();
         st.mem_cap = ctx.mem_cap();
     }
-    let mut engine = Engine::new(ctx, tok, o.parallel, ckpt, prefix, spec, status.clone());
+    let stride = engine::stride_for(o.n_ctx, every.div_ceil(engine::INTERVAL_ALIGN) * engine::INTERVAL_ALIGN, interval);
+    if interval > 0 {
+        eprintln!("[serve] interval checkpoints: {interval}, every {stride} tokens");
+    }
+    let cache = o.cache_dir.as_ref().filter(|_| o.parallel == 1).and_then(|d| {
+        let id = model_identity(&ctx, &art, o.precision, o.kv);
+        match cache::DiskCache::open(d, (o.cache_gib * GIB) as u64, &id) {
+            Ok(c) => {
+                eprintln!("[serve] cache: {} ({} prompts of this model, {:.2} GiB of {} GiB)", d.display(), c.len(),
+                          c.total_bytes() as f64 / GIB, o.cache_gib);
+                Some(c)
+            }
+            Err(e) => {
+                eprintln!("[serve] --cache-dir {}: {e}; prompt cache on disk off", d.display());
+                None
+            }
+        }
+    });
+    if o.cache_dir.is_some() && o.parallel > 1 {
+        eprintln!("[serve] --cache-dir is off: it needs --parallel 1");
+    }
+    let ckpts = engine::Ckpts { end: ckpt, prefix, interval, stride };
+    let mut engine = Engine::new(ctx, tok, o.parallel, ckpts, cache, spec, status.clone());
     status.lock().unwrap().ready = true;
     eprintln!("[serve] ready: http://{}:{}/v1 (model \"{alias}\")", o.host, o.port);
     drop(server);
     engine.run(rx);
+}
+
+/// What a prompt-cache file must match to be loaded: the variant, the
+/// expert precision, the KV format, the vocabulary and the weight
+/// file (its size and time).
+fn model_identity(ctx: &Ctx, art: &std::path::Path, precision: u32, kv: KvFormat) -> String {
+    let w = std::fs::metadata(art.join("model_weights.bin")).ok();
+    let mtime = w.as_ref().and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
+    format!("{}|{precision}-bit|kv {kv:?}|vocab {}|weights {}:{mtime}|state v1", ctx.model_name(), ctx.n_vocab(),
+            w.map_or(0, |m| m.len()))
 }
 
 #[cfg(test)]

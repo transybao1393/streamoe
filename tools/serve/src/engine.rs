@@ -27,6 +27,16 @@
 //! 256-token boundary: a prompt that differs from the last one only in
 //! its tail (a new question after the same long document, an edited
 //! last message) restores it and prefills the tail only.
+//!
+//! With `--checkpoint-every N` (default 4096 for Nemotron-H) a long
+//! prefill also checkpoints every [`interval_plan`] stride tokens, as
+//! many as the plan holds under the cap: a prompt edited anywhere
+//! restores the latest checkpoint at or before its first changed token
+//! (restoring drops the ones past it: the prefill overwrites their K /
+//! V rows). With `--cache-dir` the slot's state at the prefix point is
+//! also saved to disk ([`crate::cache`]) and a later request (also
+//! after a restart) starting with those tokens loads it instead of
+//! prefilling them.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -36,6 +46,7 @@ use std::time::Instant;
 use streammoe::{Ctx, ExpertIoStats, ReqId, StageInput, StageOutput};
 
 use crate::api::{ApiError, Timings};
+use crate::cache::DiskCache;
 use crate::lookup::{Drafter, Guard, argmax};
 use crate::sampler::{self, Params, Rng};
 use crate::status::{Hot, Io, SlotStatus, Status};
@@ -75,6 +86,25 @@ pub enum Reuse {
     Ckpt(usize),
 }
 
+/// The checkpoints a `-np 1` slot keeps.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Ckpts {
+    /// At a prompt's end.
+    pub end: bool,
+    /// At [`prefix_point`].
+    pub prefix: bool,
+    /// Interval checkpoints ([`interval_plan`]): how many, and their stride.
+    pub interval: usize,
+    pub stride: usize,
+}
+
+/// A prompt shorter than this is not saved to disk.
+pub const CACHE_MIN: usize = 1024;
+/// A disk hit is loaded only when it holds more than this many tokens
+/// beyond what the slot already reuses (a load costs about as much as
+/// prefilling a few dozen tokens; this keeps clear of the break-even).
+pub const DISK_MARGIN: usize = 256;
+
 /// Prefix checkpoints sit on multiples of this (Nemotron-H's prefill
 /// chunk: the split prefill runs the same chunks as one pass).
 pub const PREFIX_ALIGN: usize = 256;
@@ -98,12 +128,68 @@ impl Reuse {
     }
 }
 
+/// Interval checkpoints sit on multiples of this (a power of two at
+/// least the prefill chunk, so a split prefill runs the same chunks).
+pub const INTERVAL_ALIGN: usize = 1024;
+/// Interval checkpoints get at most this share of the cap (the rest of
+/// their room would come out of the hot tier).
+pub const INTERVAL_CAP_SHARE: u64 = 16;
+
+/// How many interval checkpoints to plan and their stride: enough to
+/// cover `n_ctx` every `every` tokens, at most `1 / INTERVAL_CAP_SHARE`
+/// of `cap` when a checkpoint's size `slot` is known; fewer buffers
+/// spread out (the stride grows, on [`INTERVAL_ALIGN`]). `(0, 0)`: off.
+pub fn interval_plan(n_ctx: usize, every: usize, cap: Option<u64>, slot: Option<usize>) -> (usize, usize) {
+    if every == 0 || n_ctx <= every {
+        return (0, 0);
+    }
+    let every = every.div_ceil(INTERVAL_ALIGN) * INTERVAL_ALIGN;
+    let want = (n_ctx - 1) / every;
+    let k = match (cap, slot) {
+        (Some(c), Some(s)) if s > 0 => want.min((c / INTERVAL_CAP_SHARE / s as u64) as usize),
+        _ => want,
+    };
+    (k, stride_for(n_ctx, every, k))
+}
+
+/// The stride `k` interval checkpoints need to cover `n_ctx`.
+pub fn stride_for(n_ctx: usize, every: usize, k: usize) -> usize {
+    if k == 0 {
+        return 0;
+    }
+    every.max(n_ctx.div_ceil(k + 1).div_ceil(INTERVAL_ALIGN) * INTERVAL_ALIGN)
+}
+
+/// Where a prefill from `from` to `n` stops: every multiple of
+/// `stride` in between (0: none) and `extra` points, ascending,
+/// ending at `n`.
+pub fn split_points(from: usize, n: usize, stride: usize, extra: &[Option<usize>]) -> Vec<usize> {
+    let mut p: Vec<usize> = Vec::new();
+    if stride > 0 {
+        p.extend((from / stride + 1..).map(|i| i * stride).take_while(|&x| x < n));
+    }
+    p.extend(extra.iter().flatten().copied().filter(|&x| x > from && x < n));
+    p.push(n);
+    p.sort_unstable();
+    p.dedup();
+    p
+}
+
+/// Which of a full slot's checkpoints (positions, oldest first) to
+/// drop for a new one: the oldest off the interval grid (an earlier
+/// prompt's end or prefix point), else the oldest.
+pub fn victim(ckpts: &[usize], stride: usize) -> Option<usize> {
+    let on_grid = |p: usize| stride > 0 && p % stride == 0;
+    ckpts.iter().position(|&p| !on_grid(p)).or((!ckpts.is_empty()).then_some(0))
+}
+
 /// What slot selection looks at.
 pub struct SlotView<'a> {
     pub busy: bool,
     pub history: &'a [i32],
-    /// Positions of the slot's checkpoints.
-    pub ckpts: Vec<usize>,
+    /// Positions of the slot's checkpoints, and whether each kept the
+    /// logits after it (a prompt ending exactly there needs them).
+    pub ckpts: Vec<(usize, bool)>,
     /// When the slot was last used (larger is later).
     pub used: u64,
 }
@@ -111,7 +197,7 @@ pub struct SlotView<'a> {
 /// What `prompt` can reuse of a slot. All its tokens when they are a
 /// prefix of a longer prompt (the prompt's last token must still be
 /// evaluated for its logits); else its latest checkpoint the prompt
-/// starts with (equal length too: a checkpoint keeps its logits).
+/// starts with (equal length too, if the checkpoint kept its logits).
 pub fn reuse_of(s: &SlotView, prompt: &[i32]) -> Reuse {
     let h = s.history;
     if !h.is_empty() && prompt.len() > h.len() && prompt.starts_with(h) {
@@ -120,7 +206,8 @@ pub fn reuse_of(s: &SlotView, prompt: &[i32]) -> Reuse {
     s.ckpts
         .iter()
         .copied()
-        .filter(|&p| p > 0 && p <= h.len() && prompt.len() >= p && prompt[..p] == h[..p])
+        .filter(|&(p, l)| p > 0 && p <= h.len() && (prompt.len() > p || prompt.len() == p && l) && prompt[..p] == h[..p])
+        .map(|(p, _)| p)
         .max()
         .map_or(Reuse::Fresh, Reuse::Ckpt)
 }
@@ -143,9 +230,9 @@ struct Slot {
     req: ReqId,
     /// Tokens evaluated into the slot's KV cache.
     history: Vec<i32>,
-    /// `-np 1`: the checkpoints' positions and the logits after each,
-    /// oldest first (the context's eviction order).
-    ckpts: Vec<(usize, Vec<f32>)>,
+    /// `-np 1`: the checkpoints' positions and, at a prompt's end, the
+    /// logits after it, oldest first.
+    ckpts: Vec<(usize, Option<Vec<f32>>)>,
     busy: bool,
     used: u64,
     last: Option<Timings>,
@@ -180,6 +267,12 @@ pub struct Engine {
     ckpt_on: bool,
     /// `-np 1`: also checkpoint at [`prefix_point`] (`max_checkpoints` 2).
     prefix_on: bool,
+    /// `-np 1`: interval checkpoints' stride (0: none).
+    stride: usize,
+    /// Checkpoints the context holds (`max_checkpoints`).
+    max_ckpts: usize,
+    /// `--cache-dir` (`-np 1`).
+    cache: Option<DiskCache>,
     /// `--spec`: speculative decoding for plain greedy requests.
     spec: Option<Guard>,
     status: Arc<Mutex<Status>>,
@@ -192,13 +285,18 @@ pub struct Engine {
 
 impl Engine {
     #[allow(clippy::too_many_arguments)]
-    pub fn new(ctx: Ctx, tok: Arc<Tok>, parallel: usize, ckpt_on: bool, prefix_on: bool, spec: Option<Guard>,
-               status: Arc<Mutex<Status>>) -> Self {
+    pub fn new(ctx: Ctx, tok: Arc<Tok>, parallel: usize, ckpts: Ckpts, cache: Option<DiskCache>,
+               spec: Option<Guard>, status: Arc<Mutex<Status>>) -> Self {
+        let Ckpts { end: ckpt_on, prefix: prefix_on, interval, stride } = ckpts;
         let vocab = ctx.n_vocab();
         let slots = (0..parallel).map(|i| Slot {
             req: ReqId(i as u64), history: Vec::new(), ckpts: Vec::new(), busy: false, used: 0, last: None,
         }).collect();
-        let mut e = Self { ctx, tok, slots, ckpt_on, prefix_on: ckpt_on && prefix_on, spec, status, tick: 0, vocab,
+        let prefix_on = ckpt_on && prefix_on;
+        let stride = if ckpt_on && interval > 0 { stride } else { 0 };
+        let max_ckpts = ckpt_on as usize + prefix_on as usize + if stride > 0 { interval } else { 0 };
+        let cache = cache.filter(|_| parallel == 1);
+        let mut e = Self { ctx, tok, slots, ckpt_on, prefix_on, stride, max_ckpts, cache, spec, status, tick: 0, vocab,
                            io_at: Instant::now(), multi: vec![0.0; parallel * vocab], spec_rows: Vec::new() };
         e.publish(0, true);
         e
@@ -239,7 +337,8 @@ impl Engine {
 
     fn view(&self) -> Vec<SlotView<'_>> {
         self.slots.iter().map(|s| SlotView {
-            busy: s.busy, history: &s.history, ckpts: s.ckpts.iter().map(|c| c.0).collect(), used: s.used,
+            busy: s.busy, history: &s.history, ckpts: s.ckpts.iter().map(|c| (c.0, c.1.is_some())).collect(),
+            used: s.used,
         }).collect()
     }
 
@@ -258,20 +357,26 @@ impl Engine {
         s.ckpts.clear();
     }
 
-    /// Checkpoint slot 0 at its current end, `logits` the row after it.
-    /// The context keeps the newest `max` (it evicts the oldest); so
-    /// does the slot's list.
-    fn checkpoint(&mut self, logits: &[f32]) {
-        let max = 1 + self.prefix_on as usize;
+    /// Checkpoint slot 0 at its current end, with `logits` (the row
+    /// after it) at a prompt's end. A full slot first drops its
+    /// [`victim`], in the context too.
+    fn checkpoint(&mut self, logits: Option<&[f32]>) {
+        let max = self.max_ckpts;
         let n = self.slots[0].history.len();
         let s = &mut self.slots[0];
         s.ckpts.retain(|c| c.0 != n);
+        if s.ckpts.len() >= max {
+            let at: Vec<usize> = s.ckpts.iter().map(|c| c.0).collect();
+            if let Some(i) = victim(&at, self.stride) {
+                self.ctx.forget_pos(s.ckpts.remove(i).0 as i32);
+            }
+        }
         match self.ctx.checkpoint_pos(n as i32) {
             Ok(()) => {
                 if s.ckpts.len() >= max {
                     s.ckpts.remove(0);
                 }
-                s.ckpts.push((n, logits.to_vec()));
+                s.ckpts.push((n, logits.map(<[f32]>::to_vec)));
             }
             Err(e) => {
                 eprintln!("[serve] checkpoint at {n} failed: {e}");
@@ -303,7 +408,13 @@ impl Engine {
     fn admit(&mut self, job: Job) -> Option<Active> {
         let (k, reuse) = choose_slot(&self.view(), &job.prompt).expect("an idle slot");
         let mut logits = vec![0f32; self.vocab];
-        let n_cached = match reuse {
+        let mut disk_ms = None;
+        let n_cached = match self.disk_load(k, &job.prompt, reuse.len()) {
+            Some((n, ms)) => {
+                disk_ms = Some(ms);
+                n
+            }
+            None => match reuse {
             Reuse::Whole(n) => n,
             Reuse::Ckpt(p) => match self.ctx.restore_to(p as i32) {
                 Ok(()) => {
@@ -312,7 +423,8 @@ impl Engine {
                     // The context dropped the ones past `p`.
                     s.ckpts.retain(|c| c.0 <= p);
                     if job.prompt.len() == p {
-                        logits.copy_from_slice(&s.ckpts.iter().find(|c| c.0 == p).expect("checkpoint").1);
+                        let c = s.ckpts.iter().find(|c| c.0 == p).expect("checkpoint");
+                        logits.copy_from_slice(c.1.as_ref().expect("reuse_of: logits kept"));
                     }
                     p
                 }
@@ -328,7 +440,7 @@ impl Engine {
                 }
                 0
             }
-        };
+        }};
         self.tick += 1;
         self.slots[k].busy = true;
         self.slots[k].used = self.tick;
@@ -336,14 +448,17 @@ impl Engine {
         let t0 = Instant::now();
         let n = job.prompt.len();
         if n > n_cached {
-            // The prefix checkpoint's tokens first, then the rest.
+            // Up to each interval checkpoint, the prefix checkpoint and
+            // the disk save point, then the rest.
             let ckpt_here = self.ckpt_on && k == 0;
-            let parts = match prefix_point(n).filter(|&b| self.prefix_on && k == 0 && b > n_cached) {
-                Some(b) => vec![(n_cached, b), (b, n)],
-                None => vec![(n_cached, n)],
-            };
-            for (a, z) in parts {
+            let b = prefix_point(n);
+            let pre = b.filter(|_| self.prefix_on && k == 0);
+            let save = b.filter(|&b| self.cache.is_some() && k == 0 && b >= CACHE_MIN);
+            let stride = if k == 0 { self.stride } else { 0 };
+            let mut a = n_cached;
+            for z in split_points(n_cached, n, stride, &[pre, save]) {
                 let piece = job.prompt[a..z].to_vec();
+                a = z;
                 if let Err(e) = self.eval(k, &piece, StageOutput::Logits(&mut logits)) {
                     self.reset(k);
                     self.slots[k].busy = false;
@@ -351,14 +466,22 @@ impl Engine {
                         format!("prefill failed: {e} (slot reset)"))));
                     return None;
                 }
-                if ckpt_here {
-                    self.checkpoint(&logits);
+                if ckpt_here && (z == n || Some(z) == pre || (stride > 0 && z % stride == 0)) {
+                    self.checkpoint((z == n).then_some(&logits[..]));
+                }
+                if Some(z) == save {
+                    self.disk_save(z);
                 }
             }
         }
         let prefill_ms = t0.elapsed().as_secs_f64() * 1e3;
-        eprintln!("[serve] slot {k}: prompt {n} tok, {} reused ({}), {} prefilled in {prefill_ms:.0} ms",
-                  n_cached, match reuse { Reuse::Fresh => "new", Reuse::Whole(_) => "cache", Reuse::Ckpt(_) => "checkpoint" },
+        let how = match (disk_ms, reuse) {
+            (Some(ms), _) => format!("disk, loaded in {ms:.0} ms"),
+            (None, Reuse::Fresh) => "new".into(),
+            (None, Reuse::Whole(_)) => "cache".into(),
+            (None, Reuse::Ckpt(_)) => "checkpoint".into(),
+        };
+        eprintln!("[serve] slot {k}: prompt {n} tok, {n_cached} reused ({how}), {} prefilled in {prefill_ms:.0} ms",
                   n - n_cached);
         let spec = match self.spec {
             Some(g) if job.params.is_plain_greedy() && self.slots.len() == 1 => Some(Drafter::new(3, Some(g))),
@@ -369,6 +492,48 @@ impl Engine {
             k, job, logits, generated: Vec::new(), counts: HashMap::new(), sent: 0, rng, finish: None, cut: false,
             n_cached, prefill_ms, t1: Instant::now(), st_pre, spec,
         })
+    }
+
+    /// `--cache-dir`: load the longest saved prefix of `prompt` onto
+    /// slot `k` (0) if it beats the `have` tokens the slot can reuse by
+    /// more than [`DISK_MARGIN`]; its length and the load time. A load
+    /// that fails leaves the slot empty.
+    fn disk_load(&mut self, k: usize, prompt: &[i32], have: usize) -> Option<(usize, f64)> {
+        let cache = self.cache.as_mut().filter(|_| k == 0)?;
+        let hit = cache.lookup(prompt).filter(|h| h.n > have + DISK_MARGIN)?;
+        let t = Instant::now();
+        let ctx = &mut self.ctx;
+        let r = cache.load(hit, |r, len| ctx.state_read(r, len));
+        let s = &mut self.slots[k];
+        s.history.clear();
+        s.ckpts.clear();
+        if let Err(e) = r {
+            eprintln!("[serve] cache: loading {} tokens failed ({e}); prefilling", hit.n);
+            self.reset(k);
+            return None;
+        }
+        let ms = t.elapsed().as_secs_f64() * 1e3;
+        s.history.extend_from_slice(&prompt[..hit.n]);
+        if self.ckpt_on {
+            self.checkpoint(None);
+        }
+        Some((hit.n, ms))
+    }
+
+    /// `--cache-dir`: save slot 0's state (its first `n` tokens).
+    fn disk_save(&mut self, n: usize) {
+        let Some(cache) = self.cache.as_mut() else { return };
+        let toks = &self.slots[0].history[..n];
+        let t = Instant::now();
+        let len = self.ctx.state_size() as u64;
+        let ctx = &mut self.ctx;
+        match cache.save(toks, len, |w| ctx.state_write(w)) {
+            Ok(true) => eprintln!("[serve] cache: saved {n} tokens ({:.0} MiB) in {:.0} ms; {} files, {:.2} GiB",
+                                  len as f64 / (1u64 << 20) as f64, t.elapsed().as_secs_f64() * 1e3, cache.len(),
+                                  cache.total_bytes() as f64 / (1u64 << 30) as f64),
+            Ok(false) => {}
+            Err(e) => eprintln!("[serve] cache: saving {n} tokens failed: {e}"),
+        }
     }
 
     fn send(&self, a: &mut Active, ev: Event) {
@@ -618,7 +783,7 @@ mod tests {
     use super::*;
 
     fn v<'a>(busy: bool, history: &'a [i32], ckpt: Option<usize>, used: u64) -> SlotView<'a> {
-        SlotView { busy, history, ckpts: ckpt.into_iter().collect(), used }
+        SlotView { busy, history, ckpts: ckpt.map(|p| (p, true)).into_iter().collect(), used }
     }
 
     #[test]
@@ -694,7 +859,7 @@ mod tests {
         let b = prefix_point(doc.len()).unwrap();
         let mut h = doc.clone();
         h.extend([9000, 9001]);
-        let s = SlotView { busy: false, history: &h, ckpts: vec![b, doc.len()], used: 0 };
+        let s = SlotView { busy: false, history: &h, ckpts: vec![(b, false), (doc.len(), true)], used: 0 };
         let mut other = doc[..690].to_vec();
         other.extend([42, 43, 44]);
         assert_eq!(reuse_of(&s, &other), Reuse::Ckpt(b));
@@ -704,5 +869,97 @@ mod tests {
         early[b - 1] = -1;
         assert_eq!(reuse_of(&s, &early), Reuse::Fresh);
         assert_eq!(choose_slot(&[s], &other), Some((0, Reuse::Ckpt(b))));
+    }
+
+    const MIB: u64 = 1 << 20;
+
+    #[test]
+    fn interval_plan_fits_the_cap_share() {
+        // Uncapped: every 4096 tokens over 33,000.
+        assert_eq!(interval_plan(33_000, 4096, None, Some(48 << 20)), (8, 4096));
+        // 4 GiB: 256 MiB holds 5 of 48 MiB, spread 6144 apart.
+        assert_eq!(interval_plan(33_000, 4096, Some(4096 * MIB), Some(48 << 20)), (5, 6144));
+        assert_eq!(interval_plan(33_000, 4096, Some(6144 * MIB), Some(48 << 20)), (8, 4096));
+        // An unknown size: the count only.
+        assert_eq!(interval_plan(33_000, 4096, Some(4096 * MIB), None), (8, 4096));
+        // Off, too short, or too big for the cap.
+        assert_eq!(interval_plan(33_000, 0, None, None), (0, 0));
+        assert_eq!(interval_plan(4096, 4096, None, None), (0, 0));
+        assert_eq!(interval_plan(33_000, 4096, Some(512 * MIB), Some(48 << 20)), (0, 0));
+        // `every` is rounded up to the alignment.
+        assert_eq!(interval_plan(10_000, 3000, None, None), (3, 3072));
+        for n_ctx in [5000, 8192, 33_000, 131_072] {
+            for k in 1..12 {
+                let s = stride_for(n_ctx, 4096, k);
+                assert!(s % INTERVAL_ALIGN == 0 && s * (k + 1) >= n_ctx, "{n_ctx} {k}");
+            }
+        }
+    }
+
+    #[test]
+    fn split_points_cover_the_prefill() {
+        assert_eq!(split_points(0, 10_000, 4096, &[Some(9728), None]), vec![4096, 8192, 9728, 10_000]);
+        assert_eq!(split_points(5000, 10_000, 4096, &[Some(9728), Some(9728)]), vec![8192, 9728, 10_000]);
+        assert_eq!(split_points(8192, 10_000, 4096, &[]), vec![10_000]);
+        assert_eq!(split_points(0, 8192, 4096, &[]), vec![4096, 8192]);
+        assert_eq!(split_points(0, 300, 0, &[Some(256), Some(0)]), vec![256, 300]);
+        assert_eq!(split_points(9800, 10_000, 4096, &[Some(9728)]), vec![10_000]);
+    }
+
+    #[test]
+    fn victim_keeps_the_grid() {
+        assert_eq!(victim(&[4096, 7000, 8192, 9000], 4096), Some(1));
+        assert_eq!(victim(&[4096, 8192], 4096), Some(0));
+        assert_eq!(victim(&[300, 700], 0), Some(0));
+        assert_eq!(victim(&[], 4096), None);
+        // A slot of 2 + 5 buffers over a few longer prompts, each
+        // extending the last (whole-history reuse keeps the earlier
+        // checkpoints): every grid point of the latest prompt survives,
+        // at most 7 are kept.
+        let (stride, max) = (6144, 7);
+        let mut ck: Vec<usize> = Vec::new();
+        let add = |ck: &mut Vec<usize>, p: usize| {
+            ck.retain(|&c| c != p);
+            if ck.len() >= max {
+                let i = victim(ck, stride).unwrap();
+                ck.remove(i);
+            }
+            ck.push(p);
+        };
+        let mut from = 0;
+        for n in [20_000usize, 31_982, 32_500] {
+            for z in split_points(from, n, stride, &[prefix_point(n)]) {
+                add(&mut ck, z);
+            }
+            from = n;
+            assert!(ck.len() <= max);
+            for g in (1..).map(|i| i * stride).take_while(|&g| g < n) {
+                assert!(ck.contains(&g), "{n}: {g} kept");
+            }
+            assert!(ck.contains(&n), "{n}");
+        }
+    }
+
+    /// A 32K document edited 16K tokens in: the latest interval
+    /// checkpoint before the edit is reused, not 0.
+    #[test]
+    fn edit_reuses_the_checkpoint_before_it() {
+        let doc: Vec<i32> = (0..32_000).collect();
+        let stride = 6144;
+        let mut ckpts: Vec<(usize, bool)> = (1..=5).map(|i| (i * stride, false)).collect();
+        ckpts.push((prefix_point(doc.len()).unwrap(), false));
+        ckpts.push((doc.len(), true));
+        let s = SlotView { busy: false, history: &doc, ckpts, used: 0 };
+        let mut edited = doc.clone();
+        edited[16_000] = -5;
+        edited.extend([1, 2, 3]);
+        assert_eq!(reuse_of(&s, &edited), Reuse::Ckpt(12_288));
+        // Right at a checkpoint: still reusable (the edit is the next token).
+        let mut at = doc.clone();
+        at[12_288] = -5;
+        assert_eq!(reuse_of(&s, &at), Reuse::Ckpt(12_288));
+        // A prompt ending exactly at an interval checkpoint has no logits there.
+        assert_eq!(reuse_of(&s, &doc[..12_288]), Reuse::Ckpt(6144));
+        assert_eq!(reuse_of(&s, &doc), Reuse::Ckpt(32_000));
     }
 }

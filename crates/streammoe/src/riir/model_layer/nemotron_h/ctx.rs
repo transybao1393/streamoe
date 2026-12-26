@@ -214,6 +214,20 @@ impl RsCtx<MetalBackend> {
         e.state_load(backend.as_mut().expect("built"), buf).map_err(snap_err)
     }
 
+    pub(crate) fn nh_state_write(&mut self, w: &mut dyn std::io::Write) -> std::io::Result<u64> {
+        self.ensure_nh().map_err(|e| std::io::Error::other(e.to_string()))?;
+        let Self { backend, nh, .. } = self;
+        let e = nh.engine.as_ref().expect("just built");
+        e.state_write(backend.as_mut().expect("built"), w)
+    }
+
+    pub(crate) fn nh_state_read(&mut self, r: &mut dyn std::io::Read) -> std::io::Result<()> {
+        self.ensure_nh().map_err(|e| std::io::Error::other(e.to_string()))?;
+        let Self { backend, nh, .. } = self;
+        let e = nh.engine.as_mut().expect("just built");
+        e.state_read(backend.as_mut().expect("built"), r)
+    }
+
     /// `checkpoint_pos` / `restore_to` keep the engine's prefix
     /// checkpoints ([`NhEngine::checkpoint_save`]: the Mamba state and
     /// the position, the K / V rows left in the caches), one fixed size
