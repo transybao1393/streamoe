@@ -1159,13 +1159,18 @@ impl<B: NhExec> NhEngine<B> {
     /// written straight from its GPU buffer (shared storage), so no
     /// host copy of the state is made. Returns the bytes written.
     pub fn state_write(&self, b: &mut B, w: &mut dyn std::io::Write) -> std::io::Result<u64> {
-        let mut head = [0u8; HEADER];
+        let hd = state_header(self.kv_fmt);
+        let mut head = [0u8; HEADER + 4];
         head[0..4].copy_from_slice(&NH_STATE_MAGIC.to_le_bytes());
-        head[4..8].copy_from_slice(&NH_STATE_VERSION.to_le_bytes());
+        let version = if hd == HEADER { NH_STATE_VERSION } else { NH_STATE_VERSION_FMT };
+        head[4..8].copy_from_slice(&version.to_le_bytes());
         head[8..12].copy_from_slice(&(self.pos as u32).to_le_bytes());
         head[12..16].copy_from_slice(&(self.layers.len() as u32).to_le_bytes());
-        w.write_all(&head)?;
-        let mut n = HEADER as u64;
+        if hd > HEADER {
+            head[16..20].copy_from_slice(&self.kv_fmt.code().to_le_bytes());
+        }
+        w.write_all(&head[..hd])?;
+        let mut n = hd as u64;
         for (id, len) in self.state_parts(self.pos, true) {
             b.pool_mut().with_bytes_mut(id, |bytes| w.write_all(&bytes[..len]))
                 .map_err(|e| std::io::Error::other(format!("state buffer: {e}")))??;
@@ -1180,15 +1185,25 @@ impl<B: NhExec> NhEngine<B> {
     /// that fails after it leaves the sequence reset to empty.
     pub fn state_read(&mut self, b: &mut B, r: &mut dyn std::io::Read) -> std::io::Result<()> {
         let bad = |e: SnapErr| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string());
-        let mut head = [0u8; HEADER];
-        r.read_exact(&mut head)?;
-        let u32_at = |o: usize| u32::from_le_bytes(head[o..o + 4].try_into().unwrap());
-        if u32_at(0) != NH_STATE_MAGIC {
-            return Err(bad(SnapErr::BadMagic { got: u32_at(0), want: NH_STATE_MAGIC }));
+        let mut head = [0u8; HEADER + 4];
+        r.read_exact(&mut head[..HEADER])?;
+        let u32_at = |head: &[u8], o: usize| u32::from_le_bytes(head[o..o + 4].try_into().unwrap());
+        if u32_at(&head, 0) != NH_STATE_MAGIC {
+            return Err(bad(SnapErr::BadMagic { got: u32_at(&head, 0), want: NH_STATE_MAGIC }));
         }
-        if u32_at(4) != NH_STATE_VERSION {
-            return Err(bad(SnapErr::BadVersion { got: u32_at(4), want: NH_STATE_VERSION }));
+        let want_version = if self.kv_fmt == KvFormat::F32 { NH_STATE_VERSION } else { NH_STATE_VERSION_FMT };
+        let snap_fmt = match u32_at(&head, 4) {
+            NH_STATE_VERSION => KvFormat::F32.code(),
+            NH_STATE_VERSION_FMT => {
+                r.read_exact(&mut head[HEADER..])?;
+                u32_at(&head, HEADER)
+            }
+            got => return Err(bad(SnapErr::BadVersion { got, want: want_version })),
+        };
+        if snap_fmt != self.kv_fmt.code() {
+            return Err(bad(SnapErr::ShapeMismatch { field: "kv_format", got: snap_fmt, want: self.kv_fmt.code() }));
         }
+        let u32_at = |o: usize| u32_at(&head, o);
         let (pos, n_layers) = (u32_at(8) as usize, u32_at(12));
         if n_layers as usize != self.layers.len() {
             return Err(bad(SnapErr::ShapeMismatch { field: "num_layers", got: n_layers, want: self.layers.len() as u32 }));

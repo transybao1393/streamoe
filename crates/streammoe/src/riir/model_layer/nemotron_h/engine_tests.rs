@@ -419,6 +419,12 @@ fn kv_format_state_round_trip() {
         e.eval(&mut b, &m.wf, &m.experts, &pool, &g.ids[..cut], Some(&mut l)).unwrap();
         let mut snap = vec![0u8; e.state_size()];
         assert_eq!(e.state_save(&b, &mut snap).unwrap(), snap.len());
+        // The prompt cache's file: the same bytes, and an f32 one refused.
+        let mut file = Vec::new();
+        assert_eq!(e.state_write(&mut b, &mut file).unwrap(), snap.len() as u64);
+        assert_eq!(file, snap, "{fmt:?} state_write bytes");
+        assert!(e.state_read(&mut b, &mut &f32snap[..]).is_err(), "{fmt:?} read an f32 file");
+        e.state_read(&mut b, &mut &file[..]).unwrap();
         let kv = snap.len() - super::engine::state_size_fmt(0, fmt);
         assert_eq!(kv * 4 * VARIANT.head_dim, f32_kv * fmt.head_bytes(VARIANT.head_dim), "{fmt:?} K / V bytes");
         let tail: Vec<i32> = g.ids[cut..].iter().chain(&g.decode).copied().collect();
