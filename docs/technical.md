@@ -767,6 +767,49 @@ Nemotron-H (`nemotron_h`, feature `model-nemotron-h-30b-a3b`, `--features nh` in
   | Turbo3 | found / found | 159 / 143 tok/s | 7.94 / 6.97 tok/s | 34% | fact identical; `is_prime` correct but simpler (no even-number shortcut); summary reworded, still accurate |
 
   The stories differ by format from F16 on (F16's 8K and 32K stories are word for word F32's). Decode is not slower with a compact format, though each decode token now dequantizes the whole prefix in every attention layer (at 32K, ~0.4 GB of GPU writes per token); decode is disk-bound, and the hot tier gains what the KV gives back (0.13–0.27 GiB at 33K, 0.5–1.1 GiB at 128K). Single runs on a shared host: the decode differences between formats at 32K are within run-to-run noise. On the tiny model, logits vs F32 over 365 rows: F16 worst 1.4e-4 relative (cosine 1.000000, every greedy pick the same), Turbo4 0.31 (cosine 0.963, 343 / 365 picks), Turbo3 0.40 (0.921, 328 / 365): random weights make attention unusually sensitive.
+- **128K tokens, caps 4–6 and MLX at full size (2026-12-26, main at `1c20602`: layer-major prefill, checkpoints along the prompt, compact KV, read ahead).** *Setup: standard (M3 Pro 18 GB, other apps open, an unrelated process using one CPU core throughout), model on the internal SSD, `streammoe-serve` with one slot and its default flags (prefix checkpoint, `--checkpoint-every 4096`, `--prefetch 2`), greedy, a fresh server per row, one run each.* The short prompts at cap 4 give answers identical to the table above.
+
+  A 127,976-token document (the needle prompts' generator, the passphrase 10%, 50% or 90% in), `-c 131500`, cap 4 GiB, then the same document with a new question (a ~120-token story; 127,744 tokens reused from the prefix checkpoint, 228 prefilled in 7.1–7.5 s):
+
+  | KV | Depth | Prefill | Passphrase | Decode: answer (8 tokens) / story | Hot tier | Peak footprint |
+  | --- | --- | --- | --- | --- | --- | --- |
+  | F32 | 50% | 103.5 tok/s (1,238 s) | found | 3.87 / 4.50 tok/s | 9 slots (+30 lent) | 3.66 GiB |
+  | F16 | 50% | 103.9 tok/s (1,234 s) | found | 3.90 / 4.63 tok/s | 105 | 3.66 GiB |
+  | Turbo4 | 50% | 103.1 tok/s (1,243 s) | found | 3.90 / 4.60 tok/s | 211 | 3.66 GiB |
+  | F16 | 10% | 103.1 tok/s (1,243 s) | found | 4.16 / 4.83 tok/s (timing on) | 105 | 3.66 GiB |
+  | F16 | 90% | 104.9 tok/s (1,220 s) | found | 4.53 / — tok/s | 105 | 3.64 GiB |
+
+  F16's story is word for word F32's; Turbo4's is another (accurate) story. The KV format changes neither prefill nor decode at 128K: both are bound by attention (below), not by the hot tier it gives back (9 → 211 slots).
+
+  Caps 4–6, the 8K and 32K needle prompts (`-c 33000`) and the three short prompts (n_ctx 4096); every answer and story identical across the three caps, and the short ones identical to the table above:
+
+  | Cap | Hot tier (n_ctx 33,000) | 8K: prefill / story decode | 32K: prefill / story decode | Story disk / token (8K) | Short prompts: decode (fact / code / summary) | Peak footprint |
+  | --- | --- | --- | --- | --- | --- | --- |
+  | **4 GiB** | 225 slots | 293 tok/s / 7.36 tok/s | 245 tok/s / 6.27 tok/s | 534 MiB | 5.96 / 7.85 / 7.98 tok/s | 3.64 GiB |
+  | **5 GiB** | 407 | 297 / 7.92 | 239 / 6.34 | 453 MiB | 6.10 / 8.46 / 7.79 | 4.65 GiB |
+  | **6 GiB** | 581 | 286 / 8.42 | 237 / 8.32 | 389 MiB | 6.30 / 9.17 / 8.33 | 5.65 GiB |
+
+  At 6 GiB the host ran short twice (free + inactive 7.9–8.4 GiB at start, 1.7 GiB of swap in use by other apps): the first run's 32K story ran at 2.47 tok/s and a second run's 8K prompt prefilled at 72 tok/s; the 6 GiB row takes the 8K numbers from the first run and the 32K story from the second. Prefill does not change with the cap (it is GPU-bound); the 8K story decodes 14% faster at 6 GiB than at 4 (7.36 → 8.42 tok/s) as its reads drop from 534 to 389 MiB per token.
+
+- **Where long-context time goes (2026-12-26)**: `STREAMMOE_GPU_TIMING` with `STREAMMOE_NH_STAGE_SPLIT=1` (attention in its own command buffer in decode; for proportions: decode ran up to 22% slower traced), cap 4 GiB, the needle prompt then its story; 8K and 32K with F32 KV, 128K with F16 (same speed as F32 above):
+
+  | Context | Prefill GPU busy | Attention | Routed experts | Mamba | Shared + routers | Decode GPU / token | Decode attention / token | Decode tok/s (story, untraced) |
+  | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+  | 8K | 19.9 s | 2.2 s (11%) | 8.1 s | 6.5 s | 3.5 s | 83 ms | 20 ms (24%) | 7.36 |
+  | 32K | 114 s | 41.8 s (36%) | 32.0 s | 26.7 s | 14.5 s | 100 ms | 52 ms (52%) | 6.27 |
+  | 128K | 1,226 s | **931 s (76%)** | 128 s | 111 s | 60 s | 113 ms | **92 ms (81%)** | 4.50–4.63 |
+
+  Everything but attention grows with the prompt (×4 per ×4 tokens); prefill attention grows 19× from 8K to 32K and 22× from 32K to 128K, a bit worse than the quadratic 16×. The `head_dim` 128 prefill SDPA (`attn_sdpa_causal_flash_va_hd128`) runs one threadgroup per 8 query rows per query head: each K / V row is read once per 8 rows of each of the 32 query heads, though 16 of them share each KV head; at 128K it does 8.1e14 FLOP in 931 s, 0.87 TFLOP/s, about 13% of the GPU's f32 peak (~6.4 TFLOP/s). Decode runs the same kernel with one query row: 32 threadgroups, each walking its KV head's whole prefix alone, 7 of its 8 query rows empty; at 32K that is 52 ms for 0.38 GiB of K / V (7 GB/s). Decode wall per token (traced) goes 172 → 197 → 206 ms from 8K to 128K; untraced the story decodes at 7.4, 6.3 and 4.5–4.6 tok/s.
+
+  What faster attention needs, and what it would give (estimates, not measured): **decode**, a split-K kernel (flash-decoding): the prefix cut into blocks across many threadgroups, each threadgroup serving all 16 query heads of one KV head so each K / V row is read once per token, then a small reduce; reading F16 / Turbo rows directly would also drop the per-token dequant into the f32 scratch. At memory speed (~100 GB/s) that is ~4 ms at 32K and ~8–15 ms at 128K instead of 52 and 92: decode about 6.3 → 7.5 tok/s at 32K and 4.6 → 6–7 tok/s at 128K. **Prefill**, a query tile of 32–64 rows with the 16 query heads of a KV head folded into the threadgroup (each staged K / V block used for 16× more rows), `simdgroup_matrix` 8×8 products for QK^T and PV, F16 K / V with f32 accumulation (as MLX's steel attention does, reaching about half of peak): 3–4× faster attention, so 128K prefill about 1,234 → 550–600 s (~220 tok/s) and 32K 131 → ~100 s (~320 tok/s).
+- **Logits against MLX at full size (2026-12-26)**: `tools/model_layer/nemotron_h/compare_layerwise.py` runs mlx-lm's own Nemotron-H layers in f32 one at a time from the converted files (the MLX safetensors were deleted after conversion; the converter copies their 4-bit codes, scales and biases byte for byte), only the routed experts the router picked dequantized, peak 1.1–2.0 GiB; `nhdump` writes the engine's rows (cap 4 GiB, token by token, then `eval_prompt`). Teacher-forced on the engine's greedy tokens:
+
+  | Prompt | Rows | Cosine (min) | Relative error max / median | Top-1 same | Top-5 overlap | `eval_prompt` last row |
+  | --- | --- | --- | --- | --- | --- | --- |
+  | 34 tokens + 8 decoded | 42 | 1.000000 | 4.9e-6 / 1.9e-6 | 42 / 42 | 5.00 / 5 | 1.5e-6 |
+  | the 1,043-token summary + 8 decoded | 1,051 | 0.999930 | 8.0e-3 / 2.8e-6 | 1,051 / 1,051 | 5.00 / 5 | 4.9e-6 (two layer-major chunks) |
+
+  On the 1,043-token prompt 57 rows exceed 1e-4, in two runs starting at rows 621 and 925 and fading over ~10 rows: the pattern of a near-tie in one MoE router (an expert picked on one side and not the other) carried by the Mamba state; the greedy tokens are the same in both.
 - **Packed 3-bit, several requests at once and `--spec` are refused at open.** Not loaded: the MTP head.
 
 ## Roadmap

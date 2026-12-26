@@ -12,6 +12,25 @@ Super / Ultra (stage 2) are refused by `schema.py` for now.
 | `convert.py` | MLX 4-bit → streamoe layout, one shard at a time, resumable, `--delete-source` |
 | `reference.py` | mlx-lm's own `nemotron_h` model in f32 (needs `~/models/mlx-venv`) |
 | `make_tiny.py` | a tiny random-weight model of the same design and its MLX goldens |
+| `compare_layerwise.py` | the real model's logits in MLX, one layer at a time from the converted files (~2 GiB), against `nhdump`'s |
+| `nhdump/` | a small binary that writes the engine's logits for a token list (every row token by token, greedy decode, `eval_prompt`'s last row) |
+
+## Compare the real model with MLX
+
+The source safetensors are gone after `convert.py --delete-source`, and
+`reference.py` would need ~120 GB at full size, so `compare_layerwise.py`
+reads the converted files (the 4-bit codes, scales and biases are the
+checkpoint's, byte for byte) and runs mlx-lm's own `NemotronHBlock`s in
+f32 one at a time; MoE layers use mlx-lm's norm, router and shared expert
+and dequantize only the experts the router picked. Peak 1.1 GiB for 42
+tokens, 2.0 GiB for 1,051.
+
+```bash
+cargo build --release --manifest-path tools/model_layer/nemotron_h/nhdump/Cargo.toml
+M=~/models/nemotron-h-30b-a3b                      # ids.txt: comma-separated token ids
+tools/model_layer/nemotron_h/nhdump/target/release/nhdump $M ids.txt 8 engine.bin 4
+~/models/mlx-venv/bin/python -I tools/model_layer/nemotron_h/compare_layerwise.py $M ids.txt engine.bin 8
+```
 
 ## Convert the real model
 
