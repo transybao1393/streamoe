@@ -15,7 +15,7 @@ history of `.claude/memory/`, which is no longer tracked.
 | Qwen3-Next-80B-A3B (`model-qwen3-next-80b-a3b`) is checked against a reference on a tiny random model only (`tests/qnext_engine.rs`: per-token rows within 1.7e-5 of a pure-torch port of transformers, 600-token prompts, both full-attention layers). On the real MLX build (2026-11-07) the converter's norm check passed (norms hold `1 + w`, as mlx-lm writes them) and greedy answers are correct ("The capital of France is Paris.", a coherent summary of a 979-token text); no logit-level comparison exists at full size. | A real-model difference in long contexts or rare tokens would only show as worse answers. | Compare a few greedy prompts against MLX on a host that fits it. Decode prefetch: use the cross-layer guess with 4 experts (`--guess cross --prefetch 4` on the chat page; `prefetch_guess: CrossLayer`, `prefetch_experts: Some(4)` in `OpenConfig`): 85% of its top 10 are picked, and decode at 6 GiB went 4.77 → 6.23 tok/s (3-bit) and 3.96 → 4.44 (4-bit) against prefetch off; the previous-token guess is right for 17% of the experts it reads and gains nothing (design-notes, "Cross-layer guess on Qwen3-Next and Flash-Next"). The chat page's 0.4–0.5 tok/s with prefetch 6 + cross guess did not reproduce in the decode runner; rerun it with a server log if it shows up again. Packed 3-bit experts: KL 0.048 vs 4-bit, 6/6 scored tasks, 1.7× faster at 6 GiB. |
 | `resuming_prefill_after_seq_rm_matches_full_prefill` fails. | Known: linear-attn recurrence state is not position-truncatable (a partial truncate resets the layer). | `--skip` it; see the fn-level comment and `snapshot/state.rs`. |
 | Qwen3.8-Flash-Next in the engine (`Q38Engine`, `riir/q38_ctx.rs`): refused at open: layer ranges, non-f32 KV, `max_requests > 1`, `max_decode_tokens > 1`; `memory_seq_rm` to a middle position returns `false`. Prefill runs in chunks (`STREAMMOE_Q38_CHUNK`, default 512) grouped into layer-major windows (`STREAMMOE_Q38_WINDOW`, default 4,096 tokens; `STREAMMOE_Q38_LAYER_MAJOR=0` off): each layer runs the window's chunks, then its experts once for every window row (`Q38Engine::forward_window`; window buffers 60 KB per token in `PrefillScratch`; under a cap `q38_ctx::plan` halves the window, then turns it off, then halves the staging, then the chunk, until the plan fits). A chunk's experts go through their own prefill staging (`STREAMMOE_Q38_PREFILL_SLOTS`, default 64, at the files' padded stride, `PrefillStaging` account): adjacent experts share a pread; a layer needing at least `STREAMMOE_Q38_LAYER_READ_FRAC` of its experts from disk (default stride / (size + 512 KiB) = 0.86 real, 0.06 tiny) is read whole, gaps read through, in preads of up to `STREAMMOE_Q38_MAX_READ` (16) experts; the slots split in two halves so a batch's reads (up to 32 experts in flight) run while the GPU computes the previous batch. Counters per chunk: `Q38Engine::prefill_io_stats`, `STREAMMOE_Q38_IO_TRACE=1`. Host round trips left per layer: the router logits (to pick the experts to read) and, past the QSA budget, the chunk's indexer projection (block scoring stays on the CPU); the QSA within the budget, the MoE input rows and the PLE no longer go through the host. Expert prefetch uses the a3b `PrefetchState` in decode only (hot-tier experts are copied into the staging, not bound in place); with `PrefetchGuess::CrossLayer` the guess is layer L+1's router on layer L's MoE input, computed on the GPU, and read as soon as layer L's reads land (real model, 4-bit, 6 GiB: 1.46 tok/s vs 1.09 prefetch off; the previous-token guess ~1.0); the PLE gate / norms / conv run on the GPU at T rows (`ple_gpu.rs`; host path: `STREAMMOE_Q38_PLE=host`). Checked only on the tiny random-weight model (`model-qwen3-8-flash-next-tiny`: every golden row within 6.2e-5 relative, CPU vs Metal 2.9e-6; batched prefill vs a step per token 1.3e-6 on Metal, bit-identical on the CPU backend, past the QSA budget; prefetch and hot tier on / off bit-identical; `prefill_io_tests`: chunks 1 / 5 / 64 / 512, whole-layer read forced / off, 1 / 2 / 6 / 64 staging slots, 1–16 experts per pread, hot tier and prefetch on / off — bit-identical to a step per token on the CPU backend, 1.8e-6 on Metal and bit-identical between arms). | Expert I/O still dominates prefill on the real model (6 GiB cap, external SSD): the routing is not uniform — a 512-token chunk reaches ~300 of 512 experts per layer (58%), so the whole-layer read never fires chunk by chunk; layer-major windows read each layer once per window: 983 tokens 46.4 → 30.5 s, 1,908 tokens 105.5 → 39 s (48–49 tok/s), same output (design-notes, Layer-major prefill). Each layer's reads still start only after its router readback (IO idle during the attention / router GPU work, ~8 s of GPU wait per 1,908-token window). Measured dead end: reading a layer's first 64 experts early, during that GPU work (`STREAMMOE_Q38_EARLY_READ=64`, off by default) — within noise in layer-major prefill (+0.7% to +9%), slower chunk-major, and decode after it ~13% slower in all three runs (cause not found); in a whole-layer read the hot-tier experts inside the read range are read through, not skipped. A padded expert stride is read expert by expert by `read_run_disk` (q38 uses `read_span_disk`); the mmap-mode batched path still assumes stride = size (q38 uses pread). | A whole-layer read before the router pays only where a window reaches ≳ 86% of a layer (it reached 78% at 1,908 tokens); a larger staging so routed experts read ahead of the router are not overwritten; bind hot-tier experts in place (needs per-bucket buffers in the permute-fuse op); keep each layer's router readback waiting for all earlier command buffers (the prefetch's set reuse relies on it); a real-weights run. |
-| Nemotron-H (`model-nemotron-h-30b-a3b`, `NhEngine` in `model_layer/nemotron_h/`) is checked on the tiny random-weight model only (`model-nemotron-h-tiny`, MLX goldens: every row within 3.2e-6 relative token by token and after the batched prefill, CPU backend vs Metal 3.4e-6, chunk sizes 1 / 37 / 64 / 256 with 6–16 staging slots within 2.2e-6 of a step per token, state save / load and `restore_to` bit-identical, hot tier on / off bit-identical). The real model runs (2026-12-26, internal SSD): correct answers, 8.5–9.2 tok/s at 4 GiB, 8.9–10.8 at 6 GiB ([technical](technical.md#running-nemotron-3-nano-30b-a3b-in-46-gib)); not yet compared with MLX logits at full size. Refused at open: layer ranges, non-f32 KV, `max_requests > 1`, `max_decode_tokens > 1` (so no `--parallel` > 1 or `--spec`); a middle `memory_seq_rm` returns `false`. | Decode is now disk-bound: of 110 ms per token at 4 GiB, the expert reads take 55 ms and the GPU sits idle for most of them; prefill is 42 tok/s. Each MoE layer waits once on the host, for the router logits (routing runs on the CPU in f32); a prefill chunk that misses more experts than the staging holds (`STREAMMOE_NH_STAGING_EXPERTS`, default 32) waits once more per extra batch. Experts are read when picked: no speculative prefetch yet, so decode reads up to 6 × 5.4 MB per MoE layer from disk on a hot-tier miss (23 × 6 × 5.6 MB = 0.77 GB per token cold). The routed experts run as one 4-bit matvec per expert (`FamOp::ExpertMatvec`), not a gather GEMM; the Mamba conv / scan walk a prefill chunk's tokens in order. | Repeat from the external SSD; a logit comparison against MLX on a short prompt. Then: cross-layer expert prefetch (the reads are the longest serial step), a chunked (SSD) prefill scan if prefill is slow. |
+| Nemotron-H (`model-nemotron-h-30b-a3b`, `NhEngine` in `model_layer/nemotron_h/`) is checked on the tiny random-weight model only (`model-nemotron-h-tiny`, MLX goldens: every row within 3.2e-6 relative token by token and after the batched prefill, CPU backend vs Metal 3.4e-6, chunk sizes 1 / 37 / 64 / 256 with 6–16 staging slots within 2.3e-6 of a step per token, state save / load and `restore_to` bit-identical, hot tier on / off bit-identical). The real model runs (2026-12-26, internal SSD): correct answers, 8.5–9.2 tok/s at 4 GiB, 8.9–10.8 at 6 GiB; the passphrase found in 8K- and 32K-token prompts at 4 GiB with `-c 33000`, prefill 142–155 tok/s ([technical](technical.md#running-nemotron-3-nano-30b-a3b-in-46-gib)); not yet compared with MLX logits at full size. Refused at open: layer ranges, non-f32 KV, `max_requests > 1`, `max_decode_tokens > 1` (so no `--parallel` > 1 or `--spec`); a middle `memory_seq_rm` returns `false`. | Decode is now disk-bound: of 110 ms per token at 4 GiB, the expert reads take 55 ms and the GPU sits idle for most of them. Prefill is disk-bound too: a 1,058-token prompt at 5 GiB spends 7.3 of 10.5 s reading experts, with the GPU idle meanwhile; the default 1024-token chunk's pass buffers (0.37 GiB) come out of the hot tier, +6–8% disk per decode token and 2–3% slower decode at 4 GiB than chunk 256 (`STREAMMOE_NH_CHUNK=256` restores it). Each MoE layer waits once on the host, for the router logits (routing runs on the CPU in f32); a prefill chunk that misses more experts than the staging holds (`STREAMMOE_NH_STAGING_EXPERTS`, default 32) waits once more per extra batch. Experts are read when picked: no speculative prefetch yet, so decode reads up to 6 × 5.4 MB per MoE layer from disk on a hot-tier miss (23 × 6 × 5.6 MB = 0.77 GB per token cold). The routed experts run as one 4-bit kernel per expert (`FamOp::ExpertMatvec`: a matvec for one row, `qmm_t` for several), not a gather GEMM; the Mamba conv / scan walk a prefill chunk's tokens in order (1% of prefill: not worth a chunked scan, [dead ends](#measured-dead-ends--dont-retry-without-new-evidence)). | Repeat from the external SSD; a logit comparison against MLX on a short prompt. Then: cross-layer expert prefetch (the reads are the longest serial step), overlapping prefill's expert reads with the GPU, and aliasing the pass buffers no two layer kinds use at once (~0.11 GiB at chunk 1024) to give the hot tier back. |
 | `diff_oracle`, the 10 GiB-cap tests and all a17b / Cogito model tests have not run on this host (~7 GiB reclaimable, no a17b / Cogito weights). `diff_oracle` cannot run under a cap at all: the cap check measures the whole process, and the tests hold two contexts in one process, so the second open sees the first's ~2.5 GiB (`OverBudget: footprint 5.09 GiB exceeds cap 3.00 GiB` at a 3 GiB cap with no checkpoints). | Every other a3b model suite passes: on 2026-10-26 `mlx_regression`, `smoke`, `checkpoint_restore`, `consecutive_eval_prompt`, `mrope`, `layer_range`, `requests`, `streaming`, `expert_source_equivalence`, `budget_cap`, `graph_diff_oracle`, `batched_diff_oracle`; on 2026-10-28 `vision` (cosine 1.000000 on 3 images), `engine_op_diff` (with `STREAMMOE_EXPERT_IO=mmap`) and `mmap_matches_pread` (after the fix below). Suites that open uncapped ran under `STREAMMOE_TEST_CAP_GIB=4`. | `diff_oracle` uncapped with ~8 GiB free; the 10 GiB-cap tests with 10 GiB free; a17b / Cogito where their weights are. |
 | Vision reads small or short printed text unreliably ("STOP" → "SOM" / "Form", "HELLO 2026" → "HILLCO" at 128–160 image tokens); scenes, colors, layout and counting are right. | Not an engine bug: on the same image embeddings, MLX (mlx_vlm, 4-bit) has the same top tokens ("F", "S", "T" for "STOP"); the engine follows MLX layer by layer (cosine ≥ 0.99 at layer 32, 0.96 on the last token at layer 40, bf16 vs f32); positions equal mlx_vlm's `get_rope_index`; the encoder matches transformers exactly and mlx_vlm to 0.997; all 92 160 packed expert tensors are byte-identical to the safetensors. | Use larger images. Re-check against a bf16 / 8-bit checkpoint if text reading matters. |
 | Decode kernels run 3–4× slower than in isolation (a3b, 4 GiB cap: GPU busy ~87 of ~143 ms/token; LM head 9–11 ms vs 2.8 ms). | Reproduced without the model (`tests/matvec_decode_bench.rs`, `matvec_decode_load_pattern`): ~1 ms GPU bursts separated by ~1 ms CPU gaps leave the GPU in a slow state. A spin kernel on a second queue during the gaps restores speed when the GPU is slow but costs 8–15 ms/token when it is not. | Fewer, longer GPU bursts per token; non-blocking keep-alive in the engine; wire `dequant_matvec_4bit_qmv` (+37–55% bandwidth in isolation) into `encode_matvec`. |
@@ -23,6 +23,30 @@ history of `.claude/memory/`, which is no longer tracked.
 ## Fixed
 
 ### Memory cap
+
+- **Nemotron-H went over the cap after a long prompt** (2026-12-26):
+  at 5 GiB with `-c 33000`, a 31,982-token prompt prefilled, then the
+  first decode failed with `peak footprint 5.05 GiB since open exceeds
+  cap 5.00 GiB (now 4.64 GiB)`. The 0.41 GiB over the current
+  footprint was one copy of the sequence state: `NhEngine::state_save`
+  built the snapshot in a temporary `Vec` (plus one per layer) and
+  then copied it into the caller's buffer, and the server's
+  end-of-prompt `checkpoint_pos` called it; at 32K tokens the state
+  is 0.42 GiB (48 MiB Mamba + 12 KiB of K / V per token).
+  `state_load` likewise decoded the whole snapshot into `Vec<f32>`s
+  before uploading. Measured on the tiny model at 15K / 30K tokens: the
+  peak rose exactly one state size (59 / 118 MiB) at each checkpoint.
+  Now both copy straight between the pool and the caller's buffer,
+  and a checkpoint (`NhEngine::checkpoint_save`, `NHC1`) keeps only
+  the Mamba state and the position — the K / V rows stay in the caches,
+  which only append past the position, and `restore_to` refuses
+  (`NoCheckpoint`) a checkpoint whose rows a later write below it
+  overwrote. A checkpoint slot is 48 MiB at any length, not 0.42 GiB at
+  33K (`checkpoint_size`). `long_prefill_checkpoint_stays_in_plan`
+  (`tests/nemotron_h_engine.rs`): 30,000 tokens, two checkpoints, a
+  restore, the peak stays within 2 MiB of the open peak. The pass's
+  host rows (embeddings, router logits, the logits row) are now in the
+  plan's `prefill_scratch` too.
 
 - **Prefill scratch outside the plan** (`bfd4070`). Every batched-prefill
   buffer was sized for 8192 tokens whatever `n_ctx` or the cap
@@ -138,6 +162,31 @@ history of `.claude/memory/`, which is no longer tracked.
 
 ### Speed
 
+- **Nemotron-H prefill read every expert's weights once per row**
+  (2026-12-26): a prefill bucket of `r` rows ran `matvec_n_tokens`,
+  which reads the 5.4 MB expert `r` times (12 rows on average at a
+  256-token chunk); `STREAMMOE_GPU_TIMING`, 1,058 tokens at 5 GiB: 7.5 s
+  of GPU in the experts, 15.7 s of expert reads, 26.3 s in all. Now a
+  bucket of several rows is one `qmm_t` GEMM on Metal
+  (`encode_dense_matmul_n_tokens`; one row — decode — keeps the matvec,
+  so decode is unchanged; `STREAMMOE_NH_EXPERT_MATVEC=1` for A/B):
+  2.5 s. Each pass still reads nearly every expert of every MoE layer,
+  so the default chunk went from 256 to 1024 tokens
+  (`STREAMMOE_NH_CHUNK`): 1,058 tokens at 51 / 73 / 102 tok/s with
+  chunks 256 / 512 / 1024, against 40 before. Tiny model: within
+  2.3e-6 of a step per token, as before. Real model: the three
+  standard answers identical at 4 GiB; 8K / 32K prompts 47 / 44 →
+  155 / 142 tok/s (at 4 GiB instead of 5).
+- **A Nemotron-H prompt that changed only at its end was prefilled
+  again from 0** (2026-12-26): the server checkpointed a prompt only
+  at its end, and the Mamba state cannot be cut back, so the same
+  8K-token document with a new question logged `0 reused (new)` and
+  took 170 s again. Now `streammoe-serve --prefix-checkpoint` (default
+  for `nh`) also checkpoints at the last multiple of 256 tokens at
+  least 64 before the end; with checkpoints of 48 MiB (Mamba state
+  only) both fit in 0.09 GiB at `-c 33000`, where one full snapshot
+  took 0.42. 8K: 7,680 reused, 292 prefilled in 4.7 s; 32K: 31,744
+  reused, 234 prefilled in 5.1 s.
 - **Nemotron-H decode ran its disk reads, GPU work and host waits one
   after another** (2026-12-26): each MoE layer waited for the router
   logits, copied hot-tier experts into the staging (under the tier's
@@ -434,7 +483,8 @@ history of `.claude/memory/`, which is no longer tracked.
   gather GEMM whatever `STREAMMOE_MOE_GATHER` says (its per-bucket
   matvec fallback is 4-bit only).
 - **Nemotron-H has no packed 3-bit experts**: its expert path is the
-  4-bit per-expert matvec (`NhEngine` refuses another expert size at
+  4-bit per-expert matvec (decode) and `qmm_t` GEMM (prefill buckets of
+  several rows) (`NhEngine` refuses another expert size at
   open), and the packed 3-bit gather kernel exists only at group 32
   while the model is group 64; `tools/get_model.py nh --3bit` is
   refused. Only its MoE layers have `packed_experts` files: a missing
@@ -759,6 +809,15 @@ history of `.claude/memory/`, which is no longer tracked.
   threadgroup became `#define`s compiled per shape.
 
 ### Measured dead ends — don't retry without new evidence
+
+- A chunked (SSD) Mamba-2 scan for Nemotron-H prefill: the token-by-
+  token scan is not what makes prefill slow. `STREAMMOE_NH_STAGE_SPLIT=1`
+  with `STREAMMOE_GPU_TIMING`, 1,058 tokens at 5 GiB (27.1 s): the scan
+  0.27 s (1%), the conv 0.01 s, the Mamba projections 0.54 s,
+  attention 0.12 s, the routed experts 9.3 s of GPU and their reads
+  16.0 s. The host chunked form stays within 3e-7 of the step form
+  over 4,096 tokens (`mamba::tests::step_matches_chunked_long`), so
+  MLX's chunked prefill and the engine agree at length too.
 
 - Predicting the next experts from a moving router score or recency:
   ties the previous-token guess (±1 pt) or loses.

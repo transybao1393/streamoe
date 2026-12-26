@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- **Nemotron-H over the memory cap after a long prompt**: the end-of-prompt checkpoint copied the whole sequence state once more on the host (0.42 GiB at 32K tokens), so a 32K prompt's first decode failed at 5 GiB. `state_save` / `state_load` now copy in place and checkpoints keep the Mamba state only.
+
 ### Added
 
 - **Qwen4-35B-A3B (experimental)**: feature `model-qwen4-35b-a3b`, `q4` in `tools/chat` and `tools/serve`, and a converter (`tools/model_layer/qwen4/convert.py`). It runs the Qwen3.8-Flash-Next code path with group-64 quantization and a BF16 router: 4.9–6.6 tok/s in 4–6 GiB on an 18 GB M3 Pro. Packed 3-bit experts are not supported for it yet.
@@ -10,6 +14,8 @@
 
 ### Changed
 
+- **Faster Nemotron-H prefill**: an expert's rows in a prefill chunk run as one 4-bit GEMM (`qmm_t`) instead of a matvec per row, and the default prefill chunk is 1024 tokens (`STREAMMOE_NH_CHUNK`, was 256). NVIDIA-Nemotron-3-Nano-30B-A3B: 40 → 102 tok/s on a 1,058-token prompt at 5 GiB, 142–155 tok/s on 8K–32K-token prompts at 4 GiB (was 44–47 at 5 GiB), the same answers. The larger chunk's buffers come out of the hot tier (decode 2–3% slower at 4 GiB; `STREAMMOE_NH_CHUNK=256` for the old trade).
+- **`streammoe-serve` reuses a prompt that changes only near its end** (`--prefix-checkpoint`, default for `nh`): a second checkpoint 64–320 tokens before the prompt's end, so the same long document with a new question prefills only the tail (32K tokens: 31,744 reused, 5 s instead of 12 minutes). Nemotron-H checkpoints now hold the Mamba state only (48 MiB at any length; the K / V rows stay in the cache).
 - **Faster Nemotron-H decode**: each MoE layer waits on the GPU once (for the router logits) instead of twice, hot-tier experts are bound in place instead of copied into the staging, and the shared expert and those experts run on the GPU while the other experts are read from disk. NVIDIA-Nemotron-3-Nano-30B-A3B: 6.5–7.1 → 8.5–9.2 tok/s at 4 GiB, 6.7–7.5 → 8.9–10.8 at 6 GiB, the same answers. `STREAMMOE_NH_STAGE_SPLIT=1` gives the experts their own waited command buffer for `STREAMMOE_GPU_TIMING`.
 - **Faster decode on the Flash-Next path**: when every expert gets one token (decode), 4-bit experts run as per-expert matvecs instead of MLX's gather GEMM, 4.5× less GPU time for that step. Qwen4-35B-A3B: 3.1–3.3 → 4.9–6.6 tok/s at 6 GiB, the same answers. `STREAMMOE_MOE_GATHER=1` restores the old path. Packed 3-bit is unchanged.
 - **`tools/get_model.py`: a model in one command.** `python3 -I tools/get_model.py qcn --3bit` checks the free disk, downloads the MLX build (resumable, every file's SHA-256 checked), converts it (one shard at a time where the converter allows, so peak disk is the model plus one shard), makes packed 3-bit experts one layer at a time and deletes the download, keeping the tokenizer. Rerunning continues where it stopped. No Hugging Face CLI needed.

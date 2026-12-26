@@ -42,6 +42,7 @@ Names follow `llama-server` where the meaning is the same.
 | `--fast-dir DIR` | none | a second, faster disk holding `DIR/root` (or `DIR/root-3bit`): whole layer files and/or a warm tier |
 | `--attn-threads N` | engine default | CPU attention threads |
 | `--no-prompt-checkpoint` | checkpoint on with `-np 1` | see [Prompt cache](#prompt-cache) |
+| `--prefix-checkpoint`, `--no-prefix-checkpoint` | on for `nh`, off otherwise | a second checkpoint before the prompt's end; see [Prompt cache](#prompt-cache) |
 | `--think` | off | thinking on by default (Qwen3.x; Qwen3-Next-Instruct has none) |
 | `--temp`, `--top-k`, `--top-p`, `--min-p` | 0.7, 20, 0.8, 0 | sampling defaults for requests that leave them out (Qwen's non-thinking settings) |
 | `--no-banner` | banner on | skip the startup logo; on a color terminal the plates animate for ~0.7 s (`STREAMMOE_NO_ANIM=1` draws it still); piped output, `NO_COLOR` or `TERM=dumb` get one plain line |
@@ -196,6 +197,19 @@ room comes out of the hot tier (0.22 GiB at 4096 positions, F32 KV);
 `--no-prompt-checkpoint` turns it off. With `-np` > 1 there is no
 checkpoint (the engine checkpoints the default request only).
 
+With `--prefix-checkpoint` the slot keeps a second checkpoint, at the
+last multiple of 256 tokens at least 64 tokens before the prompt's
+end (the prompt is prefilled up to there, checkpointed, then
+finished). A prompt that changes only in its last 64–320 tokens — a
+new question after the same long document, an edited last message —
+restores it and prefills only the tail; the log says `reused
+(checkpoint)`. It is on by default for Nemotron-H (`nh`), whose
+checkpoints hold its Mamba-2 state only (48 MiB at any length: the
+attention K / V rows stay in the cache, which only appends past the
+checkpoint), and off for the Qwen hybrids, whose checkpoints hold the
+whole KV cache (a second buffer of the size above). If the second
+buffer does not fit the cap, the server opens with one.
+
 ## `/metrics`
 
 Prometheus text, names prefixed `streammoe:` (llama-server's
@@ -219,6 +233,7 @@ footprint), `memory_cap_bytes`, `memory_cap_ratio` and
   the `tool` role.
 - Images (`image_url` parts; the chat page has the vision encoder),
   embeddings, `logprobs`, `n` > 1, `echo` and `suffix`.
-- Partial-prefix reuse between a slot's checkpoint and its end, and
-  checkpoints with `-np` > 1.
+- Reuse at an arbitrary point between a slot's checkpoints (only the
+  checkpointed positions can be restored), and checkpoints with
+  `-np` > 1.
 - Switching the model, precision or cap without a restart.
