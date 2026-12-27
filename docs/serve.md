@@ -46,6 +46,7 @@ Names follow `llama-server` where the meaning is the same.
 | `--spec`, `--spec-min-match N` | off, 8 | prompt-lookup speculative decoding for greedy requests, `-np 1` only ([chat page notes](chat-page.md#speculative-decoding---spec)) |
 | `--fast-dir DIR` | none | a second, faster disk holding `DIR/root` (or `DIR/root-3bit`): whole layer files and/or a warm tier |
 | `--attn-threads N` | engine default | CPU attention threads |
+| `--overhead-mib N` | 512 | room the cap keeps for memory the budget plan doesn't itemize (Metal / driver state, heap); less gives the hot tier more |
 | `--no-prompt-checkpoint` | checkpoint on with `-np 1` | see [Prompt cache](#prompt-cache) |
 | `--prefix-checkpoint`, `--no-prefix-checkpoint` | on for `nh`, off otherwise | a second checkpoint before the prompt's end; see [Prompt cache](#prompt-cache) |
 | `--checkpoint-every N` | 4096 for `nh`, 0 (off) otherwise | `-np 1`: also checkpoint a long prompt every N tokens, as many as 1/16 of the cap holds; see [Prompt cache](#prompt-cache) |
