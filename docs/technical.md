@@ -802,6 +802,30 @@ Nemotron-H (`nemotron_h`, feature `model-nemotron-h-30b-a3b`, `--features nh` in
   Everything but attention grows with the prompt (×4 per ×4 tokens); prefill attention grows 19× from 8K to 32K and 22× from 32K to 128K, a bit worse than the quadratic 16×. The `head_dim` 128 prefill SDPA (`attn_sdpa_causal_flash_va_hd128`) runs one threadgroup per 8 query rows per query head: each K / V row is read once per 8 rows of each of the 32 query heads, though 16 of them share each KV head; at 128K it does 8.1e14 FLOP in 931 s, 0.87 TFLOP/s, about 13% of the GPU's f32 peak (~6.4 TFLOP/s). Decode runs the same kernel with one query row: 32 threadgroups, each walking its KV head's whole prefix alone, 7 of its 8 query rows empty; at 32K that is 52 ms for 0.38 GiB of K / V (7 GB/s). Decode wall per token (traced) goes 172 → 197 → 206 ms from 8K to 128K; untraced the story decodes at 7.4, 6.3 and 4.5–4.6 tok/s.
 
   What faster attention needs, and what it would give (estimates, not measured): **decode**, a split-K kernel (flash-decoding): the prefix cut into blocks across many threadgroups, each threadgroup serving all 16 query heads of one KV head so each K / V row is read once per token, then a small reduce; reading F16 / Turbo rows directly would also drop the per-token dequant into the f32 scratch. At memory speed (~100 GB/s) that is ~4 ms at 32K and ~8–15 ms at 128K instead of 52 and 92: decode about 6.3 → 7.5 tok/s at 32K and 4.6 → 6–7 tok/s at 128K. **Prefill**, a query tile of 32–64 rows with the 16 query heads of a KV head folded into the threadgroup (each staged K / V block used for 16× more rows), `simdgroup_matrix` 8×8 products for QK^T and PV, F16 K / V with f32 accumulation (as MLX's steel attention does, reaching about half of peak): 3–4× faster attention, so 128K prefill about 1,234 → 550–600 s (~220 tok/s) and 32K 131 → ~100 s (~320 tok/s).
+- **Attention kernels for long contexts (2026-12-27)**: Nemotron-H's attention is now its own op (`FamOp::Attn`, `model_layer/nemotron_h/engine_exec.rs`) with two Metal kernels. Rows are (token, query head) pairs; a simdgroup takes 8 rows, 8 of the 16 query heads that share a KV head at one token, so they share the causal mask and every K / V fragment. **`nh_attn_tg`** (passes of more than 4 tokens): 8 simdgroups (64 rows, 4 tokens × 16 heads) stage each 16-key K / V block in threadgroup memory once, rows past the threadgroup's last key zeroed. **`nh_attn_rows`** (decode): the simdgroups read K / V from the device, apart, and the prefix is split across ~500 threadgroups (at least 256 keys a split, within a 4 MiB scratch) whose partial results `nh_attn_reduce` merges. Both read Q from the cache and keep O in registers. Other shapes (the tiny model's 2 heads per KV head) and the CPU backend run the graph's SDPA; `STREAMMOE_NH_ATTN=sdpa` forces it on Metal. Checked against an f64 reference on random Q / K / V at the real shape (32 / 2 heads, `head_dim` 128; decode with 1–241 splits, tails off the tiles, passes from position 0): max error 2.8e-7 (the old kernel: up to 2.8e-7).
+
+  The kernels alone (`attn_tests::nh_attn_bench`, one attention layer, M3 Pro):
+
+  | Shape | Old SDPA | New | |
+  | --- | --- | --- | --- |
+  | decode, 8K context | 0.89 ms | 0.24 ms | ×3.6 |
+  | decode, 32K | 3.09 ms | 0.80 ms | ×3.8 |
+  | decode, 128K | 12.4 ms | 2.77 ms | ×4.5 |
+  | 1,024 tokens at 7K–8K | 62.6 ms | 40.5 ms | ×1.5 |
+  | 1,024 tokens at 31K–32K | 547 ms | 169 ms | ×3.2 |
+  | 4,096 tokens at 124K–128K | 9.81 s | 2.78 s | ×3.5 (3.1 TFLOPS) |
+
+  What did not pay: a simdgroup holding Q in registers (the first version, 1.3× at 128K prefill: K / V device reads took half the time, the math little); two 8-row tiles a simdgroup (twice slower: registers spill); 16 simdgroups a threadgroup or room for them (slower: more threadgroup memory, fewer threadgroups resident). Staging pays for prefill, not for decode, whose split threadgroups hold only 16 rows.
+
+  On the real model (*setup as the 128K bullet above: M3 Pro 18 GB, other apps open, internal SSD, `streammoe-serve` default flags, one slot, greedy, cap 4 GiB, a fresh server per row, one run each*):
+
+  | Prompt | Prefill before → now | Answer (8 tokens) | Story decode before → now | Same document, new question |
+  | --- | --- | --- | --- | --- |
+  | 7,976 tokens (`-c 33000`) | 293 → **315 tok/s** (25 s) | 7.33 tok/s | 7.36 → **9.91 tok/s** | 292 prefilled in 3.9 s |
+  | 31,982 tokens (`-c 33000`) | 245 → **336 tok/s** (95 s) | 7.40 tok/s | 6.27 → **9.21 tok/s** | 234 prefilled in 4.0 s |
+  | 127,976 tokens (`-c 131500`, `--kv f16`, 50% deep) | 104 → **220 tok/s** (1,234 → 582 s) | 3.90 → 5.66 tok/s | 4.63 → **6.90 tok/s** | 228 prefilled in 4.8 s |
+
+  Every answer and story is word for word the earlier run's, and the passphrase is found in all three; the three short prompts (n_ctx 4096) give the same answers too. Against MLX layer by layer (`compare_layerwise.py`, the bullet below): 34 tokens + 8 decoded, 42 rows, cosine 1.000000, relative error max 4.9e-6, top-1 42 / 42; the 1,043-token summary + 8, 1,051 rows, cosine min 1.000000, max 8.1e-6, top-1 1,051 / 1,051 (the router near-tie of the earlier run did not occur this time). Decode at 8K–32K is now as fast as after a short prompt; at 128K attention is no longer most of a token, and with `--kv f16` each token still dequantizes the whole prefix into the f32 scratch (about 2.4 GB of reads and writes a token at 128K).
 - **Logits against MLX at full size (2026-12-26)**: `tools/model_layer/nemotron_h/compare_layerwise.py` runs mlx-lm's own Nemotron-H layers in f32 one at a time from the converted files (the MLX safetensors were deleted after conversion; the converter copies their 4-bit codes, scales and biases byte for byte), only the routed experts the router picked dequantized, peak 1.1–2.0 GiB; `nhdump` writes the engine's rows (cap 4 GiB, token by token, then `eval_prompt`). Teacher-forced on the engine's greedy tokens:
 
   | Prompt | Rows | Cosine (min) | Relative error max / median | Top-1 same | Top-5 overlap | `eval_prompt` last row |
@@ -825,13 +849,11 @@ Nemotron-H (`nemotron_h`, feature `model-nemotron-h-30b-a3b`, `--features nh` in
   cross-layer guess (+34% decode) and packed 3-bit experts (+23%,
   KL 0.025) landed; next are images and MTP speculative decoding
   ([notes](design-notes.md#qwen38-flash-next)).
-- **Nemotron-H long contexts**: attention is now the limit (76% of a
-  128K prefill, 81% of a decode token at 128K). Next: a split-K
-  decode attention kernel (estimated 4.6 → 6–7 tok/s at 128K), then a
-  prefill kernel with larger query tiles and the 16 query heads of a
-  KV head in one threadgroup (128K prefill ~20 → ~10 min), then a
-  sharper read-ahead guess. All Nemotron-H numbers are from the
-  internal SSD.
+- **Nemotron-H long contexts**: the attention kernels landed (128K
+  prefill 20.6 → 9.7 min, decode 4.6 → 6.9 tok/s). Next: compact KV
+  read by the kernel directly (no dequantized copy of the prefix per
+  token), then a sharper read-ahead guess. All Nemotron-H numbers are
+  from the internal SSD.
 - **Router policy and per-expert precision**: per expert, 4-bit, 3-bit
   or skip, chosen at run time.
 - **Fewer, longer GPU bursts**: more than half of each token is GPU
