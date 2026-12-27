@@ -43,6 +43,8 @@
 //! request, multi-token decode passes, packed 3-bit experts, rewinding
 //! to a middle position.
 
+#[cfg(all(test, target_os = "macos"))]
+mod attn_tests;
 pub mod config;
 pub(crate) mod ctx;
 pub mod engine;

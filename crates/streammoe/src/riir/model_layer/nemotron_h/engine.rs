@@ -32,7 +32,7 @@ use std::path::Path;
 use rayon::prelude::*;
 
 use super::config::{nh_config, NhConfig, NhLayer};
-use super::engine_exec::{retag, run_steps, run_steps_nowait, ExpertSrc, FBuf, FamOp, NhExec, Step};
+use super::engine_exec::{retag, run_steps, run_steps_nowait, ExpertSrc, FBuf, FamOp, NhExec, Step, ATTN_PART_FLOATS};
 use super::prefetch::{Ahead, NhPrefetch};
 use crate::riir::backend::buftype::Buf;
 use crate::riir::backend::{BufId, BufferPool, GraphError, Op, WeightRef};
@@ -339,6 +339,8 @@ struct Bufs {
     /// logits on this MoE layer's input (one row).
     g_normed: FBuf,
     g_router: FBuf,
+    /// Attention's split-key scratch ([`ATTN_PART_FLOATS`]).
+    attn_part: FBuf,
 }
 
 /// Layer-major window buffers ([`NhEngine::forward_window`]), `window`
@@ -450,10 +452,10 @@ pub fn plan_bytes_fmt(n_ctx: usize, chunk: usize, slots: usize, expert_size: usi
     let (n, h) = (chunk as u64, c.hidden as u64);
     let rows = n * c.top_k as u64;
     // h, normed, block, s_down; router, s_up; the shared A–D; b_tok,
-    // b_wts; the logits row.
+    // b_wts; the logits row; attention's split scratch.
     let shared: u64 = shared_sizes(&c, chunk).iter().map(|&x| x as u64).sum();
     let per_row = 4 * h + c.num_experts as u64 + c.shared_intermediate as u64;
-    let scratch = 4 * (n * per_row + shared + 2 * rows + c.vocab as u64);
+    let scratch = 4 * (n * per_row + shared + 2 * rows + c.vocab as u64 + ATTN_PART_FLOATS as u64);
     // Host rows a pass holds while it runs: the embedded tokens, one
     // MoE layer's router logits, the logits row read back.
     let host = 4 * (n * (h + c.num_experts as u64) + c.vocab as u64);
@@ -662,6 +664,7 @@ impl<B: NhExec> NhEngine<B> {
             logits: alloc(b, cfg.vocab, "nh.logits")?,
             g_normed: alloc(b, h, "nh.guess_normed")?,
             g_router: alloc(b, cfg.num_experts, "nh.guess_router")?,
+            attn_part: alloc(b, ATTN_PART_FLOATS, "nh.attn_part")?,
         };
         let window = fit_window(window, n_ctx, chunk);
         let win = if window > 0 {
@@ -1078,20 +1081,19 @@ impl<B: NhExec> NhEngine<B> {
                 }));
             }
         }
-        steps.push(Step::G(Op::SdpaCausalTiled {
-            label: "nh.attn.sdpa",
-            q: t(bu.q),
-            k: t(k_cache),
-            v: t(v_cache),
-            attn_out: t(bu.attn),
+        steps.push(Step::F(FamOp::Attn {
+            q: bu.q,
+            k: k_cache,
+            v: v_cache,
+            out: bu.attn,
+            part: bu.attn_part,
             n_tokens: nt,
             num_heads: c.attn_heads as u32,
             heads_per_kv: (c.attn_heads / c.kv_heads) as u32,
             head_dim: c.head_dim as u32,
             kv_dim: kvd as u32,
             kv_start: self.pos as u32,
-            kv_len_total: self.pos as u32 + nt,
-            softmax_scale: 1.0 / (c.head_dim as f32).sqrt(),
+            scale: 1.0 / (c.head_dim as f32).sqrt(),
         }));
         steps.push(matvec("nh.attn.o_proj", a.o, bu.attn, bu.block, qd, c.hidden, nt));
         steps.push(Step::F(FamOp::Add { dst: bu.h, src: bu.block, n: nt * c.hidden as u32 }));
