@@ -1050,6 +1050,10 @@ impl<B: NhExec> NhEngine<B> {
         // — the qwen3_5_moe full-attention path's order).
         let (k_cache, v_cache) = self.kv_scratch.unwrap_or((k_store, v_store));
         let (qd, kvd) = (c.q_dim(), c.kv_dim());
+        // The F16 cache read in place: no dequantized copy of the prefix.
+        let hpk = (c.attn_heads / c.kv_heads) as u32;
+        let direct = self.kv_fmt == KvFormat::F16
+            && super::engine_exec::attn_reads_f16::<B>(c.head_dim as u32, hpk, self.pos as u32 + nt);
         steps.push(matvec("nh.attn.q_proj", a.q, bu.normed, bu.q, c.hidden, qd, nt));
         steps.push(matvec("nh.attn.k_proj", a.k, bu.normed, bu.k, c.hidden, kvd, nt));
         steps.push(matvec("nh.attn.v_proj", a.v, bu.normed, bu.v, c.hidden, kvd, nt));
@@ -1068,6 +1072,9 @@ impl<B: NhExec> NhEngine<B> {
                 ("nh.attn.kv_quant", true, self.pos as u32, nt),
                 ("nh.attn.kv_dequant", false, 0, self.pos as u32 + nt),
             ] {
+                if direct && !quantize {
+                    continue;
+                }
                 steps.push(Step::G(Op::KvConvertRows {
                     label,
                     quantize,
@@ -1081,10 +1088,12 @@ impl<B: NhExec> NhEngine<B> {
                 }));
             }
         }
+        let (k_read, v_read) = if direct { (k_store, v_store) } else { (k_cache, v_cache) };
         steps.push(Step::F(FamOp::Attn {
             q: bu.q,
-            k: k_cache,
-            v: v_cache,
+            k: k_read,
+            v: v_read,
+            kv_f16: direct,
             out: bu.attn,
             part: bu.attn_part,
             n_tokens: nt,

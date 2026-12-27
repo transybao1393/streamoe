@@ -119,7 +119,7 @@ fn run_new(fam: &NhKernels, plan: AttnPlan, c: &Case, reps: u32) -> f64 {
     let t0 = Instant::now();
     for _ in 0..reps {
         let scale = 1.0 / (D as f32).sqrt();
-        fam.encode_attn_with(plan, cmd, &c.q, &c.k, &c.v, &c.out, &c.part, c.n, HEADS, HPK, KV_DIM, c.start, scale);
+        fam.encode_attn_with(plan, cmd, &c.q, &c.k, &c.v, false, &c.out, &c.part, c.n, HEADS, HPK, KV_DIM, c.start, scale);
     }
     cmd.commit();
     cmd.wait_until_completed();
@@ -182,6 +182,44 @@ fn nh_attn_matches_reference() {
             eprintln!("n {n:4} start {start:5} {p:?}: max err new {e_new:.2e}, old {e_old:.2e}");
             assert!(got.iter().all(|x| x.is_finite()), "n {n} start {start} {p:?}: non-finite output");
             assert!(e_new < 2e-5, "n {n} start {start} {p:?}: max err {e_new}");
+        }
+    }
+}
+
+/// The f16 kernels on f16 rows give exactly what the f32 kernels give on
+/// the same values widened to f32 (the F16 cache read in place vs its
+/// dequantized copy), on both kernels and with split keys.
+#[test]
+fn nh_attn_f16_rows_match_f32_rows_bitwise() {
+    use crate::riir::attn::kv_quant::{f16_to_f32, f32_to_f16};
+    let dev = Device::system_default().expect("no Metal device");
+    let fam = NhKernels::new(&dev).unwrap();
+    for (i, &(n, start)) in [(1, 7), (1, 100), (1, 5000), (3, 40), (37, 0), (64, 1000), (200, 300)].iter().enumerate() {
+        let (c, _, k, v) = case(n, start, 0x51ED_2701 + i as u64);
+        let half = |x: &[f32]| -> (Vec<u16>, Vec<f32>) {
+            let h: Vec<u16> = x.iter().map(|&a| f32_to_f16(a)).collect();
+            let w = h.iter().map(|&b| f16_to_f32(b)).collect();
+            (h, w)
+        };
+        let ((kh, kw), (vh, vw)) = (half(&k), half(&v));
+        let hbuf = |h: &[u16]| dev.new_buffer_with_data(h.as_ptr().cast(), (h.len() * 2) as u64, MTLResourceOptions::StorageModeShared);
+        let (k16, v16) = (hbuf(&kh), hbuf(&vh));
+        let (k32, v32) = (buf(&dev, &kw), buf(&dev, &vw));
+        let len = (n * HEADS * D) as usize;
+        let scale = 1.0 / (D as f32).sqrt();
+        for staged in [true, false] {
+            let p = plan(&c, staged);
+            let mut outs = Vec::new();
+            for (kb, vb, f16) in [(&k32, &v32, false), (&k16, &v16, true)] {
+                let queue = c.dev.new_command_queue();
+                let cmd = queue.new_command_buffer();
+                fam.encode_attn_with(p, cmd, &c.q, kb, vb, f16, &c.out, &c.part, c.n, HEADS, HPK, KV_DIM, c.start, scale);
+                cmd.commit();
+                cmd.wait_until_completed();
+                outs.push(read(&c.out, len));
+            }
+            let same = outs[0].iter().zip(&outs[1]).filter(|(a, b)| a.to_bits() == b.to_bits()).count();
+            assert_eq!(same, len, "n {n} start {start} {p:?}: {} of {len} values differ", len - same);
         }
     }
 }

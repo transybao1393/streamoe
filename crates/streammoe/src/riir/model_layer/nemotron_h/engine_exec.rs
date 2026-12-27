@@ -126,10 +126,13 @@ pub enum FamOp {
     /// when `head_dim` is 128, `heads_per_kv` a multiple of 8 and at
     /// least 8 rows are filled (`STREAMMOE_NH_ATTN=sdpa` keeps the graph
     /// kernel). `part`: [`ATTN_PART_FLOATS`] floats for split keys.
+    /// `kv_f16`: `k` / `v` hold f16 rows (the F16 cache, read in place;
+    /// Metal `nh_attn` only, see [`attn_reads_f16`]), else f32.
     Attn {
         q: FBuf,
         k: FBuf,
         v: FBuf,
+        kv_f16: bool,
         out: FBuf,
         part: FBuf,
         n_tokens: u32,
@@ -166,6 +169,24 @@ impl FamOp {
     }
 }
 
+/// Whether a backend's [`FamOp::Attn`] reads an F16 cache in place
+/// (`kv_f16`) for a pass ending at `kv_end` rows: Metal `nh_attn` only
+/// (the shapes it runs, at least 8 rows); otherwise the engine
+/// dequantizes the cache into the f32 scratch first.
+/// `STREAMMOE_NH_KV_DIRECT=0` keeps the dequantized copy (A/B).
+pub fn attn_reads_f16<B: NhExec>(head_dim: u32, heads_per_kv: u32, kv_end: u32) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    B::READS_F16_KV
+        && *ON.get_or_init(|| !std::env::var("STREAMMOE_NH_KV_DIRECT").is_ok_and(|v| v == "0"))
+        && attn_nh_kernel(head_dim, heads_per_kv, kv_end)
+}
+
+/// Whether Metal runs [`FamOp::Attn`] with `nh_attn` (else the graph's
+/// SDPA).
+fn attn_nh_kernel(head_dim: u32, heads_per_kv: u32, kv_end: u32) -> bool {
+    head_dim == ATTN_HEAD_DIM && heads_per_kv % 8 == 0 && kv_end >= 8 && !attn_graph_sdpa()
+}
+
 /// `STREAMMOE_NH_ATTN=sdpa`: attention through the graph's SDPA kernel,
 /// not `nh_attn` (A/B only).
 fn attn_graph_sdpa() -> bool {
@@ -199,6 +220,9 @@ pub trait NhExec: Backend<Error = GraphError> {
     /// Whether [`Self::fam_ext`] binds hot-tier buffers in place (Metal);
     /// the CPU backend copies hot experts into the staging instead.
     const BINDS_EXT: bool;
+    /// Whether [`FamOp::Attn`] can read f16 K / V rows
+    /// ([`attn_reads_f16`]).
+    const READS_F16_KV: bool;
     /// The [`ExpertSrc::Ext`] index of `buf` (a hot-tier chunk), added
     /// to the family's table on first use. Only called when
     /// [`Self::BINDS_EXT`].
@@ -456,11 +480,25 @@ inline void nh_scale_rows(thread simdgroup_float8x8* mo, float v, threadgroup fl
     }
 }
 
+// An 8x8 K / V fragment from f32 rows, or from f16 rows widened to f32
+// (exact: the f16 cache's values, as its f32 dequantized copy holds).
+inline void nh_load_kv(thread simdgroup_float8x8& m, device const float* p, ulong ld, bool tr) {
+    simdgroup_load(m, p, ld, ulong2(0, 0), tr);
+}
+inline void nh_load_kv(thread simdgroup_float8x8& m, device const half* p, ulong ld, bool tr) {
+    simdgroup_half8x8 h;
+    simdgroup_load(h, p, ld, ulong2(0, 0), tr);
+    // A lane holds two values of the fragment, at the same places in
+    // either type (MLX's frag_type cast).
+    reinterpret_cast<thread float2&>(m.thread_elements()) = float2(reinterpret_cast<thread half2&>(h.thread_elements()));
+}
+
 // RT tiles a simdgroup share its K / V loads; RT = 2 spills registers
-// (twice slower on an M3 Pro), so only RT = 1 is built.
-template <uint RT>
+// (twice slower on an M3 Pro), so only RT = 1 is built. T: the K / V
+// rows' type (float, or half for the f16 cache).
+template <uint RT, typename T>
 inline void nh_attn_impl(
-    device const float* Q, device const float* K, device const float* V,
+    device const float* Q, device const T* K, device const T* V,
     device float* out, device float* part, constant NhAttnArgs& a,
     threadgroup float* ss, threadgroup float* dg,
     uint3 tg, uint sg, uint nsg, uint lane)
@@ -482,8 +520,8 @@ inline void nh_attn_impl(
         end[rt] = tv[rt] ? min(lo + a.split_len, a.start_pos + t + 1) : lo;
         hi = max(hi, end[rt]);
     }
-    device const float* Kh = K + kvh * NA_D;
-    device const float* Vh = V + kvh * NA_D;
+    device const T* Kh = K + kvh * NA_D;
+    device const T* Vh = V + kvh * NA_D;
 
     simdgroup_float8x8 mo[RT][NA_D / 8];
     float M[RT], S[RT];
@@ -515,7 +553,7 @@ inline void nh_attn_impl(
             for (uint i = 0; i < 4; i++) {
                 if (i >= ntile) break;
                 simdgroup_float8x8 mk;
-                simdgroup_load(mk, Kh + (ulong)base[i] * a.kv_dim + k * 8, a.kv_dim, ulong2(0, 0), true);
+                nh_load_kv(mk, Kh + (ulong)base[i] * a.kv_dim + k * 8, a.kv_dim, true);
                 for (uint rt = 0; rt < RT; rt++)
                     if (tv[rt]) simdgroup_multiply_accumulate(acc[rt][i], mq[rt], mk, acc[rt][i]);
             }
@@ -560,10 +598,10 @@ inline void nh_attn_impl(
             simdgroup_float8x8 mp[RT];
             for (uint rt = 0; rt < RT; rt++)
                 if (tv[rt]) simdgroup_load(mp[rt], ss + rt * 8 * NA_C + 8 * i, NA_C);
-            device const float* pv = Vh + (ulong)base[i] * a.kv_dim;
+            device const T* pv = Vh + (ulong)base[i] * a.kv_dim;
             for (uint k = 0; k < NA_D / 8; k++) {
                 simdgroup_float8x8 mv;
-                simdgroup_load(mv, pv + k * 8, a.kv_dim);
+                nh_load_kv(mv, pv + k * 8, a.kv_dim, false);
                 for (uint rt = 0; rt < RT; rt++)
                     if (tv[rt]) simdgroup_multiply_accumulate(mo[rt][k], mp[rt], mv, mo[rt][k]);
             }
@@ -589,11 +627,11 @@ inline void nh_attn_impl(
     }
 }
 
-#define NH_ATTN_ENTRY(NAME, RT)                                               \
+#define NH_ATTN_ENTRY(NAME, RT, T)                                            \
 kernel void NAME(                                                             \
     device const float* Q    [[buffer(0)]],                                   \
-    device const float* K    [[buffer(1)]],                                   \
-    device const float* V    [[buffer(2)]],                                   \
+    device const T*     K    [[buffer(1)]],                                   \
+    device const T*     V    [[buffer(2)]],                                   \
     device float*       out  [[buffer(3)]],                                   \
     device float*       part [[buffer(4)]],                                   \
     constant NhAttnArgs& a   [[buffer(5)]],                                   \
@@ -604,11 +642,12 @@ kernel void NAME(                                                             \
 {                                                                             \
     threadgroup float ss_all[8 * RT * 8 * NA_C];                              \
     threadgroup float dg_all[8 * 64];                                         \
-    nh_attn_impl<RT>(Q, K, V, out, part, a, ss_all + sg * RT * 8 * NA_C,      \
+    nh_attn_impl<RT, T>(Q, K, V, out, part, a, ss_all + sg * RT * 8 * NA_C,   \
                      dg_all + sg * 64, tg, sg, nsg, lane);                    \
 }
 
-NH_ATTN_ENTRY(nh_attn_rows, 1)
+NH_ATTN_ENTRY(nh_attn_rows, 1, float)
+NH_ATTN_ENTRY(nh_attn_rows_h, 1, half)
 
 // Each K / V block staged once per threadgroup: the threads load it into
 // threadgroup memory together (rows past the threadgroup's last key
@@ -619,23 +658,14 @@ NH_ATTN_ENTRY(nh_attn_rows, 1)
 // 8 simdgroups beat 4 and 16).
 constant uint NS_C = 16;   // keys per staged block: 2 tiles of 8
 
-kernel void nh_attn_tg(
-    device const float* Q    [[buffer(0)]],
-    device const float* K    [[buffer(1)]],
-    device const float* V    [[buffer(2)]],
-    device float*       out  [[buffer(3)]],
-    device float*       part [[buffer(4)]],
-    constant NhAttnArgs& a   [[buffer(5)]],
-    uint3 tg   [[threadgroup_position_in_grid]],
-    uint  sg   [[simdgroup_index_in_threadgroup]],
-    uint  nsg  [[simdgroups_per_threadgroup]],
-    uint  lane [[thread_index_in_simdgroup]],
-    uint  lid  [[thread_index_in_threadgroup]])
+template <typename T>
+inline void nh_attn_tg_impl(
+    device const float* Q, device const T* K, device const T* V,
+    device float* out, device float* part, constant NhAttnArgs& a,
+    threadgroup float4* ks4, threadgroup float4* vs4,
+    threadgroup float* ss_all, threadgroup float* dg_all,
+    uint3 tg, uint sg, uint nsg, uint lane, uint lid)
 {
-    threadgroup float4 ks4[NS_C * NA_D / 4];
-    threadgroup float4 vs4[NS_C * NA_D / 4];
-    threadgroup float ss_all[8 * 8 * NS_C];
-    threadgroup float dg_all[8 * 64];
     threadgroup const float* ks = (threadgroup const float*)ks4;
     threadgroup const float* vs = (threadgroup const float*)vs4;
     threadgroup float* ss = ss_all + sg * 8 * NS_C;
@@ -652,8 +682,8 @@ kernel void nh_attn_tg(
     // The threadgroup's last token bounds its keys.
     const uint t_last = (min(tg0 + nsg * 8, nrows) - 1) / a.hpk;
     const uint hi = min(lo + a.split_len, a.start_pos + t_last + 1);
-    device const float* Kh = K + kvh * NA_D;
-    device const float* Vh = V + kvh * NA_D;
+    device const T* Kh = K + kvh * NA_D;
+    device const T* Vh = V + kvh * NA_D;
     const uint nthr = nsg * 32;
 
     simdgroup_float8x8 mo[NA_D / 8];
@@ -667,8 +697,8 @@ kernel void nh_attn_tg(
             float4 kv = float4(0.0f), vv = float4(0.0f);
             if (c0 + row < hi) {
                 const ulong off = (ulong)(c0 + row) * a.kv_dim;
-                kv = ((device const float4*)(Kh + off))[col];
-                vv = ((device const float4*)(Vh + off))[col];
+                kv = float4(((device const vec<T, 4>*)(Kh + off))[col]);
+                vv = float4(((device const vec<T, 4>*)(Vh + off))[col]);
             }
             ks4[e] = kv;
             vs4[e] = vv;
@@ -739,6 +769,31 @@ kernel void nh_attn_tg(
         pms[1] = S;
     }
 }
+
+#define NH_ATTN_TG_ENTRY(NAME, T)                                             \
+kernel void NAME(                                                             \
+    device const float* Q    [[buffer(0)]],                                   \
+    device const T*     K    [[buffer(1)]],                                   \
+    device const T*     V    [[buffer(2)]],                                   \
+    device float*       out  [[buffer(3)]],                                   \
+    device float*       part [[buffer(4)]],                                   \
+    constant NhAttnArgs& a   [[buffer(5)]],                                   \
+    uint3 tg   [[threadgroup_position_in_grid]],                              \
+    uint  sg   [[simdgroup_index_in_threadgroup]],                            \
+    uint  nsg  [[simdgroups_per_threadgroup]],                                \
+    uint  lane [[thread_index_in_simdgroup]],                                 \
+    uint  lid  [[thread_index_in_threadgroup]])                               \
+{                                                                             \
+    threadgroup float4 ks4[NS_C * NA_D / 4];                                  \
+    threadgroup float4 vs4[NS_C * NA_D / 4];                                  \
+    threadgroup float ss_all[8 * 8 * NS_C];                                   \
+    threadgroup float dg_all[8 * 64];                                         \
+    nh_attn_tg_impl<T>(Q, K, V, out, part, a, ks4, vs4, ss_all, dg_all,       \
+                       tg, sg, nsg, lane, lid);                               \
+}
+
+NH_ATTN_TG_ENTRY(nh_attn_tg, float)
+NH_ATTN_TG_ENTRY(nh_attn_tg_h, half)
 
 // The splits of nh_attn merged: one threadgroup per row, a thread per
 // value; splits in order.
@@ -862,6 +917,8 @@ pub struct NhKernels {
     scatter_add: ComputePipelineState,
     attn_rows: ComputePipelineState,
     attn_tg: ComputePipelineState,
+    attn_rows_h: ComputePipelineState,
+    attn_tg_h: ComputePipelineState,
     attn_reduce: ComputePipelineState,
     /// Outside buffers [`ExpertSrc::Ext`] indexes (hot-tier chunks: a
     /// handful, fixed for the tier's life).
@@ -900,6 +957,8 @@ impl NhKernels {
             scatter_add: p("nh_scatter_add")?,
             attn_rows: p("nh_attn_rows")?,
             attn_tg: p("nh_attn_tg")?,
+            attn_rows_h: p("nh_attn_rows_h")?,
+            attn_tg_h: p("nh_attn_tg_h")?,
             attn_reduce: p("nh_attn_reduce")?,
             ext: RefCell::new(Vec::new()),
         })
@@ -1097,7 +1156,8 @@ impl NhKernels {
     /// `nh_attn_tg` or `nh_attn_rows` (and `nh_attn_reduce` when the plan
     /// splits the keys): `q` / `out` `[n_tokens, num_heads, 128]`, `k` /
     /// `v` `[.., kv_dim]` with rows `[0, start_pos + n_tokens)` filled
-    /// (at least 8), `part` [`ATTN_PART_FLOATS`] floats.
+    /// (at least 8), f16 rows when `f16`, `part` [`ATTN_PART_FLOATS`]
+    /// floats.
     #[allow(clippy::too_many_arguments)]
     pub fn encode_attn(
         &self,
@@ -1105,6 +1165,7 @@ impl NhKernels {
         q: &BufferRef,
         k: &BufferRef,
         v: &BufferRef,
+        f16: bool,
         out: &BufferRef,
         part: &BufferRef,
         n_tokens: u32,
@@ -1115,7 +1176,7 @@ impl NhKernels {
         scale: f32,
     ) -> AttnPlan {
         let plan = attn_plan(n_tokens, num_heads, hpk, start_pos + n_tokens, ATTN_PART_FLOATS);
-        self.encode_attn_with(plan, cmd, q, k, v, out, part, n_tokens, num_heads, hpk, kv_dim, start_pos, scale);
+        self.encode_attn_with(plan, cmd, q, k, v, f16, out, part, n_tokens, num_heads, hpk, kv_dim, start_pos, scale);
         plan
     }
 
@@ -1128,6 +1189,7 @@ impl NhKernels {
         q: &BufferRef,
         k: &BufferRef,
         v: &BufferRef,
+        f16: bool,
         out: &BufferRef,
         part: &BufferRef,
         n_tokens: u32,
@@ -1153,7 +1215,12 @@ impl NhKernels {
         let args = (&a as *const AttnArgs).cast();
         let asz = std::mem::size_of::<AttnArgs>() as u64;
         let enc = cmd.new_compute_command_encoder();
-        enc.set_compute_pipeline_state(if plan.staged { &self.attn_tg } else { &self.attn_rows });
+        enc.set_compute_pipeline_state(match (plan.staged, f16) {
+            (true, false) => &self.attn_tg,
+            (false, false) => &self.attn_rows,
+            (true, true) => &self.attn_tg_h,
+            (false, true) => &self.attn_rows_h,
+        });
         enc.set_buffer(0, Some(q), 0);
         enc.set_buffer(1, Some(k), 0);
         enc.set_buffer(2, Some(v), 0);
@@ -1188,6 +1255,7 @@ impl NhExec for MetalBackend {
     }
 
     const BINDS_EXT: bool = true;
+    const READS_F16_KV: bool = true;
 
     fn fam_ext(&self, k: &NhKernels, buf: &metal::Buffer) -> u32 {
         let mut ext = k.ext.borrow_mut();
@@ -1254,11 +1322,12 @@ impl NhExec for MetalBackend {
                 k.encode_scatter_add(cmd, h(src), h(idx), h(wts), idx_off, h(dst), dst_off, width, n_rows)
             }
             FamOp::Copy { dst, dst_off, src, src_off, n } => k.encode_copy(cmd, h(dst), dst_off, h(src), src_off, n),
-            FamOp::Attn { q, k: kb, v, out, part, n_tokens, num_heads, heads_per_kv, head_dim, kv_dim, kv_start, scale } => {
-                if head_dim != ATTN_HEAD_DIM || heads_per_kv % 8 != 0 || kv_start + n_tokens < 8 || attn_graph_sdpa() {
+            FamOp::Attn { q, k: kb, v, kv_f16, out, part, n_tokens, num_heads, heads_per_kv, head_dim, kv_dim, kv_start, scale } => {
+                if !attn_nh_kernel(head_dim, heads_per_kv, kv_start + n_tokens) {
+                    assert!(!kv_f16, "f16 K / V rows need nh_attn (attn_reads_f16)");
                     return self.encode_op(&op.attn_as_sdpa(), ctx);
                 }
-                k.encode_attn(cmd, h(q), h(kb), h(v), h(out), h(part), n_tokens, num_heads, heads_per_kv, kv_dim, kv_start, scale);
+                k.encode_attn(cmd, h(q), h(kb), h(v), kv_f16, h(out), h(part), n_tokens, num_heads, heads_per_kv, kv_dim, kv_start, scale);
             }
             FamOp::ExpertMatvec { base, w_off, s_off, b_off, input, input_off, output, output_off, in_dim, out_dim, n_tokens } => {
                 let ext = k.ext.borrow();
@@ -1362,6 +1431,7 @@ impl NhExec for CpuBackend {
     }
 
     const BINDS_EXT: bool = false;
+    const READS_F16_KV: bool = false;
 
     fn fam_ext(&self, _fam: &(), _buf: &metal::Buffer) -> u32 {
         unreachable!("the CPU backend copies hot experts into the staging")
@@ -1466,7 +1536,10 @@ impl NhExec for CpuBackend {
                     }
                 }
             }
-            FamOp::Attn { .. } => self.encode_op(&op.attn_as_sdpa(), _ctx),
+            FamOp::Attn { kv_f16, .. } => {
+                assert!(!kv_f16, "the CPU backend reads f32 K / V rows");
+                self.encode_op(&op.attn_as_sdpa(), _ctx)
+            }
             FamOp::ExpertMatvec { base, w_off, s_off, b_off, input, input_off, output, output_off, in_dim, out_dim, n_tokens } => {
                 let (id, od, n) = (in_dim as usize, out_dim as usize, n_tokens as usize);
                 let ExpertSrc::Pool(base) = base else { unreachable!("the CPU backend binds the staging only") };
