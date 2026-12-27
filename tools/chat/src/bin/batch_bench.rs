@@ -64,7 +64,24 @@ fn step(ctx: &mut Ctx, r: &Req, tok: i32, i: usize, logits: &mut [f32]) -> i32 {
     argmax(logits)
 }
 
+const USAGE: &str = "\
+batch_bench: N requests decoded together with eval_requests, against one at a time
+
+usage: batch_bench --model DIR [--root DIR] [--cap-gib 5] [--tokens 64] [--overhead-mib 512]
+";
+
+/// Every flag of [`USAGE`]: an unknown one stops before the model opens.
+const ARGS: streammoe_chat_core::cli::Spec<'static> = streammoe_chat_core::cli::Spec {
+    name: "batch_bench",
+    usage: USAGE,
+    values: &["--model", "--root", "--cap-gib", "--tokens", "--overhead-mib"],
+    switches: &[],
+    required: &["--model"],
+    positional: 0,
+};
+
 fn main() {
+    streammoe_chat_core::cli::check(&ARGS);
     let args: Vec<String> = std::env::args().collect();
     let base = PathBuf::from(arg(&args, "--model").expect("--model DIR"));
     let cap = arg(&args, "--cap-gib").map_or(5.0, |v| v.parse::<f64>().unwrap());

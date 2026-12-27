@@ -111,7 +111,27 @@ const DEFAULT_PROMPTS: [&str; 3] = [
     "Explain photosynthesis to a ten-year-old in one paragraph.",
 ];
 
+const USAGE: &str = "\
+spec_bench: prompt-lookup speculative decoding against plain decode
+
+usage: spec_bench --model DIR [--root DIR] [--cap-gib 4] [--tokens 128]
+                  [--max-draft 3] [--prompts FILE] [--overhead-mib 512]
+                  [--arms guard|old|guard,old|old,guard] [--min-match 8]
+                  [--backoff 0] [--after-full] [--trace]
+";
+
+/// Every flag of [`USAGE`]: an unknown one stops before the model opens.
+const ARGS: streammoe_chat_core::cli::Spec<'static> = streammoe_chat_core::cli::Spec {
+    name: "spec_bench",
+    usage: USAGE,
+    values: &["--model", "--root", "--cap-gib", "--tokens", "--max-draft", "--prompts", "--overhead-mib", "--arms", "--min-match", "--backoff"],
+    switches: &["--after-full", "--trace"],
+    required: &["--model"],
+    positional: 0,
+};
+
 fn main() {
+    streammoe_chat_core::cli::check(&ARGS);
     let args: Vec<String> = std::env::args().collect();
     let base = PathBuf::from(arg(&args, "--model").expect("--model DIR"));
     let cap = arg(&args, "--cap-gib").map_or(4.0, |v| v.parse::<f64>().unwrap());

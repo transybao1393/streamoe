@@ -23,8 +23,26 @@ fn pct(v: &mut [f64], p: f64) -> f64 {
     v[((v.len() - 1) as f64 * p) as usize]
 }
 
+const USAGE: &str = "\
+constrain_bench: the structured-output mask's cost on a model's vocabulary (no weights read)
+
+usage: constrain_bench MODEL_DIR [nh|qwen]
+";
+
 fn main() {
+    streammoe_chat_core::cli::check(&streammoe_chat_core::cli::Spec {
+        name: "constrain_bench",
+        usage: USAGE,
+        values: &[],
+        switches: &[],
+        required: &[],
+        positional: 2,
+    });
     let a: Vec<String> = std::env::args().collect();
+    if a.len() < 2 {
+        eprint!("{USAGE}");
+        std::process::exit(2);
+    }
     let dir = a.get(1).expect("usage: constrain_bench MODEL_DIR [nh|qwen]");
     let kind = if a.get(2).map(String::as_str) == Some("nh") { Kind::Nemotron } else { Kind::Think };
     let tok = Tok::load(Path::new(dir), kind).expect("tokenizer");

@@ -70,6 +70,46 @@ const GIB: f64 = (1u64 << 30) as f64;
 const KIND: Kind = Kind::for_build(cfg!(feature = "qnext"), cfg!(feature = "nh"), cfg!(feature = "q4"));
 const PAGE: &str = include_str!("../index.html");
 
+const USAGE: &str = "\
+streammoe-chat: a local chat page under a hard memory cap (docs/chat-page.md)
+
+usage: streammoe-chat [--model DIR] [--cap-gib N] [options]   then open http://127.0.0.1:8077
+
+  --model DIR              model folder [~/models/qwen3-6-35b-a3b]
+  --cap-gib N              hard memory cap, GiB [none]
+  --port N                 port [8077]
+  --n-ctx N                context, tokens [8192]
+  --kv FORMAT              f32 | f16 | turbo4 | turbo3 [f32]
+  --max-chats N            conversations served at once, one per page [1]
+  --precision 4|3          experts from root/ or root-3bit/ [4]
+  --fast-dir DIR           read experts from a faster disk too (DIR/root, DIR/root-3bit)
+  --prefetch N             experts read ahead per layer [6; 4 for qnext, q38]
+  --guess cross|prev       read-ahead guess [cross]
+  --attn-threads N         CPU attention threads
+  --spec                   prompt-lookup speculative decoding (--max-chats 1)
+  --spec-min-match N       drafts only after N matching tokens [8]
+  --prefill-while-typing   prefill the message as it is typed [on with --max-chats 1]
+  --no-prefill-while-typing
+  --draft-chunk N          tokens per typing prefill step [16]
+  --no-vision              no image encoder
+  --vision-max-pixels N    largest image, pixels [409600]
+  --vision-threads N       image encoder threads [4]
+  --save-disk-profile FILE add which experts were read from disk to FILE
+  -h, --help               this text
+";
+
+/// Every flag of [`USAGE`]: an unknown one stops before the model opens.
+const ARGS: streammoe_chat_core::cli::Spec<'static> = streammoe_chat_core::cli::Spec {
+    name: "streammoe-chat",
+    usage: USAGE,
+    values: &["--model", "--cap-gib", "--port", "--n-ctx", "--kv", "--max-chats", "--precision", "--fast-dir",
+              "--prefetch", "--guess", "--attn-threads", "--spec-min-match", "--draft-chunk", "--vision-max-pixels",
+              "--vision-threads", "--save-disk-profile"],
+    switches: &["--spec", "--prefill-while-typing", "--no-prefill-while-typing", "--no-vision"],
+    required: &[],
+    positional: 0,
+};
+
 fn arg(args: &[String], k: &str) -> Option<String> {
     args.iter().position(|a| a == k).and_then(|i| args.get(i + 1).cloned())
 }
@@ -760,6 +800,7 @@ impl Chat {
 }
 
 fn main() {
+    streammoe_chat_core::cli::check(&ARGS);
     let args: Vec<String> = std::env::args().collect();
     let home = std::env::var("HOME").unwrap();
     let base = PathBuf::from(

@@ -87,7 +87,25 @@ fn measure(ctx: &mut Ctx, n: usize, f: impl FnOnce(&mut Ctx) -> usize, passes: u
     }
 }
 
+const USAGE: &str = "\
+verify_bench: what checking T draft tokens in one pass costs, against one at a time
+
+usage: verify_bench --model DIR [--root DIR] [--cap-gib 4] [--tokens 48]
+                    [--prompts FILE] [--profile] [--prompt-path]
+";
+
+/// Every flag of [`USAGE`]: an unknown one stops before the model opens.
+const ARGS: streammoe_chat_core::cli::Spec<'static> = streammoe_chat_core::cli::Spec {
+    name: "verify_bench",
+    usage: USAGE,
+    values: &["--model", "--root", "--cap-gib", "--tokens", "--prompts"],
+    switches: &["--profile", "--prompt-path"],
+    required: &["--model"],
+    positional: 0,
+};
+
 fn main() {
+    streammoe_chat_core::cli::check(&ARGS);
     let args: Vec<String> = std::env::args().collect();
     let base = PathBuf::from(arg(&args, "--model").expect("--model DIR"));
     let cap = arg(&args, "--cap-gib").map_or(4.0, |v| v.parse::<f64>().unwrap());

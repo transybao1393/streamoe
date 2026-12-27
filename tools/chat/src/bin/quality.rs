@@ -148,7 +148,27 @@ fn check(expect: &str, text: &str) -> bool {
     }
 }
 
+const USAGE: &str = "\
+quality: compare a model variant with a reference run of the same prompts
+
+usage: quality --model DIR --cases cases.json --out out.json
+               [--cap-gib 4] [--root DIR] [--save-ref ref.bin | --ref ref.bin]
+
+  --root DIR   experts directory [DIR/root; e.g. DIR/root-3bit]
+";
+
+/// Every flag of [`USAGE`]: an unknown one stops before the model opens.
+const ARGS: streammoe_chat_core::cli::Spec<'static> = streammoe_chat_core::cli::Spec {
+    name: "quality",
+    usage: USAGE,
+    values: &["--model", "--cases", "--out", "--cap-gib", "--root", "--save-ref", "--ref"],
+    switches: &[],
+    required: &["--model", "--cases", "--out"],
+    positional: 0,
+};
+
 fn main() {
+    streammoe_chat_core::cli::check(&ARGS);
     let args: Vec<String> = std::env::args().collect();
     let base = PathBuf::from(arg(&args, "--model").expect("--model DIR"));
     let cases: Value = serde_json::from_reader(File::open(arg(&args, "--cases").expect("--cases")).unwrap()).unwrap();

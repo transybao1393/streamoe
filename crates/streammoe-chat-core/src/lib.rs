@@ -58,6 +58,7 @@
 
 pub mod answer;
 pub mod cache;
+pub mod cli;
 pub mod constrain;
 #[cfg(feature = "engine")]
 pub mod engine;
