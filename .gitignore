@@ -146,8 +146,10 @@ docs/dev/
 fio_*.json
 *_probe.bin
 
-# Small scratch files (< 50 MB: run scripts, prompt ids, logs). Models
-# and large temporary files live outside the repo (~/models).
+# Small scratch files (< 50 MB: run scripts, prompt ids, logs,
+# tools/model_check results in tmp/model_check/, the tiny test models
+# of tools/model_layer/*/make_tiny.py, the host locks in tmp/locks/).
+# Models and large temporary files live outside the repo (~/models).
 tmp/
 
 # Prompt cache on disk (streammoe-serve --cache-dir): saved sequence

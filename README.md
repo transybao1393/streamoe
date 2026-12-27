@@ -333,6 +333,26 @@ called `streammoe-serve`. The chat page takes the same features:
 
 Speeds are decode tokens per second on an M3 Pro with 18 GB of RAM and other apps open, model on the internal SSD unless noted. A bigger cap, a faster disk or a faster Mac is faster. Every run, with its setup: [Technical details](docs/technical.md#models).
 
+### Check a model
+
+[`tools/model_check/`](tools/model_check/README.md) has one script per model family. Each builds the server for its model, starts it under the cap and checks short answers, structured output, tool calling, a long document with a hidden passphrase and a multi-turn chat, with the peak memory under the cap:
+
+```bash
+python3 tools/model_check/qwen3_6.py                          # Qwen3.6-35B-A3B at 4 GiB
+python3 tools/model_check/nemotron_h.py --checks long --long 8000,32000
+python3 tools/model_check/qwen4.py --compare tmp/model_check/qwen4-…   # which answers changed since that run
+```
+
+Setup: M3 Pro, 18 GB RAM, other apps open, models on the internal SSD, greedy, 2026-12-27.
+
+| Model | Cap | Checks passed | Peak memory | Decode |
+| --- | --- | --- | --- | --- |
+| NVIDIA-Nemotron-3-Nano-30B-A3B | 4 GiB | 26 of 26 | 3.67 GiB | 6.6–11.6 tok/s |
+| Qwen3.6-35B-A3B | 4 GiB | 24 of 24 | 3.68 GiB | 4.2–6.7 tok/s |
+| Qwen4-35B-A3B | 6 GiB | 25 of 25 | 5.74 GiB | 6.3–8.6 tok/s |
+
+Qwen3.6 and Qwen4 read a long document again for a new question; Nemotron-H reuses it (its prefix checkpoint is on by default, `--prefix-checkpoint` turns it on for the others).
+
 Qwen3-30B-A3B is not supported yet (it needs its own variant).
 
 <details>
@@ -382,7 +402,7 @@ After converting, the `*.safetensors` shards in `mlx-4bit/` can be deleted; keep
 <details>
 <summary><b>Qwen4-35B-A3B</b> (experimental): download and convert</summary>
 
-Qwen4 has Qwen3.8-Flash-Next's layer design at the 35B-A3B size, so it runs the Flash-Next code path with its own build (`--features q4`) and its own converter. Answers are correct, but it is slower than Qwen3.6-35B-A3B: its layers cost more GPU work per token. Packed 3-bit experts are not supported for it yet.
+Qwen4 has Qwen3.8-Flash-Next's layer design at the 35B-A3B size, so it runs the Flash-Next code path with its own build (`--features q4`), its own converter and its own chat template (a reasoning-effort system turn, tools in it, `tool` turns for results). Answers are correct, but it is slower than Qwen3.6-35B-A3B: its layers cost more GPU work per token. Packed 3-bit experts are not supported for it yet.
 
 ```bash
 M=~/models/qwen4-35b-a3b
@@ -513,6 +533,7 @@ streammoe-serve runs) needs no model feature without `engine`.
 | Answers are slow | Raise the cap, use `--precision 3`, or keep the model on the internal SSD |
 | The first word takes long on a big prompt | Prompts are processed layer by layer and read every expert once; it is much faster from the internal SSD |
 | A model file was copied or moved and answers look wrong | `python3 -I tools/expert_checksums.py check $M/root` (after `write` once) |
+| You want to know a model works end to end on your Mac | Run its script in [`tools/model_check/`](tools/model_check/README.md): short answers, JSON, tools, a long document, a chat, memory under the cap |
 | Another app slows down while it runs | The cap keeps streamoe inside its limit, but the SSD and GPU are shared; lower `-np` or the cap |
 
 Open issues and known traps: [`docs/known-issues.md`](docs/known-issues.md).

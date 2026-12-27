@@ -450,9 +450,12 @@ Paris
 ```
 
 (a string argument as raw text, any other as JSON) and get results as
-`<tool_response>` blocks in a user turn. Qwen3.8 and Qwen4 builds use
-the same format (their templates write calls the same way; the tool
-list's wording differs slightly). Qwen3-Next / Qwen3-Coder-Next builds
+`<tool_response>` blocks in a user turn. Qwen4 builds use Qwen4's own
+template: the tool list goes in its reasoning-effort system turn (`Reasoning
+effort is set to off.`, `high` with thinking on), calls follow the
+answer's text with no separator, and each result is a `tool` turn.
+Qwen3.8 builds use the Qwen3.6 format (their template writes calls the
+same way; the tool list's wording differs slightly). Qwen3-Next / Qwen3-Coder-Next builds
 (`qnext`, `qcn`) do not take tools yet: their templates are not on this
 machine to follow.
 
