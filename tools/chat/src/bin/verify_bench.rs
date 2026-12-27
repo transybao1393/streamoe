@@ -170,7 +170,9 @@ fn main() {
             ntok,
         );
         let label: String = p.chars().take(40).collect();
-        println!("== {label} ({np} prompt tokens, {ntok} decoded)");
+        // FNV-1a of the greedy tokens: equal across runs when decode is.
+        let fnv = toks.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &t| (h ^ t as u32 as u64).wrapping_mul(0x100_0000_01b3));
+        println!("== {label} ({np} prompt tokens, {ntok} decoded, tokens {fnv:016x})");
         println!("  {:<18} {:>8} {:>9} {:>8} {:>9} {:>8} {:>6} {:>5}",
                  "mode", "ms/tok", "ms/pass", "io ms", "reads", "MiB", "hot%", "bad");
         let show = |name: &str, r: &Run| {
