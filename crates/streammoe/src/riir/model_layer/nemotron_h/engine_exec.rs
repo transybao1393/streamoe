@@ -169,15 +169,15 @@ impl FamOp {
     }
 }
 
-/// Whether a backend's [`FamOp::Attn`] reads an F16 cache in place
-/// (`kv_f16`) for a pass ending at `kv_end` rows: Metal `nh_attn` only
-/// (the shapes it runs, at least 8 rows); otherwise the engine
+/// Whether Metal's [`FamOp::Attn`] reads an F16 cache in place
+/// (`kv_f16`) for a pass ending at `kv_end` rows: `nh_attn` only (the
+/// shapes it runs, at least 8 rows; a backend without f16 reads,
+/// [`NhExec::READS_F16_KV`], never does); otherwise the engine
 /// dequantizes the cache into the f32 scratch first.
 /// `STREAMMOE_NH_KV_DIRECT=0` keeps the dequantized copy (A/B).
-pub fn attn_reads_f16<B: NhExec>(head_dim: u32, heads_per_kv: u32, kv_end: u32) -> bool {
+pub fn attn_reads_f16(head_dim: u32, heads_per_kv: u32, kv_end: u32) -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    B::READS_F16_KV
-        && *ON.get_or_init(|| !std::env::var("STREAMMOE_NH_KV_DIRECT").is_ok_and(|v| v == "0"))
+    *ON.get_or_init(|| !std::env::var("STREAMMOE_NH_KV_DIRECT").is_ok_and(|v| v == "0"))
         && attn_nh_kernel(head_dim, heads_per_kv, kv_end)
 }
 

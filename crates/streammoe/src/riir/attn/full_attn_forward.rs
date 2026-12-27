@@ -1083,6 +1083,7 @@ where
                     k_store: k_cache_id,
                     v_store: v_cache_id,
                     row_start,
+                    f32_row_start: row_start,
                     n_rows,
                 });
             }

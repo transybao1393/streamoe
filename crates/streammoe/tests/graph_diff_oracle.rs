@@ -2860,10 +2860,12 @@ fn graph_metal_matches_cpu_kv_convert_rows() {
         }
         let store = rows as usize * fmt.row_bytes(&v);
         // Quantize rows [2, 7) then [0, 2) (exercises row_start), then
-        // dequantize all of them.
-        let ops = |kf, vf, ks, vs| {
-            [(true, 2, rows - 2), (true, 0, 2), (false, 0, rows)].map(|(quantize, row_start, n_rows)| {
-                Op::KvConvertRows {
+        // dequantize all of them. `shifted`: the f32 rows hold rows
+        // [2, 7) then [0, 2) (exercises f32_row_start: a scratch of the
+        // pass's rows), so the store must come out the same.
+        let ops = |kf, vf, ks, vs, shifted: bool| {
+            [(true, 2, rows - 2, 0), (true, 0, 2, rows - 2), (false, 0, rows, 0)].map(
+                |(quantize, row_start, n_rows, f32_shifted)| Op::KvConvertRows {
                     label: "test_kv_convert",
                     quantize,
                     fmt,
@@ -2872,23 +2874,26 @@ fn graph_metal_matches_cpu_kv_convert_rows() {
                     k_store: ks,
                     v_store: vs,
                     row_start,
+                    f32_row_start: if shifted && quantize { f32_shifted } else { row_start },
                     n_rows,
-                }
-            })
+                },
+            )
         };
-        let run = |be: &mut dyn FnMut() -> (Vec<f32>, Vec<f32>, Vec<u8>)| be();
+        let shift = |x: &[f32]| -> Vec<f32> { [&x[2 * kv_dim..], &x[..2 * kv_dim]].concat() };
+        let (k_shift, v_shift) = (shift(&k_data), shift(&v_data));
 
         let mut cpu_wf = dummy_weight_file("kv_convert_cpu");
         let mut cpu = CpuBackend::new(cpu_wf.take());
-        let (ck, cv, cs) = run(&mut || {
+        let mut cpu_store = |shifted: bool| {
             let kf: BufId<KvCacheKBuf> = cpu.pool_mut().alloc(total * 4, "kf", false).unwrap();
             let vf: BufId<KvCacheVBuf> = cpu.pool_mut().alloc(total * 4, "vf", false).unwrap();
             let ks: BufId<KvCacheKBuf> = cpu.pool_mut().alloc(store, "ks", false).unwrap();
             let vs: BufId<KvCacheVBuf> = cpu.pool_mut().alloc(store, "vs", false).unwrap();
-            cpu.pool_mut().upload(kf, bytes_of_f32(&k_data)).unwrap();
-            cpu.pool_mut().upload(vf, bytes_of_f32(&v_data)).unwrap();
+            let (kd, vd) = if shifted { (&k_shift, &v_shift) } else { (&k_data, &v_data) };
+            cpu.pool_mut().upload(kf, bytes_of_f32(kd)).unwrap();
+            cpu.pool_mut().upload(vf, bytes_of_f32(vd)).unwrap();
             let mut g = Graph::new();
-            for op in ops(kf, vf, ks, vs) {
+            for op in ops(kf, vf, ks, vs, shifted) {
                 g.push(op);
             }
             cpu.execute(&g, "diff_oracle").unwrap();
@@ -2897,22 +2902,25 @@ fn graph_metal_matches_cpu_kv_convert_rows() {
             cpu.pool().download(vf, &mut b).unwrap();
             cpu.pool().download(ks, &mut c).unwrap();
             (f32_of_bytes(&a), f32_of_bytes(&b), c)
-        });
+        };
+        let (ck, cv, cs) = cpu_store(false);
+        assert_eq!(cpu_store(true).2, cs, "{fmt:?}: cpu store differs with the f32 rows shifted");
 
         let mut gpu_wf = dummy_weight_file("kv_convert_gpu");
         let metal_ctx = MetalContext::new().expect("MetalContext::new");
         let wf_buf = MtlWeightBuf::wrap(gpu_wf.wf.as_ref().unwrap(), metal_ctx.device());
         let _ = gpu_wf.take();
         let mut gpu = MetalBackend::new(metal_ctx, wf_buf).expect("MetalBackend::new");
-        let (gk, gv, gs) = run(&mut || {
+        let mut gpu_store = |shifted: bool| {
             let kf: BufId<KvCacheKBuf> = gpu.pool_mut().alloc(total * 4, "kf", false).unwrap();
             let vf: BufId<KvCacheVBuf> = gpu.pool_mut().alloc(total * 4, "vf", false).unwrap();
             let ks: BufId<KvCacheKBuf> = gpu.pool_mut().alloc(store, "ks", false).unwrap();
             let vs: BufId<KvCacheVBuf> = gpu.pool_mut().alloc(store, "vs", false).unwrap();
-            gpu.pool_mut().upload(kf, bytes_of_f32(&k_data)).unwrap();
-            gpu.pool_mut().upload(vf, bytes_of_f32(&v_data)).unwrap();
+            let (kd, vd) = if shifted { (&k_shift, &v_shift) } else { (&k_data, &v_data) };
+            gpu.pool_mut().upload(kf, bytes_of_f32(kd)).unwrap();
+            gpu.pool_mut().upload(vf, bytes_of_f32(vd)).unwrap();
             let mut g = Graph::new();
-            for op in ops(kf, vf, ks, vs) {
+            for op in ops(kf, vf, ks, vs, shifted) {
                 g.push(op);
             }
             gpu.execute(&g, "diff_oracle").unwrap();
@@ -2921,7 +2929,9 @@ fn graph_metal_matches_cpu_kv_convert_rows() {
             gpu.pool().download(vf, &mut b).unwrap();
             gpu.pool().download(ks, &mut c).unwrap();
             (f32_of_bytes(&a), f32_of_bytes(&b), c)
-        });
+        };
+        let (gk, gv, gs) = gpu_store(false);
+        assert_eq!(gpu_store(true).2, gs, "{fmt:?}: gpu store differs with the f32 rows shifted");
 
         let rel = |a: &[f32], b: &[f32]| {
             let e: f64 = a.iter().zip(b).map(|(x, y)| ((x - y) as f64).powi(2)).sum();

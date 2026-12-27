@@ -896,6 +896,7 @@ impl Backend for CpuBackend {
                 k_store,
                 v_store,
                 row_start,
+                f32_row_start,
                 n_rows,
                 ..
             } => {
@@ -911,13 +912,15 @@ impl Backend for CpuBackend {
                         let src = self.read_f32(f);
                         let mut dst = self.write_bytes(st);
                         for r in rows.clone() {
-                            quantize_row(*fmt, &v, &src[r * kv_dim..(r + 1) * kv_dim], &mut dst[r * rb..(r + 1) * rb]);
+                            let f = r - *row_start as usize + *f32_row_start as usize;
+                            quantize_row(*fmt, &v, &src[f * kv_dim..(f + 1) * kv_dim], &mut dst[r * rb..(r + 1) * rb]);
                         }
                     } else {
                         let src = self.read_bytes(st);
                         let mut dst = self.write_f32(f);
                         for r in rows.clone() {
-                            dequantize_row(*fmt, &v, &src[r * rb..(r + 1) * rb], &mut dst[r * kv_dim..(r + 1) * kv_dim]);
+                            let f = r - *row_start as usize + *f32_row_start as usize;
+                            dequantize_row(*fmt, &v, &src[r * rb..(r + 1) * rb], &mut dst[f * kv_dim..(f + 1) * kv_dim]);
                         }
                     }
                 }

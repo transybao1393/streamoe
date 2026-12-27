@@ -3879,7 +3879,8 @@ kernel void kv_quant_rows(
     constant uint&      row_start[[buffer(4)]],
     constant uint&      fmt      [[buffer(5)]],
     constant float&     inv_sqrt_d [[buffer(6)]],
-    constant float&     sqrt_d   [[buffer(7)]],
+    constant uint&      src_row_start [[buffer(7)]],  // f32 row of store row `row_start`
+    constant float&     sqrt_d   [[buffer(8)]],
     uint2 tg [[threadgroup_position_in_grid]],
     uint2 tj [[thread_position_in_threadgroup]]
 ) {
@@ -3889,7 +3890,7 @@ kernel void kv_quant_rows(
     threadgroup float part[32];
     uint row = row_start + tg.x, head = tg.y;
     uint hb = kv_head_bytes(fmt, d);
-    float x = src[(row * kv_heads + head) * d + j];
+    float x = src[((src_row_start + tg.x) * kv_heads + head) * d + j];
     device uchar* rec = store + (row * kv_heads + head) * hb;
     if (fmt == 1u) {
         ((device half*)rec)[j] = half(x);
@@ -3936,6 +3937,7 @@ kernel void kv_dequant_rows(
     constant uint&      row_start[[buffer(4)]],
     constant uint&      fmt      [[buffer(5)]],
     constant float&     inv_sqrt_d [[buffer(6)]],
+    constant uint&      dst_row_start [[buffer(7)]],  // f32 row of store row `row_start`
     uint2 tg [[threadgroup_position_in_grid]],
     uint2 tj [[thread_position_in_threadgroup]]
 ) {
@@ -3944,7 +3946,7 @@ kernel void kv_dequant_rows(
     uint row = row_start + tg.x, head = tg.y;
     uint hb = kv_head_bytes(fmt, d);
     device const uchar* rec = store + (row * kv_heads + head) * hb;
-    device float* out = dst + (row * kv_heads + head) * d;
+    device float* out = dst + ((dst_row_start + tg.x) * kv_heads + head) * d;
     if (fmt == 1u) {
         out[j] = float(((device const half*)rec)[j]);
         return;

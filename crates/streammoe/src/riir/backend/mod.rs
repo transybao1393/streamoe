@@ -555,7 +555,9 @@ pub enum Op {
     /// `KvCacheAppendNTokens` wrote the new rows to the scratch);
     /// otherwise store → f32 (before `SdpaCausalTiled` reads the
     /// prefix). Both backends follow `attn::kv_quant` bit for bit up
-    /// to f32 summation order.
+    /// to f32 summation order. Store row `row_start + i` pairs with
+    /// f32 row `f32_row_start + i` (equal for a scratch of `n_ctx`
+    /// rows; 0 for one that holds only the pass's rows).
     KvConvertRows {
         label: &'static str,
         quantize: bool,
@@ -565,6 +567,7 @@ pub enum Op {
         k_store: BufId<KvCacheKBuf>,
         v_store: BufId<KvCacheVBuf>,
         row_start: u32,
+        f32_row_start: u32,
         n_rows: u32,
     },
 

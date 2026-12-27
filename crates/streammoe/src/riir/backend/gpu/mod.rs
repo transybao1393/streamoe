@@ -1130,6 +1130,7 @@ impl Backend for MetalBackend {
                 k_store,
                 v_store,
                 row_start,
+                f32_row_start,
                 n_rows,
                 ..
             } => {
@@ -1158,8 +1159,9 @@ impl Backend for MetalBackend {
                     enc.set_bytes(4, 4, (&rs as *const u32).cast());
                     enc.set_bytes(5, 4, (&code as *const u32).cast());
                     enc.set_bytes(6, 4, (&inv_sqrt_d as *const f32).cast());
+                    enc.set_bytes(7, 4, (f32_row_start as *const u32).cast());
                     if *quantize {
-                        enc.set_bytes(7, 4, (&sqrt_d as *const f32).cast());
+                        enc.set_bytes(8, 4, (&sqrt_d as *const f32).cast());
                     }
                     enc.dispatch_thread_groups(
                         MTLSize::new(*n_rows as NSUInteger, heads as NSUInteger, 1),
