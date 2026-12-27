@@ -11,6 +11,17 @@
 //! `LISTEN <addr>` on stdout and serves until a coordinator sends
 //! `Shutdown`.
 
+const USAGE: &str = "\
+streammoe-node: serve one layer range of the model over TCP
+
+usage: streammoe-node --layers 0..20 --weights W --manifest M --vocab V --experts DIR
+                      [--listen 127.0.0.1:0] [--n-ctx 4096] [--mem-cap 10G]
+                      [--max-requests 1] [--max-tokens 128] [--hot-tier BYTES]
+
+Prints LISTEN <addr> on stdout once the context is open, then serves
+until a coordinator sends Shutdown.
+";
+
 #[cfg(target_os = "macos")]
 fn main() {
     if let Err(e) = run() {
@@ -49,6 +60,10 @@ fn run() -> Result<(), String> {
         let mut val = || args.next().ok_or(format!("{flag} needs a value"));
         let bad = |v: &str| format!("bad value for {flag}: {v}");
         match flag.as_str() {
+            "--help" | "-h" => {
+                print!("{USAGE}");
+                return Ok(());
+            }
             "--layers" => {
                 let v = val()?;
                 layers = Some(parse_range(&v).ok_or_else(|| bad(&v))?);

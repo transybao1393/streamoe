@@ -10,8 +10,24 @@
 //!                   --prompt 1,2,3 [--decode 16] [--shutdown]
 //! ```
 
+const USAGE: &str = "\
+streammoe-coord: plan layer ranges, or drive a chain of nodes
+
+# Ranges for nodes given as CAP:SPEED (speed in layers/s, or 1 each)
+streammoe-coord plan --manifest M [--n-ctx 4096] [--max-requests 1]
+                   [--max-tokens 128] [--overhead 1G] --node 10G:2 --node 6G:1
+
+# Greedy decode through nodes (in layer order), with per-node latency
+streammoe-coord run --node 127.0.0.1:7001 --node 127.0.0.1:7002 \\
+                  --prompt 1,2,3 [--decode 16] [--shutdown]
+";
+
 fn main() {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        print!("{USAGE}");
+        return;
+    }
     let res = match args.first().map(String::as_str) {
         Some("run") => run(args.split_off(1)),
         Some("plan") => plan(args.split_off(1)),
