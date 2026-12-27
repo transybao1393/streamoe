@@ -424,7 +424,7 @@ pub struct NhPlanBytes {
     /// A compact [`KvFormat`]'s f32 K / V scratch of
     /// [`kv_scratch_rows`] rows, one for all attention layers (the
     /// attended prefix is dequantized into it before each SDPA, or only
-    /// the pass's new rows go through it for an F16 cache read in
+    /// the pass's new rows go through it for a cache read in
     /// place); 0 for f32.
     pub kv_scratch: u64,
     /// Mamba conv + scan state.
@@ -449,27 +449,28 @@ pub fn plan_bytes(n_ctx: usize, chunk: usize, slots: usize, expert_size: usize) 
 }
 
 /// Rows of a compact format's f32 scratch at `n_ctx` with passes of up
-/// to `chunk` tokens, on a backend that can (`reads_f16`) read an F16
-/// cache in place: the pass's rows (at least 8, the passes that take
-/// the dequantized copy) for F16 read in place, `n_ctx` otherwise.
-pub fn kv_scratch_rows(fmt: KvFormat, n_ctx: usize, chunk: usize, reads_f16: bool) -> usize {
-    if fmt == KvFormat::F16 && f16_in_place(reads_f16, u32::MAX) {
+/// to `chunk` tokens, on a backend that can (`reads_compact`) read a
+/// compact cache in place: the pass's rows (at least 8, the passes that
+/// take the dequantized copy) when read in place, `n_ctx` otherwise.
+pub fn kv_scratch_rows(fmt: KvFormat, n_ctx: usize, chunk: usize, reads_compact: bool) -> usize {
+    if fmt != KvFormat::F32 && kv_in_place(reads_compact, u32::MAX) {
         chunk.max(8).min(n_ctx)
     } else {
         n_ctx
     }
 }
 
-/// Whether a pass ending at `end` rows reads an F16 cache in place on a
-/// backend that can (`reads_f16`; [`super::engine_exec::attn_reads_f16`]).
-fn f16_in_place(reads_f16: bool, end: u32) -> bool {
+/// Whether a pass ending at `end` rows reads a compact cache in place on
+/// a backend that can (`reads_compact`;
+/// [`super::engine_exec::attn_reads_compact`]).
+fn kv_in_place(reads_compact: bool, end: u32) -> bool {
     let c = nh_config();
-    reads_f16 && super::engine_exec::attn_reads_f16(c.head_dim as u32, (c.attn_heads / c.kv_heads) as u32, end)
+    reads_compact && super::engine_exec::attn_reads_compact(c.head_dim as u32, (c.attn_heads / c.kv_heads) as u32, end)
 }
 
 /// [`plan_bytes`] with the K / V caches in `fmt`, on a backend that
-/// reads an F16 cache in place when `reads_f16` (Metal).
-pub fn plan_bytes_fmt(n_ctx: usize, chunk: usize, slots: usize, expert_size: usize, fmt: KvFormat, reads_f16: bool) -> NhPlanBytes {
+/// reads a compact cache in place when `reads_compact` (Metal).
+pub fn plan_bytes_fmt(n_ctx: usize, chunk: usize, slots: usize, expert_size: usize, fmt: KvFormat, reads_compact: bool) -> NhPlanBytes {
     let c = nh_config();
     let (n, h) = (chunk as u64, c.hidden as u64);
     let rows = n * c.top_k as u64;
@@ -487,7 +488,7 @@ pub fn plan_bytes_fmt(n_ctx: usize, chunk: usize, slots: usize, expert_size: usi
         kv_scratch: if fmt == KvFormat::F32 {
             0
         } else {
-            2 * 4 * (c.kv_dim() * kv_scratch_rows(fmt, n_ctx, chunk, reads_f16)) as u64
+            2 * 4 * (c.kv_dim() * kv_scratch_rows(fmt, n_ctx, chunk, reads_compact)) as u64
         },
         state: 4 * (c.count(NhLayer::Mamba) * (c.conv_state_len() + c.ssm_state_len())) as u64,
         expert_slots: (slots * expert_size) as u64,
@@ -722,7 +723,7 @@ impl<B: NhExec> NhEngine<B> {
                 NhLayer::Moe => LayerBufs::Moe,
             });
         }
-        let kv_scratch_rows = kv_scratch_rows(fmt, n_ctx, chunk, B::READS_F16_KV);
+        let kv_scratch_rows = kv_scratch_rows(fmt, n_ctx, chunk, B::READS_COMPACT_KV);
         let kv_scratch = if fmt == KvFormat::F32 {
             None
         } else {
@@ -1079,15 +1080,16 @@ impl<B: NhExec> NhEngine<B> {
         // the new rows into the layer's store, then dequantizes every
         // row up to the pass's end back into the scratch for the SDPA
         // (the new rows too, so a row reads the same whatever the chunk
-        // — the qwen3_5_moe full-attention path's order). The F16 cache
-        // read in place skips the dequantized copy: its scratch holds
+        // — the qwen3_5_moe full-attention path's order). A cache read
+        // in place (F16 widened as it loads, Turbo decoded in its
+        // rotated space) skips the dequantized copy: its scratch holds
         // only the pass's rows ([`kv_scratch_rows`]), appended from row
         // 0. A pass of fewer than 8 rows still takes the copy, which
         // fits that scratch.
         let (k_cache, v_cache) = self.kv_scratch.unwrap_or((k_store, v_store));
         let (qd, kvd) = (c.q_dim(), c.kv_dim());
         let end = self.pos as u32 + nt;
-        let direct = self.kv_fmt == KvFormat::F16 && f16_in_place(B::READS_F16_KV, end);
+        let direct = self.kv_fmt != KvFormat::F32 && kv_in_place(B::READS_COMPACT_KV, end);
         let f32_start = if direct { 0 } else { self.pos as u32 };
         debug_assert!(self.kv_scratch.is_none() || direct || end as usize <= self.kv_scratch_rows);
         steps.push(matvec("nh.attn.q_proj", a.q, bu.normed, bu.q, c.hidden, qd, nt));
@@ -1130,7 +1132,7 @@ impl<B: NhExec> NhEngine<B> {
             q: bu.q,
             k: k_read,
             v: v_read,
-            kv_f16: direct,
+            kv: if direct { self.kv_fmt } else { KvFormat::F32 },
             out: bu.attn,
             part: bu.attn_part,
             n_tokens: nt,
@@ -1718,11 +1720,11 @@ mod tests {
             let p = plan_bytes_fmt(4096, 256, 16, 1 << 20, fmt, false);
             assert_eq!(p.kv, (kv_bytes_per_token(fmt) * 4096) as u64);
             assert_eq!(p.kv_scratch, (2 * 4 * c.kv_dim() * 4096) as u64);
-            // Read in place, the F16 scratch holds only a pass's rows
+            // Read in place, a compact scratch holds only a pass's rows
             // (not on the tiny model: `nh_attn` needs 8 query heads a KV
             // head).
             let m = plan_bytes_fmt(4096, 256, 16, 1 << 20, fmt, true);
-            let rows = if fmt == KvFormat::F16 && f16_in_place(true, u32::MAX) { 256 } else { 4096 };
+            let rows = if kv_in_place(true, u32::MAX) { 256 } else { 4096 };
             assert_eq!(m.kv_scratch, (2 * 4 * c.kv_dim() * rows) as u64);
             assert_eq!((p.state, p.expert_slots, p.scratch), (f.state, f.expert_slots, f.scratch));
             // (Equal for F16 with 2 attention layers — the tiny model's.)

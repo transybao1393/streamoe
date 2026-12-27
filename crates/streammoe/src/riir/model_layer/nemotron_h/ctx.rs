@@ -87,8 +87,8 @@ pub(crate) fn plan(
     let (mut chunk, mut slots, mut window) = want;
     let k = super::config::nh_config().top_k;
     loop {
-        let reads_f16 = <crate::riir::MetalBackend as super::engine_exec::NhExec>::READS_F16_KV;
-        let mut p = engine::plan_bytes_fmt(n_ctx, chunk, slots, es, fmt, reads_f16);
+        let reads_compact = <crate::riir::MetalBackend as super::engine_exec::NhExec>::READS_COMPACT_KV;
+        let mut p = engine::plan_bytes_fmt(n_ctx, chunk, slots, es, fmt, reads_compact);
         p.scratch += engine::window_bytes(window);
         plan.set(Account::Kv, p.kv);
         plan.set(Account::KvScratch, p.kv_scratch);

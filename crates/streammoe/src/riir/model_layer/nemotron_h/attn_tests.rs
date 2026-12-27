@@ -14,6 +14,7 @@ use metal::{Buffer, Device, MTLResourceOptions};
 use streammoe_metal::{Kernels, SdpaCall};
 
 use super::engine_exec::{attn_plan, AttnPlan, NhKernels, ATTN_PART_FLOATS};
+use crate::riir::KvFormat;
 
 const HEADS: u32 = 32;
 const HPK: u32 = 16;
@@ -119,7 +120,7 @@ fn run_new(fam: &NhKernels, plan: AttnPlan, c: &Case, reps: u32) -> f64 {
     let t0 = Instant::now();
     for _ in 0..reps {
         let scale = 1.0 / (D as f32).sqrt();
-        fam.encode_attn_with(plan, cmd, &c.q, &c.k, &c.v, false, &c.out, &c.part, c.n, HEADS, HPK, KV_DIM, c.start, scale);
+        fam.encode_attn_with(plan, cmd, &c.q, &c.k, &c.v, KvFormat::F32, &c.out, &c.part, c.n, HEADS, HPK, KV_DIM, c.start, scale);
     }
     cmd.commit();
     cmd.wait_until_completed();
@@ -210,16 +211,69 @@ fn nh_attn_f16_rows_match_f32_rows_bitwise() {
         for staged in [true, false] {
             let p = plan(&c, staged);
             let mut outs = Vec::new();
-            for (kb, vb, f16) in [(&k32, &v32, false), (&k16, &v16, true)] {
+            for (kb, vb, kv) in [(&k32, &v32, KvFormat::F32), (&k16, &v16, KvFormat::F16)] {
                 let queue = c.dev.new_command_queue();
                 let cmd = queue.new_command_buffer();
-                fam.encode_attn_with(p, cmd, &c.q, kb, vb, f16, &c.out, &c.part, c.n, HEADS, HPK, KV_DIM, c.start, scale);
+                fam.encode_attn_with(p, cmd, &c.q, kb, vb, kv, &c.out, &c.part, c.n, HEADS, HPK, KV_DIM, c.start, scale);
                 cmd.commit();
                 cmd.wait_until_completed();
                 outs.push(read(&c.out, len));
             }
             let same = outs[0].iter().zip(&outs[1]).filter(|(a, b)| a.to_bits() == b.to_bits()).count();
             assert_eq!(same, len, "n {n} start {start} {p:?}: {} of {len} values differ", len - same);
+        }
+    }
+}
+
+/// The Turbo kernels on Turbo records against the f32 kernels on the
+/// records dequantized (`kv_quant::dequantize_head`): the same
+/// attention, Q rotated and the output unrotated instead of each key,
+/// so within f32 rounding, on both kernels and with split keys.
+#[test]
+fn nh_attn_turbo_records_match_dequantized_rows() {
+    use crate::riir::attn::kv_quant::{dequantize_head, quantize_head};
+    let dev = Device::system_default().expect("no Metal device");
+    let fam = NhKernels::new(&dev).unwrap();
+    let d = D as usize;
+    for fmt in [KvFormat::Turbo4, KvFormat::Turbo3] {
+        let hb = fmt.head_bytes(d);
+        for (i, &(n, start)) in [(1, 7), (1, 100), (1, 5000), (3, 40), (37, 0), (64, 1000), (200, 300)].iter().enumerate() {
+            let (c, q, k, v) = case(n, start, 0x7A0B_0000 + i as u64);
+            // Records per head, and their dequantized f32 rows.
+            let pack = |x: &[f32]| -> (Vec<u8>, Vec<f32>) {
+                let heads = x.len() / d;
+                let (mut rec, mut deq, mut sc) = (vec![0u8; heads * hb], vec![0f32; x.len()], vec![0f32; d]);
+                for h in 0..heads {
+                    quantize_head(fmt, &x[h * d..][..d], &mut rec[h * hb..][..hb], &mut sc);
+                    dequantize_head(fmt, &rec[h * hb..][..hb], &mut deq[h * d..][..d]);
+                }
+                (rec, deq)
+            };
+            let ((kr, kd), (vr, vd)) = (pack(&k), pack(&v));
+            let bytes = |b: &[u8]| dev.new_buffer_with_data(b.as_ptr().cast(), b.len() as u64, MTLResourceOptions::StorageModeShared);
+            let (kt, vt) = (bytes(&kr), bytes(&vr));
+            let (k32, v32) = (buf(&dev, &kd), buf(&dev, &vd));
+            let len = (n * HEADS * D) as usize;
+            let scale = 1.0 / (D as f32).sqrt();
+            for staged in [true, false] {
+                let p = plan(&c, staged);
+                let mut outs = Vec::new();
+                for (kb, vb, kv) in [(&k32, &v32, KvFormat::F32), (&kt, &vt, fmt)] {
+                    // The Turbo pass rotates Q in place: a fresh copy each run.
+                    let qb = buf(&dev, &q);
+                    let queue = c.dev.new_command_queue();
+                    let cmd = queue.new_command_buffer();
+                    fam.encode_attn_with(p, cmd, &qb, kb, vb, kv, &c.out, &c.part, c.n, HEADS, HPK, KV_DIM, c.start, scale);
+                    cmd.commit();
+                    cmd.wait_until_completed();
+                    outs.push(read(&c.out, len));
+                }
+                let amax = outs[0].iter().fold(0f32, |m, x| m.max(x.abs()));
+                let e = max_err(&outs[1], &outs[0]);
+                eprintln!("{fmt:?} n {n:4} start {start:5} staged {staged}: max err {e:.2e} (max |out| {amax:.2})");
+                assert!(outs[1].iter().all(|x| x.is_finite()), "{fmt:?} n {n} start {start} {p:?}: non-finite output");
+                assert!(e <= 2e-5 * amax.max(1.0), "{fmt:?} n {n} start {start} {p:?}: max err {e}");
+            }
         }
     }
 }
@@ -267,5 +321,56 @@ fn nh_attn_bench() {
                 p.splits
             );
         }
+    }
+}
+
+/// `nh_attn` by K / V format at prefill and decode shapes (ms per call;
+/// a Turbo call includes rotating Q and the output).
+#[test]
+#[ignore]
+fn nh_attn_kv_bench() {
+    use crate::riir::attn::kv_quant::{f32_to_f16, quantize_head};
+    let dev = Device::system_default().expect("no Metal device");
+    let fam = NhKernels::new(&dev).unwrap();
+    let d = D as usize;
+    for &(n, start, reps) in &[(1u32, 32_767u32, 20u32), (1, 131_071, 10), (1024, 31_744, 2), (1024, 126_976, 1)] {
+        let (c, q, k, v) = case(n, start, 7);
+        let mut line = format!("n {n:5} ctx {:6}:", start + n);
+        for fmt in [KvFormat::F32, KvFormat::F16, KvFormat::Turbo4, KvFormat::Turbo3] {
+            let store = |x: &[f32]| -> Buffer {
+                match fmt {
+                    KvFormat::F32 => buf(&dev, x),
+                    KvFormat::F16 => {
+                        let h: Vec<u16> = x.iter().map(|&a| f32_to_f16(a)).collect();
+                        dev.new_buffer_with_data(h.as_ptr().cast(), (h.len() * 2) as u64, MTLResourceOptions::StorageModeShared)
+                    }
+                    _ => {
+                        let hb = fmt.head_bytes(d);
+                        let (mut rec, mut sc) = (vec![0u8; x.len() / d * hb], vec![0f32; d]);
+                        for (h, xs) in x.chunks(d).enumerate() {
+                            quantize_head(fmt, xs, &mut rec[h * hb..][..hb], &mut sc);
+                        }
+                        dev.new_buffer_with_data(rec.as_ptr().cast(), rec.len() as u64, MTLResourceOptions::StorageModeShared)
+                    }
+                }
+            };
+            let (kb, vb) = (store(&k), store(&v));
+            let qb = buf(&dev, &q);
+            let p = attn_plan(c.n, HEADS, HPK, c.start + c.n, ATTN_PART_FLOATS);
+            let run = |reps: u32| {
+                let queue = c.dev.new_command_queue();
+                let cmd = queue.new_command_buffer();
+                let t0 = Instant::now();
+                for _ in 0..reps {
+                    fam.encode_attn_with(p, cmd, &qb, &kb, &vb, fmt, &c.out, &c.part, c.n, HEADS, HPK, KV_DIM, c.start, 0.1);
+                }
+                cmd.commit();
+                cmd.wait_until_completed();
+                t0.elapsed().as_secs_f64() * 1e3 / reps as f64
+            };
+            run(1);
+            line += &format!(" {fmt:?} {:8.3}", run(reps));
+        }
+        eprintln!("{line} ms");
     }
 }

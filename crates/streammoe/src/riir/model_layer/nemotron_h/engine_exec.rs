@@ -43,6 +43,7 @@ use crate::riir::backend::gpu::gpu_matvec::{encode_dense_matmul_n_tokens, encode
 use crate::riir::backend::{Backend, BufId, BufferPool, CpuBackend, GraphError, MetalBackend, Op};
 use crate::riir::io::embedding::bf16_to_f32;
 use crate::riir::variants::GROUP_SIZE;
+use crate::riir::KvFormat;
 
 /// Every family buffer carries the `HiddenBuf` tag; [`retag`] gives it
 /// the tag an [`Op`] field wants (labels here, not a check).
@@ -126,13 +127,13 @@ pub enum FamOp {
     /// when `head_dim` is 128, `heads_per_kv` a multiple of 8 and at
     /// least 8 rows are filled (`STREAMMOE_NH_ATTN=sdpa` keeps the graph
     /// kernel). `part`: [`ATTN_PART_FLOATS`] floats for split keys.
-    /// `kv_f16`: `k` / `v` hold f16 rows (the F16 cache, read in place;
-    /// Metal `nh_attn` only, see [`attn_reads_f16`]), else f32.
+    /// `kv`: what `k` / `v` hold — f32 rows, or a compact cache read in
+    /// place (Metal `nh_attn` only, see [`attn_reads_compact`]).
     Attn {
         q: FBuf,
         k: FBuf,
         v: FBuf,
-        kv_f16: bool,
+        kv: KvFormat,
         out: FBuf,
         part: FBuf,
         n_tokens: u32,
@@ -169,13 +170,13 @@ impl FamOp {
     }
 }
 
-/// Whether Metal's [`FamOp::Attn`] reads an F16 cache in place
-/// (`kv_f16`) for a pass ending at `kv_end` rows: `nh_attn` only (the
-/// shapes it runs, at least 8 rows; a backend without f16 reads,
-/// [`NhExec::READS_F16_KV`], never does); otherwise the engine
+/// Whether Metal's [`FamOp::Attn`] reads a compact cache in place
+/// (`kv`) for a pass ending at `kv_end` rows: `nh_attn` only (the
+/// shapes it runs, at least 8 rows; a backend without compact reads,
+/// [`NhExec::READS_COMPACT_KV`], never does); otherwise the engine
 /// dequantizes the cache into the f32 scratch first.
 /// `STREAMMOE_NH_KV_DIRECT=0` keeps the dequantized copy (A/B).
-pub fn attn_reads_f16(head_dim: u32, heads_per_kv: u32, kv_end: u32) -> bool {
+pub fn attn_reads_compact(head_dim: u32, heads_per_kv: u32, kv_end: u32) -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| !std::env::var("STREAMMOE_NH_KV_DIRECT").is_ok_and(|v| v == "0"))
         && attn_nh_kernel(head_dim, heads_per_kv, kv_end)
@@ -220,9 +221,9 @@ pub trait NhExec: Backend<Error = GraphError> {
     /// Whether [`Self::fam_ext`] binds hot-tier buffers in place (Metal);
     /// the CPU backend copies hot experts into the staging instead.
     const BINDS_EXT: bool;
-    /// Whether [`FamOp::Attn`] can read f16 K / V rows
-    /// ([`attn_reads_f16`]).
-    const READS_F16_KV: bool;
+    /// Whether [`FamOp::Attn`] can read a compact cache in place
+    /// ([`attn_reads_compact`]).
+    const READS_COMPACT_KV: bool;
     /// The [`ExpertSrc::Ext`] index of `buf` (a hot-tier chunk), added
     /// to the family's table on first use. Only called when
     /// [`Self::BINDS_EXT`].
@@ -462,6 +463,9 @@ struct NhAttnArgs {
     uint split_len;
     uint splits;
     float log2_scale;
+    uint kv_fmt;         // Turbo records: 2 = 4-bit, 3 = 3-bit
+    uint kv_row_bytes;   // bytes a token's row of Turbo records takes
+    uint kv_head_bytes;  // bytes one head's record takes
 };
 
 // O = diag(v) · O, v one value per row (lanes 4r .. 4r+3 hold row r's).
@@ -480,27 +484,131 @@ inline void nh_scale_rows(thread simdgroup_float8x8* mo, float v, threadgroup fl
     }
 }
 
-// An 8x8 K / V fragment from f32 rows, or from f16 rows widened to f32
-// (exact: the f16 cache's values, as its f32 dequantized copy holds).
-inline void nh_load_kv(thread simdgroup_float8x8& m, device const float* p, ulong ld, bool tr) {
-    simdgroup_load(m, p, ld, ulong2(0, 0), tr);
+// K / V sources: f32 rows, f16 rows (widened to f32 as they load:
+// exact, the f16 cache's values as its f32 dequantized copy holds them),
+// or TurboQuant records (attn::kv_quant: `[f32 scale][codes]` a head, in
+// the rotated space; the caller rotates Q and unrotates the output with
+// nh_rot_rows, so the kernels use scale · level(code) as stored).
+struct NhTurbo {
+    device const uchar* p;
+    uint row_bytes;
+    uint head_bytes;
+    uint fmt;
+    threadgroup const float* lut;  // level of each code (nh_fill_lut)
+};
+
+constant float NH_LEVELS3[4] = {0.2450942f, 0.7560053f, 1.3439093f, 2.1519457f};
+constant float NH_LEVELS4[8] = {0.1283950f, 0.3880483f, 0.6567591f, 0.9423405f,
+                                1.2562312f, 1.6180464f, 2.0690172f, 2.7325896f};
+
+inline device const float* nh_src(device const float* p, constant NhAttnArgs&, threadgroup const float*) { return p; }
+inline device const half* nh_src(device const half* p, constant NhAttnArgs&, threadgroup const float*) { return p; }
+inline NhTurbo nh_src(device const uchar* p, constant NhAttnArgs& a, threadgroup const float* lut) {
+    return NhTurbo{p, a.kv_row_bytes, a.kv_head_bytes, a.kv_fmt, lut};
 }
-inline void nh_load_kv(thread simdgroup_float8x8& m, device const half* p, ulong ld, bool tr) {
+
+// A Turbo kernel's level table, in threadgroup memory: lanes reading
+// different entries of a `constant` table are served one address at a
+// time (4-bit decode ran at 2.4x f32 from it, 3-bit at 1.3x).
+inline void nh_fill_lut(device const float*, threadgroup float*, constant NhAttnArgs&, uint) {}
+inline void nh_fill_lut(device const half*, threadgroup float*, constant NhAttnArgs&, uint) {}
+inline void nh_fill_lut(device const uchar*, threadgroup float* lut, constant NhAttnArgs& a, uint lid) {
+    const uint n = a.kv_fmt == 2u ? 8u : 4u;
+    constant float* lv = a.kv_fmt == 2u ? NH_LEVELS4 : NH_LEVELS3;
+    if (lid < 2u * n) lut[lid] = lid < n ? -lv[n - 1u - lid] : lv[lid - n];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+// KV head `kvh` of a source.
+inline device const float* nh_head(device const float* p, uint kvh) { return p + kvh * NA_D; }
+inline device const half* nh_head(device const half* p, uint kvh) { return p + kvh * NA_D; }
+inline NhTurbo nh_head(NhTurbo t, uint kvh) {
+    t.p += kvh * t.head_bytes;
+    return t;
+}
+
+// Dims j0 .. j0 + 8 of key `key`'s record (j0 a multiple of 8): one
+// scale and one code read for the eight.
+inline void nh_turbo8(NhTurbo t, uint key, uint j0, threadgroup float* o) {
+    device const uchar* rec = t.p + (ulong)key * t.row_bytes;
+    const float scale = *((device const float*)rec);
+    device const uchar* cb = rec + 4;
+    if (t.fmt == 2u) {
+        const uint w = *((device const uint*)(cb + j0 / 2u));
+        for (uint e = 0; e < 8; e++) o[e] = scale * t.lut[(w >> (4u * e)) & 0xfu];
+    } else {
+        device const uchar* b = cb + 3u * (j0 / 8u);
+        const uint w = uint(b[0]) | (uint(b[1]) << 8) | (uint(b[2]) << 16);
+        for (uint e = 0; e < 8; e++) o[e] = scale * t.lut[(w >> (3u * e)) & 7u];
+    }
+}
+
+// A block's four 8-key tiles (keys base[i] .. base[i] + 8) by dims
+// j0 .. j0 + 8: nh_kv_block readies them, nh_kv_tile loads tile i as
+// a fragment, keys along columns when `tr` (K: element (r, c) is key
+// base[i] + c, dim j0 + r), along rows otherwise (V). Rows load from the
+// device; Turbo records are decoded once into `tile` (256 floats of the
+// simdgroup's threadgroup memory, key-major), a key a lane.
+inline void nh_kv_block(device const float*, thread const uint*, uint, threadgroup float*, uint) {}
+inline void nh_kv_block(device const half*, thread const uint*, uint, threadgroup float*, uint) {}
+inline void nh_kv_block(NhTurbo t, thread const uint* base, uint j0, threadgroup float* tile, uint lane) {
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    nh_turbo8(t, base[lane / 8] + lane % 8, j0, tile + lane * 8);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+inline void nh_kv_tile(thread simdgroup_float8x8& m, device const float* p, uint key0, uint j0, uint ld, bool tr,
+                       threadgroup float*, uint) {
+    simdgroup_load(m, p + (ulong)key0 * ld + j0, ld, ulong2(0, 0), tr);
+}
+inline void nh_kv_tile(thread simdgroup_float8x8& m, device const half* p, uint key0, uint j0, uint ld, bool tr,
+                       threadgroup float*, uint) {
     simdgroup_half8x8 h;
-    simdgroup_load(h, p, ld, ulong2(0, 0), tr);
+    simdgroup_load(h, p + (ulong)key0 * ld + j0, ld, ulong2(0, 0), tr);
     // A lane holds two values of the fragment, at the same places in
     // either type (MLX's frag_type cast).
     reinterpret_cast<thread float2&>(m.thread_elements()) = float2(reinterpret_cast<thread half2&>(h.thread_elements()));
 }
+inline void nh_kv_tile(thread simdgroup_float8x8& m, NhTurbo, uint, uint, uint, bool tr,
+                       threadgroup float* tile, uint i) {
+    simdgroup_load(m, tile + 64 * i, 8, ulong2(0, 0), tr);
+}
+
+// Dims j .. j + 4 of key `key` (j a multiple of 4), for staging.
+inline float4 nh_row4(device const float* p, uint key, uint j, uint ld) {
+    return *((device const float4*)(p + (ulong)key * ld + j));
+}
+inline float4 nh_row4(device const half* p, uint key, uint j, uint ld) {
+    return float4(*((device const half4*)(p + (ulong)key * ld + j)));
+}
+inline float4 nh_row4(NhTurbo t, uint key, uint j, uint) {
+    device const uchar* rec = t.p + (ulong)key * t.row_bytes;
+    const float scale = *((device const float*)rec);
+    device const uchar* cb = rec + 4;
+    uint w, bits, mask;
+    if (t.fmt == 2u) {
+        w = *((device const ushort*)(cb + j / 2u));
+        bits = 4u;
+        mask = 0xfu;
+    } else {
+        const uint bit = 3u * j;  // a multiple of 4: 12 bits from a 0 or 4 bit offset
+        device const uchar* b = cb + bit / 8u;
+        w = (uint(b[0]) | (uint(b[1]) << 8)) >> (bit % 8u);
+        bits = 3u;
+        mask = 7u;
+    }
+    return scale * float4(t.lut[w & mask], t.lut[(w >> bits) & mask], t.lut[(w >> (2u * bits)) & mask],
+                          t.lut[(w >> (3u * bits)) & mask]);
+}
 
 // RT tiles a simdgroup share its K / V loads; RT = 2 spills registers
-// (twice slower on an M3 Pro), so only RT = 1 is built. T: the K / V
-// rows' type (float, or half for the f16 cache).
-template <uint RT, typename T>
+// (twice slower on an M3 Pro), so only RT = 1 is built. Src: the K / V
+// source (nh_src).
+template <uint RT, typename Src>
 inline void nh_attn_impl(
-    device const float* Q, device const T* K, device const T* V,
+    device const float* Q, Src K, Src V,
     device float* out, device float* part, constant NhAttnArgs& a,
-    threadgroup float* ss, threadgroup float* dg,
+    threadgroup float* ss, threadgroup float* dg, threadgroup float* tile,
     uint3 tg, uint sg, uint nsg, uint lane)
 {
     const uint kvh = tg.y, z = tg.z;
@@ -520,8 +628,8 @@ inline void nh_attn_impl(
         end[rt] = tv[rt] ? min(lo + a.split_len, a.start_pos + t + 1) : lo;
         hi = max(hi, end[rt]);
     }
-    device const T* Kh = K + kvh * NA_D;
-    device const T* Vh = V + kvh * NA_D;
+    const Src Kh = nh_head(K, kvh);
+    const Src Vh = nh_head(V, kvh);
 
     simdgroup_float8x8 mo[RT][NA_D / 8];
     float M[RT], S[RT];
@@ -550,10 +658,11 @@ inline void nh_attn_impl(
             simdgroup_float8x8 mq[RT];
             for (uint rt = 0; rt < RT; rt++)
                 if (tv[rt]) simdgroup_load(mq[rt], Q + row0[rt] * NA_D + k * 8, NA_D);
+            nh_kv_block(Kh, base, k * 8, tile, lane);
             for (uint i = 0; i < 4; i++) {
                 if (i >= ntile) break;
                 simdgroup_float8x8 mk;
-                nh_load_kv(mk, Kh + (ulong)base[i] * a.kv_dim + k * 8, a.kv_dim, true);
+                nh_kv_tile(mk, Kh, base[i], k * 8, a.kv_dim, true, tile, i);
                 for (uint rt = 0; rt < RT; rt++)
                     if (tv[rt]) simdgroup_multiply_accumulate(acc[rt][i], mq[rt], mk, acc[rt][i]);
             }
@@ -593,17 +702,20 @@ inline void nh_attn_impl(
         }
         simdgroup_barrier(mem_flags::mem_threadgroup);
 
-        for (uint i = 0; i < 4; i++) {
-            if (i >= ntile) break;
-            simdgroup_float8x8 mp[RT];
+        // Dims outer, tiles inner: each O fragment still sums the tiles
+        // in order, and a Turbo block is decoded once per dims.
+        simdgroup_float8x8 mp[RT][4];
+        for (uint i = 0; i < 4; i++)
             for (uint rt = 0; rt < RT; rt++)
-                if (tv[rt]) simdgroup_load(mp[rt], ss + rt * 8 * NA_C + 8 * i, NA_C);
-            device const T* pv = Vh + (ulong)base[i] * a.kv_dim;
-            for (uint k = 0; k < NA_D / 8; k++) {
+                if (i < ntile && tv[rt]) simdgroup_load(mp[rt][i], ss + rt * 8 * NA_C + 8 * i, NA_C);
+        for (uint k = 0; k < NA_D / 8; k++) {
+            nh_kv_block(Vh, base, k * 8, tile, lane);
+            for (uint i = 0; i < 4; i++) {
+                if (i >= ntile) break;
                 simdgroup_float8x8 mv;
-                nh_load_kv(mv, pv + k * 8, a.kv_dim, false);
+                nh_kv_tile(mv, Vh, base[i], k * 8, a.kv_dim, false, tile, i);
                 for (uint rt = 0; rt < RT; rt++)
-                    if (tv[rt]) simdgroup_multiply_accumulate(mo[rt][k], mp[rt], mv, mo[rt][k]);
+                    if (tv[rt]) simdgroup_multiply_accumulate(mo[rt][k], mp[rt][i], mv, mo[rt][k]);
             }
         }
         simdgroup_barrier(mem_flags::mem_threadgroup);
@@ -627,7 +739,8 @@ inline void nh_attn_impl(
     }
 }
 
-#define NH_ATTN_ENTRY(NAME, RT, T)                                            \
+// TILE: floats of Turbo decode tile a simdgroup (1 when unused).
+#define NH_ATTN_ENTRY(NAME, RT, T, TILE)                                      \
 kernel void NAME(                                                             \
     device const float* Q    [[buffer(0)]],                                   \
     device const T*     K    [[buffer(1)]],                                   \
@@ -642,12 +755,17 @@ kernel void NAME(                                                             \
 {                                                                             \
     threadgroup float ss_all[8 * RT * 8 * NA_C];                              \
     threadgroup float dg_all[8 * 64];                                         \
-    nh_attn_impl<RT, T>(Q, K, V, out, part, a, ss_all + sg * RT * 8 * NA_C,   \
-                     dg_all + sg * 64, tg, sg, nsg, lane);                    \
+    threadgroup float tl_all[8 * TILE];                                       \
+    threadgroup float lut[16];                                                \
+    nh_fill_lut(K, lut, a, sg * 32 + lane);                                   \
+    nh_attn_impl<RT>(Q, nh_src(K, a, lut), nh_src(V, a, lut), out, part, a,   \
+                     ss_all + sg * RT * 8 * NA_C,                             \
+                     dg_all + sg * 64, tl_all + sg * TILE, tg, sg, nsg, lane);\
 }
 
-NH_ATTN_ENTRY(nh_attn_rows, 1, float)
-NH_ATTN_ENTRY(nh_attn_rows_h, 1, half)
+NH_ATTN_ENTRY(nh_attn_rows, 1, float, 1)
+NH_ATTN_ENTRY(nh_attn_rows_h, 1, half, 1)
+NH_ATTN_ENTRY(nh_attn_rows_t, 1, uchar, 4 * 8 * 8)
 
 // Each K / V block staged once per threadgroup: the threads load it into
 // threadgroup memory together (rows past the threadgroup's last key
@@ -658,9 +776,9 @@ NH_ATTN_ENTRY(nh_attn_rows_h, 1, half)
 // 8 simdgroups beat 4 and 16).
 constant uint NS_C = 16;   // keys per staged block: 2 tiles of 8
 
-template <typename T>
+template <typename Src>
 inline void nh_attn_tg_impl(
-    device const float* Q, device const T* K, device const T* V,
+    device const float* Q, Src K, Src V,
     device float* out, device float* part, constant NhAttnArgs& a,
     threadgroup float4* ks4, threadgroup float4* vs4,
     threadgroup float* ss_all, threadgroup float* dg_all,
@@ -682,8 +800,8 @@ inline void nh_attn_tg_impl(
     // The threadgroup's last token bounds its keys.
     const uint t_last = (min(tg0 + nsg * 8, nrows) - 1) / a.hpk;
     const uint hi = min(lo + a.split_len, a.start_pos + t_last + 1);
-    device const T* Kh = K + kvh * NA_D;
-    device const T* Vh = V + kvh * NA_D;
+    const Src Kh = nh_head(K, kvh);
+    const Src Vh = nh_head(V, kvh);
     const uint nthr = nsg * 32;
 
     simdgroup_float8x8 mo[NA_D / 8];
@@ -696,9 +814,8 @@ inline void nh_attn_tg_impl(
             const uint row = e / (NA_D / 4), col = e % (NA_D / 4);
             float4 kv = float4(0.0f), vv = float4(0.0f);
             if (c0 + row < hi) {
-                const ulong off = (ulong)(c0 + row) * a.kv_dim;
-                kv = float4(((device const vec<T, 4>*)(Kh + off))[col]);
-                vv = float4(((device const vec<T, 4>*)(Vh + off))[col]);
+                kv = nh_row4(Kh, c0 + row, 4 * col, a.kv_dim);
+                vv = nh_row4(Vh, c0 + row, 4 * col, a.kv_dim);
             }
             ks4[e] = kv;
             vs4[e] = vv;
@@ -788,12 +905,51 @@ kernel void NAME(                                                             \
     threadgroup float4 vs4[NS_C * NA_D / 4];                                  \
     threadgroup float ss_all[8 * 8 * NS_C];                                   \
     threadgroup float dg_all[8 * 64];                                         \
-    nh_attn_tg_impl<T>(Q, K, V, out, part, a, ks4, vs4, ss_all, dg_all,       \
+    threadgroup float lut[16];                                                \
+    nh_fill_lut(K, lut, a, lid);                                              \
+    nh_attn_tg_impl(Q, nh_src(K, a, lut), nh_src(V, a, lut), out, part, a,    \
+                    ks4, vs4,                                                 \
+                    ss_all, dg_all,                                           \
                        tg, sg, nsg, lane, lid);                               \
 }
 
 NH_ATTN_TG_ENTRY(nh_attn_tg, float)
 NH_ATTN_TG_ENTRY(nh_attn_tg_h, half)
+NH_ATTN_TG_ENTRY(nh_attn_tg_t, uchar)
+
+// Rows of 128 into the Turbo cache's rotated space, y = H·D·x / √d
+// (`inverse` 0: the queries), or back, x = D·H·y / √d (1: the output).
+// H, D and the butterflies as kv_quant_rows / kv_dequant_rows. One
+// threadgroup a row, a thread a value.
+static inline float nh_kv_sign(uint i) {
+    uint h = i * 0x9E3779B1u;
+    h ^= h >> 16;
+    h *= 0x85EBCA6Bu;
+    h ^= h >> 13;
+    return (h & 1u) == 0u ? 1.0f : -1.0f;
+}
+
+kernel void nh_rot_rows(
+    device float*  x       [[buffer(0)]],
+    constant uint& inverse [[buffer(1)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint j   [[thread_position_in_threadgroup]])
+{
+    threadgroup float y[NA_D];
+    device float* r = x + (ulong)row * NA_D;
+    y[j] = inverse != 0u ? r[j] : r[j] * nh_kv_sign(j);
+    for (uint h = 1; h < NA_D; h <<= 1) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if ((j & h) == 0u) {
+            const float p = y[j], q = y[j + h];
+            y[j] = p + q;
+            y[j + h] = p - q;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float inv_sqrt_d = 1.0f / sqrt(float(NA_D));
+    r[j] = inverse != 0u ? y[j] * (inv_sqrt_d * nh_kv_sign(j)) : y[j] * inv_sqrt_d;
+}
 
 // The splits of nh_attn merged: one threadgroup per row, a thread per
 // value; splits in order.
@@ -862,6 +1018,9 @@ struct AttnArgs {
     split_len: u32,
     splits: u32,
     log2_scale: f32,
+    kv_fmt: u32,
+    kv_row_bytes: u32,
+    kv_head_bytes: u32,
 }
 
 /// `head_dim` of `nh_attn`.
@@ -919,6 +1078,9 @@ pub struct NhKernels {
     attn_tg: ComputePipelineState,
     attn_rows_h: ComputePipelineState,
     attn_tg_h: ComputePipelineState,
+    attn_rows_t: ComputePipelineState,
+    attn_tg_t: ComputePipelineState,
+    rot_rows: ComputePipelineState,
     attn_reduce: ComputePipelineState,
     /// Outside buffers [`ExpertSrc::Ext`] indexes (hot-tier chunks: a
     /// handful, fixed for the tier's life).
@@ -959,6 +1121,9 @@ impl NhKernels {
             attn_tg: p("nh_attn_tg")?,
             attn_rows_h: p("nh_attn_rows_h")?,
             attn_tg_h: p("nh_attn_tg_h")?,
+            attn_rows_t: p("nh_attn_rows_t")?,
+            attn_tg_t: p("nh_attn_tg_t")?,
+            rot_rows: p("nh_rot_rows")?,
             attn_reduce: p("nh_attn_reduce")?,
             ext: RefCell::new(Vec::new()),
         })
@@ -1156,8 +1321,9 @@ impl NhKernels {
     /// `nh_attn_tg` or `nh_attn_rows` (and `nh_attn_reduce` when the plan
     /// splits the keys): `q` / `out` `[n_tokens, num_heads, 128]`, `k` /
     /// `v` `[.., kv_dim]` with rows `[0, start_pos + n_tokens)` filled
-    /// (at least 8), f16 rows when `f16`, `part` [`ATTN_PART_FLOATS`]
-    /// floats.
+    /// (at least 8) in `kv` (f32 rows, or a compact cache: a Turbo one's
+    /// queries are rotated in `q` and the output unrotated, in place),
+    /// `part` [`ATTN_PART_FLOATS`] floats.
     #[allow(clippy::too_many_arguments)]
     pub fn encode_attn(
         &self,
@@ -1165,7 +1331,7 @@ impl NhKernels {
         q: &BufferRef,
         k: &BufferRef,
         v: &BufferRef,
-        f16: bool,
+        kv: KvFormat,
         out: &BufferRef,
         part: &BufferRef,
         n_tokens: u32,
@@ -1176,7 +1342,7 @@ impl NhKernels {
         scale: f32,
     ) -> AttnPlan {
         let plan = attn_plan(n_tokens, num_heads, hpk, start_pos + n_tokens, ATTN_PART_FLOATS);
-        self.encode_attn_with(plan, cmd, q, k, v, f16, out, part, n_tokens, num_heads, hpk, kv_dim, start_pos, scale);
+        self.encode_attn_with(plan, cmd, q, k, v, kv, out, part, n_tokens, num_heads, hpk, kv_dim, start_pos, scale);
         plan
     }
 
@@ -1189,7 +1355,7 @@ impl NhKernels {
         q: &BufferRef,
         k: &BufferRef,
         v: &BufferRef,
-        f16: bool,
+        kv: KvFormat,
         out: &BufferRef,
         part: &BufferRef,
         n_tokens: u32,
@@ -1211,15 +1377,24 @@ impl NhKernels {
             split_len: plan.split_len,
             splits: plan.splits,
             log2_scale: scale * std::f32::consts::LOG2_E,
+            kv_fmt: kv.code(),
+            kv_row_bytes: (kv_dim / ATTN_HEAD_DIM) * kv.head_bytes(ATTN_HEAD_DIM as usize) as u32,
+            kv_head_bytes: kv.head_bytes(ATTN_HEAD_DIM as usize) as u32,
         };
         let args = (&a as *const AttnArgs).cast();
         let asz = std::mem::size_of::<AttnArgs>() as u64;
+        let turbo = kv.turbo_bits().is_some();
+        if turbo {
+            self.encode_rot_rows(cmd, q, n_tokens * num_heads, false);
+        }
         let enc = cmd.new_compute_command_encoder();
-        enc.set_compute_pipeline_state(match (plan.staged, f16) {
-            (true, false) => &self.attn_tg,
-            (false, false) => &self.attn_rows,
-            (true, true) => &self.attn_tg_h,
-            (false, true) => &self.attn_rows_h,
+        enc.set_compute_pipeline_state(match (plan.staged, kv) {
+            (true, KvFormat::F32) => &self.attn_tg,
+            (false, KvFormat::F32) => &self.attn_rows,
+            (true, KvFormat::F16) => &self.attn_tg_h,
+            (false, KvFormat::F16) => &self.attn_rows_h,
+            (true, KvFormat::Turbo4 | KvFormat::Turbo3) => &self.attn_tg_t,
+            (false, KvFormat::Turbo4 | KvFormat::Turbo3) => &self.attn_rows_t,
         });
         enc.set_buffer(0, Some(q), 0);
         enc.set_buffer(1, Some(k), 0);
@@ -1244,6 +1419,23 @@ impl NhKernels {
             );
             enc.end_encoding();
         }
+        if turbo {
+            self.encode_rot_rows(cmd, out, n_tokens * num_heads, true);
+        }
+    }
+
+    /// `nh_rot_rows`: `rows` rows of 128 of `x` into the Turbo cache's
+    /// rotated space, or back (`inverse`), in place.
+    pub(crate) fn encode_rot_rows(&self, cmd: &CommandBufferRef, x: &BufferRef, rows: u32, inverse: bool) {
+        let enc = cmd.new_compute_command_encoder();
+        enc.set_compute_pipeline_state(&self.rot_rows);
+        enc.set_buffer(0, Some(x), 0);
+        set_u32(enc, 1, inverse as u32);
+        enc.dispatch_thread_groups(
+            MTLSize::new(rows as NSUInteger, 1, 1),
+            MTLSize::new(ATTN_HEAD_DIM as NSUInteger, 1, 1),
+        );
+        enc.end_encoding();
     }
 }
 
@@ -1255,7 +1447,7 @@ impl NhExec for MetalBackend {
     }
 
     const BINDS_EXT: bool = true;
-    const READS_F16_KV: bool = true;
+    const READS_COMPACT_KV: bool = true;
 
     fn fam_ext(&self, k: &NhKernels, buf: &metal::Buffer) -> u32 {
         let mut ext = k.ext.borrow_mut();
@@ -1322,12 +1514,12 @@ impl NhExec for MetalBackend {
                 k.encode_scatter_add(cmd, h(src), h(idx), h(wts), idx_off, h(dst), dst_off, width, n_rows)
             }
             FamOp::Copy { dst, dst_off, src, src_off, n } => k.encode_copy(cmd, h(dst), dst_off, h(src), src_off, n),
-            FamOp::Attn { q, k: kb, v, kv_f16, out, part, n_tokens, num_heads, heads_per_kv, head_dim, kv_dim, kv_start, scale } => {
+            FamOp::Attn { q, k: kb, v, kv, out, part, n_tokens, num_heads, heads_per_kv, head_dim, kv_dim, kv_start, scale } => {
                 if !attn_nh_kernel(head_dim, heads_per_kv, kv_start + n_tokens) {
-                    assert!(!kv_f16, "f16 K / V rows need nh_attn (attn_reads_f16)");
+                    assert_eq!(kv, KvFormat::F32, "compact K / V rows need nh_attn (attn_reads_compact)");
                     return self.encode_op(&op.attn_as_sdpa(), ctx);
                 }
-                k.encode_attn(cmd, h(q), h(kb), h(v), kv_f16, h(out), h(part), n_tokens, num_heads, heads_per_kv, kv_dim, kv_start, scale);
+                k.encode_attn(cmd, h(q), h(kb), h(v), kv, h(out), h(part), n_tokens, num_heads, heads_per_kv, kv_dim, kv_start, scale);
             }
             FamOp::ExpertMatvec { base, w_off, s_off, b_off, input, input_off, output, output_off, in_dim, out_dim, n_tokens } => {
                 let ext = k.ext.borrow();
@@ -1431,7 +1623,7 @@ impl NhExec for CpuBackend {
     }
 
     const BINDS_EXT: bool = false;
-    const READS_F16_KV: bool = false;
+    const READS_COMPACT_KV: bool = false;
 
     fn fam_ext(&self, _fam: &(), _buf: &metal::Buffer) -> u32 {
         unreachable!("the CPU backend copies hot experts into the staging")
@@ -1536,8 +1728,8 @@ impl NhExec for CpuBackend {
                     }
                 }
             }
-            FamOp::Attn { kv_f16, .. } => {
-                assert!(!kv_f16, "the CPU backend reads f32 K / V rows");
+            FamOp::Attn { kv, .. } => {
+                assert_eq!(kv, KvFormat::F32, "the CPU backend reads f32 K / V rows");
                 self.encode_op(&op.attn_as_sdpa(), _ctx)
             }
             FamOp::ExpertMatvec { base, w_off, s_off, b_off, input, input_off, output, output_off, in_dim, out_dim, n_tokens } => {
