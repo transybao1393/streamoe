@@ -2705,32 +2705,50 @@ impl<B: Q38Exec> Q38Engine<B> {
 
     /// Serialize the sequence state (`Q38S` v1): position, per layer
     /// the Gated DeltaNet conv + recurrence state or the QSA K / V rows
-    /// and indexer raw keys, then the PLE state.
+    /// and indexer raw keys, then the PLE state. Written straight into
+    /// `buf` (a second host copy of the K / V rows would go past the
+    /// cap at the end of a long prompt).
     pub fn state_save(&self, b: &B, buf: &mut [u8]) -> Result<usize> {
         let need = self.state_size();
         if buf.len() < need {
             return Err(SnapErr::BufferTooSmall { need, got: buf.len() }.into());
         }
-        let mut out: Vec<u8> = Vec::with_capacity(need);
-        out.extend_from_slice(&Q38_STATE_MAGIC.to_le_bytes());
-        out.extend_from_slice(&Q38_STATE_VERSION.to_le_bytes());
-        out.extend_from_slice(&(self.pos as u32).to_le_bytes());
-        out.extend_from_slice(&(self.layers.len() as u32).to_le_bytes());
+        buf[0..4].copy_from_slice(&Q38_STATE_MAGIC.to_le_bytes());
+        buf[4..8].copy_from_slice(&Q38_STATE_VERSION.to_le_bytes());
+        buf[8..12].copy_from_slice(&(self.pos as u32).to_le_bytes());
+        buf[12..16].copy_from_slice(&(self.layers.len() as u32).to_le_bytes());
+        let mut o = 16;
+        let mut put = |id: FBuf, n_f32: usize, o: &mut usize| -> Result<()> {
+            b.pool()
+                .download(id, &mut buf[*o..*o + 4 * n_f32])
+                .map_err(|e| Q38EngineError::Other(format!("download: {e}")))?;
+            *o += 4 * n_f32;
+            Ok(())
+        };
         let kvd = self.qsa.kv_dim();
+        let mut raw = Vec::new();
         for (l, lb) in self.layers.iter().enumerate() {
             match *lb {
                 LayerBufs::Gdn { conv, delta, conv_len, delta_len } => {
-                    out.extend_from_slice(bytemuck::cast_slice(&download(b, conv, conv_len)?));
-                    out.extend_from_slice(bytemuck::cast_slice(&download(b, delta, delta_len)?));
+                    put(conv, conv_len, &mut o)?;
+                    put(delta, delta_len, &mut o)?;
                 }
                 LayerBufs::Qsa { k_cache, v_cache } => {
-                    out.extend_from_slice(bytemuck::cast_slice(&download(b, k_cache, self.pos * kvd)?));
-                    out.extend_from_slice(bytemuck::cast_slice(&download(b, v_cache, self.pos * kvd)?));
-                    let ix = self.indexer[l].as_ref().expect("indexer");
-                    out.extend_from_slice(bytemuck::cast_slice(ix.raw_keys()));
+                    put(k_cache, self.pos * kvd, &mut o)?;
+                    put(v_cache, self.pos * kvd, &mut o)?;
+                    raw.push((o, l));
+                    o += 4 * self.indexer[l].as_ref().expect("indexer").raw_keys().len();
                 }
             }
         }
+        drop(put);
+        // The indexer keys live on the host: copied after the downloads
+        // (`put` holds `buf`).
+        for (at, l) in raw {
+            let k: &[u8] = bytemuck::cast_slice(self.indexer[l].as_ref().expect("indexer").raw_keys());
+            buf[at..at + k.len()].copy_from_slice(k);
+        }
+        let mut out: Vec<u8> = Vec::new();
         if let Some((_, _, st)) = &self.ple {
             let mut ps = Vec::new();
             match self.ple_gpu.as_ref().filter(|_| !self.ple_host) {
@@ -2744,9 +2762,10 @@ impl<B: Q38Exec> Q38Engine<B> {
             out.extend_from_slice(&(ps.len() as u64).to_le_bytes());
             out.extend_from_slice(&ps);
         }
-        debug_assert_eq!(out.len(), need);
-        buf[..out.len()].copy_from_slice(&out);
-        Ok(out.len())
+        buf[o..o + out.len()].copy_from_slice(&out);
+        o += out.len();
+        debug_assert_eq!(o, need);
+        Ok(o)
     }
 
     /// Restore a [`Self::state_save`] snapshot. Checks the whole buffer
@@ -2780,45 +2799,58 @@ impl<B: Q38Exec> Q38Engine<B> {
         }
         let kvd = self.qsa.kv_dim();
         let idd = self.qsa.idx_head_dim;
+        // Each part's byte range in `buf`, then the PLE state's offset.
         let mut o = 16;
-        let mut take = |n_f32: usize| -> Vec<f32> {
-            let v: Vec<f32> = buf[o..o + 4 * n_f32]
-                .chunks_exact(4)
-                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                .collect();
+        let mut take = |n_f32: usize| {
+            let r = o..o + 4 * n_f32;
             o += 4 * n_f32;
-            v
+            r
         };
-        let mut layer_data = Vec::with_capacity(self.layers.len());
-        for lb in &self.layers {
-            layer_data.push(match *lb {
-                LayerBufs::Gdn { conv_len, delta_len, .. } => (take(conv_len), take(delta_len), Vec::new()),
-                LayerBufs::Qsa { .. } => (take(pos * kvd), take(pos * kvd), take(pos * idd)),
-            });
-        }
-        if let Some((_, _, st)) = self.ple.as_mut() {
+        let ranges: Vec<_> = self.layers.iter().map(|lb| match *lb {
+            LayerBufs::Gdn { conv_len, delta_len, .. } => (take(conv_len), take(delta_len), 0..0),
+            LayerBufs::Qsa { .. } => (take(pos * kvd), take(pos * kvd), take(pos * idd)),
+        }).collect();
+        if let Some((_, _, st)) = self.ple.as_ref() {
             let n = u64::from_le_bytes(buf[o..o + 8].try_into().unwrap()) as usize;
             if n != st.state_bytes() {
                 return Err(SnapErr::ShapeMismatch { field: "ple_state", got: n as u32, want: st.state_bytes() as u32 }
                     .into());
             }
+        }
+        // Every check passed: uploaded straight from `buf` (no host copy
+        // of the K / V rows).
+        if let Some((_, _, st)) = self.ple.as_mut() {
+            let n = st.state_bytes();
             // Fixed size and inside `need`: cannot fail after the checks.
             st.load(&buf[o + 8..o + 8 + n])?;
             if let Some(g) = &self.ple_gpu {
                 upload(b, g.state, &st.conv)?;
             }
         }
-        for (l, (lb, (a, bb, ix))) in self.layers.iter().zip(layer_data).enumerate() {
+        let up = |b: &mut B, id: FBuf, r: std::ops::Range<usize>| -> Result<()> {
+            b.pool_mut().upload(id, &buf[r]).map_err(|e| Q38EngineError::Other(format!("upload: {e}")))
+        };
+        for (l, (lb, (a, bb, ix))) in self.layers.iter().zip(ranges).enumerate() {
             match *lb {
                 LayerBufs::Gdn { conv, delta, .. } => {
-                    upload(b, conv, &a)?;
-                    upload(b, delta, &bb)?;
+                    up(b, conv, a)?;
+                    up(b, delta, bb)?;
                 }
                 LayerBufs::Qsa { k_cache, v_cache } => {
-                    upload(b, k_cache, &a)?;
-                    upload(b, v_cache, &bb)?;
+                    up(b, k_cache, a)?;
+                    up(b, v_cache, bb)?;
                     let positions: Vec<[i32; 3]> = (0..pos as i32).map(|p| [p, p, p]).collect();
-                    self.indexer[l].as_mut().expect("indexer").restore(&ix, &positions);
+                    let raw = &buf[ix];
+                    let indexer = self.indexer[l].as_mut().expect("indexer");
+                    match bytemuck::try_cast_slice::<u8, f32>(raw) {
+                        Ok(k) => indexer.restore(k, &positions),
+                        // A buffer not 4-byte aligned: this layer's keys copied.
+                        Err(_) => {
+                            let k: Vec<f32> = raw.chunks_exact(4)
+                                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+                            indexer.restore(&k, &positions)
+                        }
+                    }
                 }
             }
         }
