@@ -25,7 +25,7 @@ The checks (`--checks`, comma-separated):
 | --- | --- | --- |
 | `short` | a fact, a function, a summary of a 1,058-token text; greedy | each answers (the fact names Paris) |
 | `json` | `response_format` `json_schema` strict (a nested extraction, a schema no model follows on its own) and `json_object`, greedy, temperature 0.7 and streamed; a strict schema with an unsupported keyword | every answer parses and validates; the unsupported keyword is a 400 |
-| `tools` | auto (streamed and not), answering from a tool result, `required`, a named tool, `none`, two tools in parallel, a question that needs no tool (2 + 2) | each call's arguments validate against the tool's schema, the right number of calls, the tool result and the right sum in the answers; for Qwen3-Next, tools are a 400 |
+| `tools` | auto (streamed and not), answering from a tool result, `required`, a named tool, `none`, two tools in parallel (in one turn, or one per turn), a question that needs no tool (2 + 2) | each call's arguments validate against the tool's schema, the right number of calls, the tool result and the right sum in the answers; for Qwen3-Next, tools are a 400 |
 | `long` | a document with a passphrase 50% deep (sizes with `--long`, tokens), then the same document with a new question | the passphrase is found; for Nemotron-H (prefix checkpoint on by default) the second request reuses the document; other families reuse it only with `--serve-args --prefix-checkpoint` |
 | `multi` | a three-turn conversation | each turn answers and reuses the earlier turns |
 

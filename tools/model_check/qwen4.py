@@ -2,8 +2,8 @@
 """Qwen4-35B-A3B (feature `q4`, experimental): checks on the real model.
 
 Runs the Qwen3.8-Flash-Next code path with group-64 quantization and a BF16
-router. Its tool prompt is not copied exactly from the model's template, so a
-tool check that fails here is a template gap before it is an engine bug.
+router; its own chat template (`Kind::Qwen4`: a reasoning-effort system turn,
+tools in it, `tool` turns for results).
 
     python3 tools/model_check/qwen4.py [--model DIR] [--cap GiB] [--checks short,json,tools,multi,long]
 

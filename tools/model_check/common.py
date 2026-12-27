@@ -242,13 +242,15 @@ class Client:
     def tokens(self, text):
         return len(self.post("/tokenize", {"content": text})[1]["tokens"])
 
-    def record(self, group, name, ok, detail, r=None, secs=None, greedy=True):
+    def record(self, group, name, ok, detail, r=None, secs=None, greedy=True, quiet=False):
         tm = (r or {}).get("timings") or {}
         row = {"group": group, "name": name, "ok": ok, "detail": detail, "greedy": greedy, "secs": secs,
                "prompt_tok_s": tm.get("prompt_per_second"), "answer_tok_s": tm.get("predicted_per_second"),
                "answer_tokens": tm.get("predicted_n")}
         self.rows.append(row)
         speed = f" {row['answer_tok_s']:.2f} tok/s" if row["answer_tok_s"] else ""
+        if quiet:
+            return
         print(f"{'OK  ' if ok else 'FAIL'} {group}/{name}:{speed} {detail}", flush=True)
 
 
@@ -383,7 +385,7 @@ def check_tools(c, fam):
         return
     weather_r = None
 
-    def case(name, messages, want, max_tokens=200, **extra):
+    def case(name, messages, want, max_tokens=200, quiet=False, **extra):
         nonlocal weather_r
         status, r, secs = c.chat(f"tools-{name}", messages, max_tokens, **extra)
         if status != 200:
@@ -403,7 +405,10 @@ def check_tools(c, fam):
                 errs.append(f"{fn['name']}: {e}")
         n_ok = (len(calls) == 0) if want == 0 else (len(calls) >= want)
         desc = "; ".join(f"{t['function']['name']} {t['function']['arguments']}" for t in calls) or repr(short_one_line(text_of(r), 70))
-        c.record("tools", name, n_ok and not errs, desc + (f" ({'; '.join(errs)})" if errs else ""), r, secs)
+        ok = n_ok and not errs
+        # One call where two were asked is judged after the next turn.
+        c.record("tools", name, ok, desc + (f" ({'; '.join(errs)})" if errs else ""), r, secs,
+                 quiet=quiet and not ok and len(calls) == 1 and not errs)
         return r
 
     weather_r = case("auto", msgs, 1, tools=[WEATHER])
@@ -424,8 +429,23 @@ def check_tools(c, fam):
     case("named", [{"role": "user", "content": "Hello!"}], 1, 100, tools=[WEATHER, TIME],
          tool_choice={"type": "function", "function": {"name": "get_weather"}})
     case("none", msgs, 0, 60, tools=[WEATHER], tool_choice="none")
-    case("parallel", [{"role": "user", "content": "What's the weather in Paris and the local time in Tokyo?"}], 2, 300,
-         tools=[WEATHER, TIME], parallel_tool_calls=True)
+    both = [{"role": "user", "content": "What's the weather in Paris and the local time in Tokyo?"}]
+    r = case("parallel", both, 2, 300, quiet=True, tools=[WEATHER, TIME], parallel_tool_calls=True)
+    first = calls_of(r or {})
+    if len(first) == 1:
+        # One call per turn is allowed too (parallel_tool_calls permits
+        # several, it does not require them): send its result, and the
+        # other tool must come next.
+        tc = first[0]
+        follow = both + [{"role": "assistant", "content": None, "tool_calls": [tc]},
+                         {"role": "tool", "tool_call_id": tc.get("id", "call_0"),
+                          "content": json.dumps({"temp_c": 18} if tc["function"]["name"] == "get_weather" else {"time": "21:40"})}]
+        r2 = case("parallel-next", follow, 1, 200, tools=[WEATHER, TIME], parallel_tool_calls=True)
+        names = {tc["function"]["name"]} | {t["function"]["name"] for t in calls_of(r2 or {})}
+        ok = c.rows[-1]["ok"] and names == {"get_weather", "get_time"}
+        c.rows[-2]["ok"] = ok
+        c.rows[-2]["detail"] += " (one call per turn; the other came next)" if ok else " (the other tool never came)"
+        print(f"{'OK  ' if ok else 'FAIL'} tools/parallel: {c.rows[-2]['detail']}", flush=True)
     r = case("no-tool-needed", [{"role": "user", "content": "What is 2 + 2? Answer with the number only."}], 0, 40, tools=[WEATHER])
     if r and c.rows[-1]["ok"] and not re.search(r"\b4\b|four", text_of(r), re.I):
         c.rows[-1]["ok"] = False
