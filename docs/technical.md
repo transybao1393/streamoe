@@ -850,9 +850,10 @@ Nemotron-H (`nemotron_h`, feature `model-nemotron-h-30b-a3b`, `--features nh` in
   KL 0.025) landed; next are images and MTP speculative decoding
   ([notes](design-notes.md#qwen38-flash-next)).
 - **Nemotron-H long contexts**: the attention kernels landed (128K
-  prefill 20.6 → 9.7 min, decode 4.6 → 6.9 tok/s). Next: compact KV
-  read by the kernel directly (no dequantized copy of the prefix per
-  token), then a sharper read-ahead guess. All Nemotron-H numbers are
+  prefill 20.6 → 9.7 min, decode 4.6 → 6.9 tok/s), and `--kv f16` is
+  read in place (no dequantized copy of the prefix per token: decode
+  +9–11% at 32K–128K). Next: Turbo4 / Turbo3 read the same way, then a
+  sharper read-ahead guess. All Nemotron-H numbers are
   from the internal SSD.
 - **Router policy and per-expert precision**: per expert, 4-bit, 3-bit
   or skip, chosen at run time.
