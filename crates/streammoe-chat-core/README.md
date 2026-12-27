@@ -88,8 +88,8 @@ let calls = p.calls(); // [ToolCall { id, name, arguments }]
 Qwen3.x and Nemotron-3-Nano write calls in the same XML format
 (`<tool_call>\n<function=NAME>\n<parameter=KEY>\nVALUE\n</parameter>\n…</function>\n</tool_call>`,
 a string value as raw text, others as JSON); `render_tools` writes the
-tool list in each family's own form (Qwen3.6: a JSON object per tool;
-Nemotron-H: XML) and is checked byte for byte against the templates on
+tool list in each family's own form (Qwen3.6 and Qwen4: a JSON object
+per tool; Nemotron-H: XML) and is checked byte for byte against the templates on
 disk (`fixtures/tool_templates.json`, made with Hugging Face's
 `apply_chat_template`). The call grammar reuses `constrain`'s recognizer
 with markup nodes (a literal, a sequence, raw text up to an end marker,
@@ -193,7 +193,7 @@ macOS (Metal), so does `engine`.
 engine through `EvalCtx` (unit-tested with a fake context) and `Answer`
 decodes through `Decode` (`Tok`, or a table in tests). The chat format
 is a run-time value: `Kind::for_build(cfg!(feature = "qnext"),
-cfg!(feature = "nh"))` in a front end, `Kind::for_model_name` from the
+cfg!(feature = "nh"), cfg!(feature = "q4"))` in a front end, `Kind::for_model_name` from the
 engine's model name in `Session`.
 
 ## Who uses what
@@ -224,7 +224,7 @@ use streammoe_chat_core::stop::{self, Scan};
 use streammoe_chat_core::template::{self, Kind, Message, Role};
 use streammoe_chat_core::tok::Tok;
 
-const KIND: Kind = Kind::for_build(cfg!(feature = "qnext"), cfg!(feature = "nh"));
+const KIND: Kind = Kind::for_build(cfg!(feature = "qnext"), cfg!(feature = "nh"), cfg!(feature = "q4"));
 
 fn answer(ctx: &mut streammoe::Ctx, model: &Path, question: &str) -> String {
     let tok = Tok::load(model, KIND).expect("tokenizer");

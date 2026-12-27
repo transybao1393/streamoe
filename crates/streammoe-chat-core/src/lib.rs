@@ -38,7 +38,7 @@
 //! use streammoe_chat_core::stop::{self, Scan};
 //! use streammoe_chat_core::template::{self, Kind, Message, Role};
 //!
-//! let kind = Kind::for_build(false, true); // a Nemotron-H build
+//! let kind = Kind::for_build(false, true, false); // a Nemotron-H build
 //! let msgs = [Message::new(Role::User, "Hi")];
 //! let prompt = template::render(kind, &msgs, false);
 //! assert!(prompt.ends_with("<|im_start|>assistant\n<think></think>"));

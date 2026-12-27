@@ -49,7 +49,7 @@ use tok::Tok;
 
 const GIB: f64 = (1u64 << 30) as f64;
 /// The chat template of the model this binary is built for.
-const KIND: template::Kind = template::Kind::for_build(cfg!(feature = "qnext"), cfg!(feature = "nh"));
+const KIND: template::Kind = template::Kind::for_build(cfg!(feature = "qnext"), cfg!(feature = "nh"), cfg!(feature = "q4"));
 /// Connections served at once; more get a 503.
 const MAX_CONNECTIONS: usize = 64;
 const FAVICON: &str = include_str!("../../../docs/media/favicon.svg");

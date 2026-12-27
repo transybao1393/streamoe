@@ -317,7 +317,7 @@ async function send() {
 function postDraft() {
   draftTimer = null;
   if (busy || image || !typingServer || !$("typing").checked) return;
-  const body = { message: $("input").value.trim(), system: started ? "" : $("system").value.trim() };
+  const body = { message: $("input").value.trim(), system: started ? "" : $("system").value.trim(), think: $("think").checked };
   fetch("/draft", { method: "POST", body: JSON.stringify(body) }).catch(() => {});
 }
 $("input").addEventListener("input", () => { clearTimeout(draftTimer); draftTimer = setTimeout(postDraft, 300); });

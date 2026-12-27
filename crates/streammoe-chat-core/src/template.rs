@@ -12,6 +12,13 @@
 //! block is `<think></think>` with no newlines, and earlier assistant
 //! turns carry that empty block before their content.
 //!
+//! Qwen4 always starts with a system turn of its own, `Reasoning
+//! effort is set to off.` (`high` with thinking on), with the tool
+//! list after it; a system message of the request is a second system
+//! turn. Its empty think block is `<think></think>`, thinking opens
+//! `<think>`, calls follow the content with no separator, and each tool
+//! result is a `tool` turn.
+//!
 //! Qwen3.6 / Qwen3.5 / Qwen3.8 open the answer with a think block: an
 //! empty one (`<think>\n\n</think>\n\n`) with thinking off, `<think>\n`
 //! with it on. Qwen3-Next-80B-A3B-Instruct's template has no think
@@ -24,9 +31,10 @@
 //! With tools ([`render_tools`]) each family's tool section is written
 //! as its template writes it: Qwen3.6's lists each tool as one JSON
 //! object (`tojson`) before the system prompt; Nemotron-3-Nano's as XML
-//! after it. Both templates write calls in the same XML format
-//! ([`crate::tools`]) and tool results as `<tool_response>` blocks in a
-//! user turn. Checked byte for byte against the templates on disk
+//! after it; Qwen4's as JSON objects in its own system turn. All write
+//! calls in the same XML format ([`crate::tools`]); Qwen3.6 and
+//! Nemotron-H write tool results as `<tool_response>` blocks in a user
+//! turn. Checked byte for byte against the templates on disk
 //! (`fixtures/tool_templates.json`, rendered by Hugging Face's
 //! `apply_chat_template`).
 
@@ -43,19 +51,25 @@ pub enum Kind {
     Plain,
     /// Nemotron-H: always a system turn, `<think></think>` when empty.
     Nemotron,
+    /// Qwen4: a reasoning-effort system turn first, `<think></think>`
+    /// when empty, tool results as `tool` turns.
+    Qwen4,
 }
 
 impl Kind {
     /// The kind for a front end's model build: Qwen3-Next and
     /// Qwen3-Coder-Next (`qnext`) are [`Kind::Plain`], Nemotron-H (`nh`)
-    /// is [`Kind::Nemotron`], every other model is [`Kind::Think`]. A
-    /// front end calls it with its own features:
-    /// `Kind::for_build(cfg!(feature = "qnext"), cfg!(feature = "nh"))`.
-    pub const fn for_build(qnext: bool, nh: bool) -> Self {
+    /// is [`Kind::Nemotron`], Qwen4 (`q4`) is [`Kind::Qwen4`], every
+    /// other model is [`Kind::Think`]. A front end calls it with its own
+    /// features: `Kind::for_build(cfg!(feature = "qnext"),
+    /// cfg!(feature = "nh"), cfg!(feature = "q4"))`.
+    pub const fn for_build(qnext: bool, nh: bool, q4: bool) -> Self {
         if qnext {
             Kind::Plain
         } else if nh {
             Kind::Nemotron
+        } else if q4 {
+            Kind::Qwen4
         } else {
             Kind::Think
         }
@@ -64,11 +78,12 @@ impl Kind {
     /// The kind for the engine's model name (`Ctx::model_name`,
     /// `streammoe::riir::VARIANT.name`): Nemotron-H's is
     /// [`Kind::Nemotron`], Qwen3-Next's and Qwen3-Coder-Next's
-    /// [`Kind::Plain`], every other [`Kind::Think`]. The same choice as
-    /// [`Kind::for_build`], made at run time.
+    /// [`Kind::Plain`], Qwen4's [`Kind::Qwen4`], every other
+    /// [`Kind::Think`]. The same choice as [`Kind::for_build`], made at
+    /// run time.
     pub fn for_model_name(name: &str) -> Self {
         Self::for_build(name.starts_with("Qwen3-Next") || name.starts_with("Qwen3-Coder-Next"),
-                        name.contains("Nemotron"))
+                        name.contains("Nemotron"), name.starts_with("Qwen4"))
     }
 
     /// The end-of-text token's name in the model's vocabulary
@@ -76,7 +91,7 @@ impl Kind {
     pub const fn eos_token(self) -> &'static str {
         match self {
             Kind::Nemotron => "</s>",
-            Kind::Think | Kind::Plain => "<|endoftext|>",
+            Kind::Think | Kind::Plain | Kind::Qwen4 => "<|endoftext|>",
         }
     }
 
@@ -86,12 +101,24 @@ impl Kind {
         matches!(self, Kind::Nemotron)
     }
 
+    /// The turn a conversation starts with before any message (Qwen4's
+    /// reasoning-effort system turn; "" for the others). A request's
+    /// system message comes after it.
+    pub const fn preamble(self, think: bool) -> &'static str {
+        match self {
+            Kind::Qwen4 if think => "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n",
+            Kind::Qwen4 => "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n",
+            _ => "",
+        }
+    }
+
     /// What follows `<|im_start|>assistant\n` to open a new answer: a
     /// think block for the model to fill with `think`, else the empty
     /// one ("" for [`Kind::Plain`], which has none).
     pub const fn answer_open(self, think: bool) -> &'static str {
         match self {
             Kind::Plain => "",
+            Kind::Qwen4 if think => "<think>",
             _ if think => "<think>\n",
             _ => empty_think(self),
         }
@@ -154,7 +181,7 @@ const fn empty_think(kind: Kind) -> &'static str {
     match kind {
         Kind::Think => EMPTY_THINK,
         Kind::Plain => "",
-        Kind::Nemotron => NEMOTRON_EMPTY_THINK,
+        Kind::Nemotron | Kind::Qwen4 => NEMOTRON_EMPTY_THINK,
     }
 }
 
@@ -180,6 +207,13 @@ current knowledge and do not tell the user about function calls\n</IMPORTANT>";
 
 const TOOLS_HEAD: &str = "# Tools\n\nYou have access to the following functions:\n\n<tools>";
 
+/// Qwen4's tool section, around its list of `tojson` lines.
+const QWEN4_TOOLS_HEAD: &str = "# Tools\n\nYou may call one or more functions to assist with the user query.\n\n\
+You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n";
+const QWEN4_TOOLS_TAIL: &str = "</tools>\n\nIf you choose to call a function, use exactly this format:\n\
+<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n\
+</function>\n</tool_call>";
+
 /// [`render`] with `tools` listed in the system turn as the model's
 /// template lists them (none: exactly [`render`]'s text). Assistant
 /// messages' tool calls and tool results are written in the template's
@@ -188,7 +222,24 @@ pub fn render_tools(kind: Kind, messages: &[Message], tools: &[Tool], think: boo
     let mut s = String::new();
     let first_system = messages.first().is_some_and(|m| m.role == Role::System);
     let mut rest = messages;
-    if !tools.is_empty() && kind != Kind::Plain {
+    if kind == Kind::Qwen4 {
+        // Its own system turn, the tools in it; a request's system
+        // message stays a turn of its own.
+        let p = kind.preamble(think);
+        if tools.is_empty() {
+            s += p;
+        } else {
+            s += &p[..p.len() - "<|im_end|>\n".len()];
+            s += "\n\n";
+            s += QWEN4_TOOLS_HEAD;
+            for t in tools {
+                s += &py_json(&t.raw);
+                s += "\n";
+            }
+            s += QWEN4_TOOLS_TAIL;
+            s += "<|im_end|>\n";
+        }
+    } else if !tools.is_empty() && kind != Kind::Plain {
         let sys = if first_system { messages[0].content.as_str() } else { "" };
         if first_system {
             rest = &messages[1..];
@@ -246,6 +297,10 @@ pub fn render_tools(kind: Kind, messages: &[Message], tools: &[Tool], think: boo
                 let prev_tool = i > 0 && rest[i - 1].role == Role::Tool;
                 let next_tool = !last && rest[i + 1].role == Role::Tool;
                 match kind {
+                    Kind::Qwen4 => {
+                        s += &format!("<|im_start|>tool\n{}\n<|im_end|>\n", m.content);
+                        continue;
+                    }
                     Kind::Nemotron => {
                         if i > 0 && !prev_tool {
                             s += "<|im_start|>user\n";
@@ -289,6 +344,21 @@ fn calls_text(kind: Kind, content: &str, calls: &[ToolCall]) -> String {
                     s += &format!("<parameter={k}>\n{v}\n</parameter>\n");
                 }
                 s += "</function>\n</tool_call>\n";
+            }
+        }
+        Kind::Qwen4 => {
+            s += NEMOTRON_EMPTY_THINK;
+            s += content;
+            for c in calls {
+                s += &format!("<tool_call>\n<function={}>\n", c.name);
+                for (k, v) in arguments_obj(c) {
+                    let v = match &v {
+                        Value::String(t) => t.clone(),
+                        v => py_json(v),
+                    };
+                    s += &format!("<parameter={k}>\n{v}\n</parameter>\n");
+                }
+                s += "</function>\n</tool_call>";
             }
         }
         _ => {
@@ -394,7 +464,7 @@ mod tests {
             ("Qwen3-Next-tiny", Kind::Plain),
             ("Qwen3.6-35B-A3B-4bit", Kind::Think),
             ("Qwen3.8-Flash-Next-4bit", Kind::Think),
-            ("Qwen4-35B-A3B-4bit", Kind::Think),
+            ("Qwen4-35B-A3B-4bit", Kind::Qwen4),
         ] {
             assert_eq!(Kind::for_model_name(name), kind, "{name}");
         }
@@ -460,9 +530,10 @@ mod tests {
 
     #[test]
     fn kind_pieces() {
-        assert_eq!(Kind::for_build(false, false), Kind::Think);
-        assert_eq!(Kind::for_build(true, false), Kind::Plain);
-        assert_eq!(Kind::for_build(false, true), Kind::Nemotron);
+        assert_eq!(Kind::for_build(false, false, false), Kind::Think);
+        assert_eq!(Kind::for_build(true, false, false), Kind::Plain);
+        assert_eq!(Kind::for_build(false, true, false), Kind::Nemotron);
+        assert_eq!(Kind::for_build(false, false, true), Kind::Qwen4);
         assert_eq!(Kind::Nemotron.eos_token(), "</s>");
         assert_eq!(Kind::Think.eos_token(), "<|endoftext|>");
         assert_eq!(Kind::Think.answer_open(false), "<think>\n\n</think>\n\n");

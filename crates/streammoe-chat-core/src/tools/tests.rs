@@ -35,6 +35,7 @@ fn tool_templates_match_the_models_own() {
         let kind = match c["model"].as_str().unwrap() {
             "nemotron" => Kind::Nemotron,
             "qwen36" => Kind::Think,
+            "qwen4" => Kind::Qwen4,
             m => panic!("model {m}"),
         };
         let tools = parse_tools(&c["tools"]).unwrap();
@@ -53,7 +54,7 @@ fn tool_templates_match_the_models_own() {
 #[test]
 fn tool_free_render_is_unchanged() {
     let m = [Message::new(Role::User, "Hi")];
-    for kind in [Kind::Think, Kind::Plain, Kind::Nemotron] {
+    for kind in [Kind::Think, Kind::Plain, Kind::Nemotron, Kind::Qwen4] {
         assert_eq!(template::render_tools(kind, &m, &[], true), template::render(kind, &m, true));
     }
 }

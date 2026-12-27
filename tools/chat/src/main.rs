@@ -67,7 +67,7 @@ mod spec;
 
 const GIB: f64 = (1u64 << 30) as f64;
 /// The chat template of the model this binary is built for.
-const KIND: Kind = Kind::for_build(cfg!(feature = "qnext"), cfg!(feature = "nh"));
+const KIND: Kind = Kind::for_build(cfg!(feature = "qnext"), cfg!(feature = "nh"), cfg!(feature = "q4"));
 const PAGE: &str = include_str!("../index.html");
 
 fn arg(args: &[String], k: &str) -> Option<String> {
@@ -394,6 +394,10 @@ impl Chat {
 
         let c = &mut self.convs[k];
         let mut head = String::new();
+        // Qwen4's reasoning-effort system turn comes first.
+        if c.history.is_empty() && c.pending.is_empty() {
+            head += KIND.preamble(think);
+        }
         // Nemotron-H's template always has a system turn, empty or not.
         if c.history.is_empty() && c.pending.is_empty() && (!system.is_empty() || KIND.always_system()) {
             head += &format!("<|im_start|>system\n{system}<|im_end|>\n");

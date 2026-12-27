@@ -107,6 +107,10 @@ fn read_ref(path: &str) -> Vec<RefPos> {
 
 fn template(system: Option<&str>, prompt: &str) -> String {
     let mut s = String::new();
+    if cfg!(feature = "q4") {
+        // Qwen4's reasoning-effort system turn comes first.
+        s += "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n";
+    }
     if let Some(sys) = system {
         s += &format!("<|im_start|>system\n{sys}<|im_end|>\n");
     } else if cfg!(feature = "nh") {
@@ -114,10 +118,10 @@ fn template(system: Option<&str>, prompt: &str) -> String {
         s += "<|im_start|>system\n<|im_end|>\n";
     }
     // Qwen3-Next-Instruct's template has no think block; Nemotron-H's
-    // empty one has no newlines.
+    // and Qwen4's empty one has no newlines.
     let think = if cfg!(feature = "qnext") {
         ""
-    } else if cfg!(feature = "nh") {
+    } else if cfg!(feature = "nh") || cfg!(feature = "q4") {
         "<think></think>"
     } else {
         "<think>\n\n</think>\n\n"

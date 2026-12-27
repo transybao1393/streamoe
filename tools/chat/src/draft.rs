@@ -81,7 +81,7 @@ fn stable_end(msg: &str) -> usize {
 }
 
 impl Chat {
-    /// `POST /draft` `{message, system}`: what the user has typed so
+    /// `POST /draft` `{message, system, think}`: what the user has typed so
     /// far. Sets the target and rolls back at once if it no longer
     /// starts with what is prefilled; the prefill runs in
     /// [`Self::next_request`].
@@ -99,6 +99,9 @@ impl Chat {
         let cur = self.draft.cur.as_ref().expect("set above");
         // The turn's head as `begin_inner` builds it.
         let mut head = String::new();
+        if cur.base == 0 && cur.pending.is_empty() {
+            head += super::KIND.preamble(req["think"].as_bool().unwrap_or(false));
+        }
         if cur.base == 0 && cur.pending.is_empty() && (!system.is_empty() || super::KIND.always_system()) {
             head += &format!("<|im_start|>system\n{system}<|im_end|>\n");
         }
