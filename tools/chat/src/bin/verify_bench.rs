@@ -3,6 +3,8 @@
 //!
 //!   verify_bench --model DIR [--root DIR] [--cap-gib 4] [--tokens 48]
 //!                [--prompts FILE] [--profile] [--prompt-path]
+//!                [--decode-tokens 4] [--overhead-mib 512] [--prefill-chunk N]
+//!                [--footprint]
 //!
 //! Per prompt: prefill, save the state, greedy-decode `--tokens` tokens
 //! with `eval_token` (the baseline). Then, for T = 1..4, restore the
@@ -12,7 +14,11 @@
 //! replay through `eval_tokens` (decode with T tokens) must give
 //! bit-identical logits at every position. The `eval_prompt` replay
 //! runs with `--prompt-path`. The baseline runs again at the end, since
-//! the hot tier keeps warming.
+//! the hot tier keeps warming. `--decode-tokens 1` opens for plain
+//! decode only (no `eval_tokens` buffers) and skips the T = 2..4 replay;
+//! with `--overhead-mib` and `--prefill-chunk` it finds the smallest
+//! cap a model opens and decodes under; `--footprint` prints the
+//! process footprint after open, prefill, the state copy and decode.
 
 use std::path::PathBuf;
 use std::time::Instant;
@@ -92,14 +98,16 @@ verify_bench: what checking T draft tokens in one pass costs, against one at a t
 
 usage: verify_bench --model DIR [--root DIR] [--cap-gib 4] [--tokens 48]
                     [--prompts FILE] [--profile] [--prompt-path]
+                    [--decode-tokens 4] [--overhead-mib 512] [--prefill-chunk N]
+                    [--footprint]
 ";
 
 /// Every flag of [`USAGE`]: an unknown one stops before the model opens.
 const ARGS: streammoe_chat_core::cli::Spec<'static> = streammoe_chat_core::cli::Spec {
     name: "verify_bench",
     usage: USAGE,
-    values: &["--model", "--root", "--cap-gib", "--tokens", "--prompts"],
-    switches: &["--profile", "--prompt-path"],
+    values: &["--model", "--root", "--cap-gib", "--tokens", "--prompts", "--decode-tokens", "--overhead-mib", "--prefill-chunk"],
+    switches: &["--profile", "--prompt-path", "--footprint"],
     required: &["--model"],
     positional: 0,
 };
@@ -110,6 +118,7 @@ fn main() {
     let base = PathBuf::from(arg(&args, "--model").expect("--model DIR"));
     let cap = arg(&args, "--cap-gib").map_or(4.0, |v| v.parse::<f64>().unwrap());
     let ntok = arg(&args, "--tokens").map_or(48, |v| v.parse::<usize>().unwrap());
+    let max_t = arg(&args, "--decode-tokens").map_or(4, |v| v.parse::<usize>().unwrap());
     let prompts: Vec<String> = match arg(&args, "--prompts") {
         Some(p) => std::fs::read_to_string(p).unwrap().lines().filter(|l| !l.trim().is_empty()).map(String::from).collect(),
         None => vec!["Explain photosynthesis to a ten-year-old in one paragraph.".into()],
@@ -122,8 +131,13 @@ fn main() {
         max_checkpoints: 0,
         prefetch_guess: PrefetchGuess::CrossLayer,
         prefetch_experts: Some(6),
-        max_decode_tokens: 4,
+        max_decode_tokens: max_t,
+        prefill_chunk: arg(&args, "--prefill-chunk").map(|v| v.parse().unwrap()),
         ..OpenConfig::default()
+    };
+    let cfg = match arg(&args, "--overhead-mib") {
+        Some(v) => OpenConfig { runtime_overhead: v.parse::<u64>().unwrap() << 20, ..cfg },
+        None => cfg,
     };
     let art = base.join("artifacts");
     let tok = Tokenizer::from_file(base.join("mlx-4bit/tokenizer.json")).expect("tokenizer.json");
@@ -141,6 +155,15 @@ fn main() {
     });
     let mut logits = vec![0f32; ctx.n_vocab()];
     let mut state = Vec::new();
+    // Footprint at each step, with `--footprint`: the engine's own
+    // growth apart from this bench's state copy and recorded logits.
+    let show_fp = std::env::args().any(|a| a == "--footprint");
+    let fp = |ctx: &Ctx, at: &str| {
+        if let (true, Some(f)) = (show_fp, ctx.footprint()) {
+            println!("  [footprint] {at}: {:.3} GiB (peak {:.3})", f.current as f64 / GIB, f.peak as f64 / GIB);
+        }
+    };
+    fp(&ctx, "open");
 
     for p in &prompts {
         let prompt: Vec<i32> =
@@ -149,9 +172,11 @@ fn main() {
         ctx.memory_clear();
         ctx.eval_prompt(&prompt, 0, 0, &mut logits).expect("prefill");
         let first = argmax(&logits) as i32;
+        fp(&ctx, "prefill");
         // Sized after the prefill: the snapshot grows with the position.
         state.resize(ctx.state_size(), 0);
         let saved = ctx.state_save(&mut state).expect("state_save");
+        fp(&ctx, &format!("state copy ({:.3} GiB)", saved as f64 / GIB));
 
         // Baseline: one token per pass. Records the greedy tokens.
         let mut toks = vec![first];
@@ -163,7 +188,10 @@ fn main() {
                 for i in 0..ntok {
                     ctx.eval_token(toks[i], np + i, 0, &mut logits).expect("decode");
                     toks.push(argmax(&logits) as i32);
-                    base_logits.push(logits.clone());
+                    // Only the eval_tokens replay compares them.
+                    if max_t > 1 {
+                        base_logits.push(logits.clone());
+                    }
                 }
                 0
             },
@@ -180,11 +208,12 @@ fn main() {
                      name, r.ms_per_tok, r.ms_per_pass, r.io_ms_per_tok, r.reads_per_tok, r.mib_per_tok, r.hot_pct, r.mismatches);
         };
         show("eval_token", &base0);
+        fp(&ctx, "decode");
 
         // eval_tokens: decode with T tokens per pass. `bad` counts
         // positions whose logits are not bit-identical to eval_token's.
         let vocab = ctx.n_vocab();
-        for t in 2..=4usize {
+        for t in 2..=max_t {
             ctx.state_load(&state[..saved]).expect("state_load");
             let groups = ntok.div_ceil(t);
             let mut max_diff = 0f32;
@@ -220,7 +249,7 @@ fn main() {
         }
 
         let prompt_path = std::env::args().any(|a| a == "--prompt-path");
-        for t in (1..=4usize).filter(|_| prompt_path) {
+        for t in (1..=max_t).filter(|_| prompt_path) {
             ctx.state_load(&state[..saved]).expect("state_load");
             let groups = ntok.div_ceil(t);
             let r = measure(
