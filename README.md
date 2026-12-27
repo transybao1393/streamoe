@@ -28,12 +28,17 @@ Apple Silicon, inside a memory limit you choose. You set a cap; streamoe
 keeps the most-used experts in RAM, streams the rest from the SSD, and
 never uses more memory than the cap allows. A 35-billion-parameter
 model that is 19 GiB on disk runs in **4 GiB of RAM** at about 10 tokens
-per second, and answers questions about images.
+per second, and answers questions about images. In the same 4 GiB,
+NVIDIA's Nemotron-3-Nano reads a 32K-token document in 1.5 minutes and
+a 128K-token one in under 10, and asking again about the same document
+takes seconds ([long prompts](#long-prompts)).
 
 It comes with `streammoe-serve`, a local server with an
 OpenAI-compatible API, so tools that talk to OpenAI or llama.cpp's
 `llama-server` (the `openai` package, Open WebUI, editors, agent
-frameworks) work with it unchanged.
+frameworks) work with it unchanged, including JSON output that follows
+a schema and tool calling. From Rust, `Session` does the same in a few
+lines ([use it from Rust](#use-it-from-rust)).
 
 <p align="center">
   <img src="docs/media/chat-image.gif" width="800"
@@ -60,7 +65,9 @@ and cap, comparisons with MLX and llama.cpp, quality of 3-bit experts):
 - [Use it from Rust](#use-it-from-rust)
 - [Troubleshooting](#troubleshooting)
 - [Technical details](#technical-details)
+- [Provenance](#provenance)
 - [License](#license)
+- [Acknowledgements](#acknowledgements)
 
 ## Requirements
 
@@ -393,7 +400,7 @@ After converting, the `*.safetensors` shards in `mlx-4bit/` can be deleted; keep
 <details>
 <summary><b>NVIDIA-Nemotron-3-Nano-30B-A3B</b> (experimental): download and convert</summary>
 
-NVIDIA's hybrid model (`nemotron_h`): 23 Mamba-2 layers, 23 MoE layers (128 experts, 6 per token) and 6 attention layers. It has its own engine (`--features nh`) and converter; the same build should open Nemotron-Cascade and Nemotron 3.5 Lightning-30B-A3B, which share the layout, but only Nemotron-3-Nano has been set up. The engine matches the MLX reference on a tiny random-weight model of the same design and on the real model (layer by layer, 1,093 rows: the same top token on every row, cosine ≥ 0.99993; [how](tools/model_layer/nemotron_h/README.md#compare-the-real-model-with-mlx)). The real model decodes 8.5–9.2 tok/s in a 4 GiB cap and 8.9–10.8 in 6 GiB from the internal SSD, with correct answers, and prefills 8K–32K-token prompts at 315–336 tok/s in 4 GiB and a 128K-token prompt at 220 tok/s; `streammoe-serve` reuses a long prompt whose last few hundred tokens change ([details](docs/technical.md#running-nemotron-3-nano-30b-a3b-in-46-gib)).
+NVIDIA's hybrid model (`nemotron_h`): 23 Mamba-2 layers, 23 MoE layers (128 experts, 6 per token) and 6 attention layers. It has its own engine (`--features nh`) and converter; the same build should open Nemotron-Cascade and Nemotron 3.5 Lightning-30B-A3B, which share the layout, but only Nemotron-3-Nano has been set up. The engine matches the MLX reference on a tiny random-weight model of the same design and on the real model (layer by layer, 1,093 rows: the same top token on every row, cosine 1.000000 in the latest run; [how](tools/model_layer/nemotron_h/README.md#compare-the-real-model-with-mlx)). The real model decodes 8.5–9.2 tok/s in a 4 GiB cap and 8.9–10.8 in 6 GiB from the internal SSD, with correct answers, and prefills 8K–32K-token prompts at 315–336 tok/s in 4 GiB and a 128K-token prompt at 220 tok/s, with its own attention kernels that serve the 16 query heads of each KV head together; `streammoe-serve` reuses a long prompt whose last few hundred tokens change ([details](docs/technical.md#running-nemotron-3-nano-30b-a3b-in-46-gib)).
 
 ```bash
 M=~/models/nemotron-h-30b-a3b
@@ -539,7 +546,11 @@ published under MIT up to commit `7d73350`; development continues
 here. The Metal streaming-experts kernels were authored by **Claude
 Opus 4.6** (Anthropic) for flash-moe and carry over. streamoe adds the
 memory contract, the tiering, the speculation that never changes the
-output, vision and the tooling around them.
+output, vision, more model families (Qwen3-Next, Qwen4, Nemotron-H with
+its own Mamba-2 and attention kernels) and its own chat library
+(`streammoe-chat-core`: templates, sampling, prompt reuse and caching,
+structured output, tool calling, `Session`), written for streamoe
+rather than taken from another project.
 
 ## License
 

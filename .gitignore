@@ -71,6 +71,7 @@ frames/
 *.gputrace/
 *.trace/
 *.npz
+*.npy
 logs/
 *.log
 
@@ -145,11 +146,15 @@ docs/dev/
 fio_*.json
 *_probe.bin
 
-# Small scratch files (< 50 MB: run scripts, prompt ids, logs). Larger
-# temporary files and all model files go on the external SSD.
+# Small scratch files (< 50 MB: run scripts, prompt ids, logs). Models
+# and large temporary files live outside the repo (~/models).
 tmp/
 
 # Prompt cache on disk (streammoe-serve --cache-dir): saved sequence
 # states, hundreds of MiB each, and their in-progress .tmp writes
 *.smpc
 *.smpc.tmp
+
+# Nemotron-H logit checks (tools/model_layer/nemotron_h: nhdump's
+# engine rows, compare_layerwise.py --out reference rows)
+engine.bin
