@@ -37,22 +37,24 @@ conda activate streammoe
 pip install numpy jsonschema mlx-lm
 ```
 
-In every new terminal:
+In every new terminal, activate it and check it. The second command
+must print `ok`, and the third a path inside the conda env:
 
 ```bash
 conda activate streammoe
-python3 -I -c "import numpy, jsonschema, mlx_lm; print('ok')"   # must print ok
-which python3 mlx_lm.generate                                   # both inside the conda env
+python3 -I -c "import numpy, jsonschema, mlx_lm; print('ok')"
+which python3
 ```
 
-Then:
+Then get the code, write the commit `git log` prints in `notes.txt`,
+and take the idle canary (once per Mac):
 
 ```bash
 cd ~/streamoe
 git fetch && git checkout option-c && git pull
-git log -1 --format='%h %s'                       # write it in notes.txt
+git log -1 --format='%h %s'
 D=m4max-studio-36; R=~/streammoe-results/$D-p1; mkdir -p $R
-python3 -I tools/device_bench.py canary --out $R  # idle canary, once per Mac
+python3 -I tools/device_bench.py canary --out $R
 ```
 
 ### 1.1 GPU clock at 20 GiB, ours and MLX
@@ -66,8 +68,16 @@ is open. If MLX runs near the top clock here and ours far below, the
 likely cause is our many small command buffers with a CPU wait per
 layer.
 
+Both engines answer the same two long list prompts (count to 3000;
+the multiplication tables to 30 x 30) with 1500 tokens each, greedy,
+the end-of-answer tokens held off with a -100 logit bias so every
+answer runs the full 1500. That is about 20 s of decode per answer or
+more, so many powermetrics samples (one a second). The decode window
+is timed inside each process, first token to last, less a second at
+each end. `power` fails if an arm has fewer than 30 samples.
+
 In a second terminal, start powermetrics and leave it running until
-the last MLX run is done:
+the MLX runs are done:
 
 ```bash
 sudo powermetrics --samplers cpu_power,gpu_power -i 1000 -o ~/powermetrics-clock.txt
@@ -77,34 +87,27 @@ Then, in the first terminal:
 
 ```bash
 caffeinate -i python3 -I tools/device_bench.py sweep --out $R/clock --caps 20 --precisions 4 --reps 3 \
-  --anchor '' 2>&1 | tee $R/clock.txt
-M=~/models/qwen3-6-35b-a3b/mlx-4bit
-for i in 1 2 3; do
-  for p in "Explain photosynthesis to a ten-year-old in one paragraph." \
-           "Write a JavaScript function that checks whether a string is a palindrome." \
-           "Give me a short packing list for a weekend hiking trip."; do
-    mlx_lm.generate --model $M --prompt "$p" --max-tokens 120 --temp 0 \
-      --chat-template-config '{"enable_thinking": false}' 2>&1
-    echo "END $(date +%s)"
-  done
-done | tee $R/clock-mlx.txt
+  --long-decode 1500 --anchor '' 2>&1 | tee $R/clock.txt
+caffeinate -i python3 -I tools/device_bench.py mlx-decode --out $R/clock \
+  --mlx-model ~/models/qwen3-6-35b-a3b/mlx-4bit --reps 3 --long-decode 1500 2>&1 | tee $R/clock-mlx.txt
 pip show mlx-lm | head -2 >> $R/notes.txt
 ```
 
-Stop powermetrics (Ctrl-C in the second terminal), then:
+No line may say `SHORT ANSWER`. Stop powermetrics (Ctrl-C in the
+second terminal), then:
 
 ```bash
 cp ~/powermetrics-clock.txt $R/
 python3 -I tools/device_bench.py power --out $R/clock --powermetrics $R/powermetrics-clock.txt \
-  --mlx $R/clock-mlx.txt | tee $R/clock-power.txt
+  --mlx $R/clock/mlx-decode.jsonl 2>&1 | tee $R/clock-power.txt
 ```
 
 The `cp` puts the raw powermetrics file in `$R`, so it goes in the
 archive; send it even if `power` fails. `clock-power.txt` has, for our
-decode and MLX's (decode windows only): clocks and power, the share of
-decode time at each GPU clock, the requested GPU states, and our runs
-per round and per prompt. Now do 1.4 once and send `$D-p1.tgz`, then
-go on with 1.2.
+decode and MLX's: clocks and power, the share of decode time at each
+GPU clock, the requested GPU states, and our runs per round and per
+prompt. About 15 minutes. Now do 1.4 once and send `$D-p1.tgz`, then go
+on with 1.2.
 
 ### 1.2 Option C memory checks
 
@@ -117,18 +120,21 @@ repeated, so the suite at 4 GiB, 4-bit runs 5 times, with the
 footprint logged every 50 ms (`footprint.csv` in each folder: time,
 MiB, the check group running) to show where any growth happens.
 
+The full suite 5 times at 4 GiB 4-bit, then the other precision and cap
+pairs (`bits:cap`) once each, then parallel requests (`-np 2`) at each:
+
 ```bash
-FULL="--checks short,json,tools,multi,long,cancel --long 8000,32000 --footprint-log-ms 50"
+FULL=(--checks short,json,tools,multi,long,cancel --long 8000,32000 --footprint-log-ms 50)
 for i in 1 2 3 4 5; do
-  caffeinate -i python3 -I tools/model_check/qwen3_6.py --cap 4 --serve-args "--precision 4" $FULL \
+  caffeinate -i python3 -I tools/model_check/qwen3_6.py --cap 4 --serve-args "--precision 4" "${FULL[@]}" \
     --out $R/check-4-bit-4-run$i 2>&1 | tee $R/check-4-bit-4-run$i.txt
 done
-for cfg in 4:3 3:4 3:3; do                      # bits:cap, once each
+for cfg in 4:3 3:4 3:3; do
   bits=${cfg%%:*}; cap=${cfg#*:}
-  caffeinate -i python3 -I tools/model_check/qwen3_6.py --cap $cap --serve-args "--precision $bits" $FULL \
+  caffeinate -i python3 -I tools/model_check/qwen3_6.py --cap $cap --serve-args "--precision $bits" "${FULL[@]}" \
     --out $R/check-$bits-bit-$cap 2>&1 | tee $R/check-$bits-bit-$cap.txt
 done
-for cfg in 4:4 4:3 3:4 3:3; do                  # parallel requests, -np 2
+for cfg in 4:4 4:3 3:4 3:3; do
   bits=${cfg%%:*}; cap=${cfg#*:}
   caffeinate -i python3 -I tools/model_check/qwen3_6.py --cap $cap --serve-args "--precision $bits -np 2" \
     --checks parallel --footprint-log-ms 50 --out $R/check-$bits-bit-$cap-np2 2>&1 | tee $R/check-$bits-bit-$cap-np2.txt
@@ -169,7 +175,7 @@ rep.
 ### 1.4 Send
 
 ```bash
-cd ~/streammoe-results && tar czf $D-p1.tgz $D-p1
+(cd ~/streammoe-results && tar czf $D-p1.tgz $D-p1)
 ```
 
 Send it after 1.1, and again when everything is done.
@@ -216,19 +222,22 @@ other programs running can't go in the tables:
 - Turn off Low Power Mode, and keep the Mac on power.
 - Write anything that ran anyway in `$R/notes.txt`.
 
-Check that nothing large is left:
+Check that nothing large is left (the largest processes, RSS in KiB):
 
 ```bash
-ps -Ao rss,comm -r | head -8            # the largest processes, RSS in KiB
+ps -Ao rss,comm -r | head -8
 ```
 
 ## B. Update the code
 
+`TAG` is the tag we send, the same commit on every Mac; `D` comes from
+the table above:
+
 ```bash
 conda activate streammoe && cd ~/streamoe
-git fetch --tags && git checkout TAG     # the tag we send; the same commit on every Mac
+git fetch --tags && git checkout TAG
 git log -1 --format='%h %s'
-D=m4max-studio-36; R=~/streammoe-results/$D-r2; mkdir -p $R   # D from the table above
+D=m4max-studio-36; R=~/streammoe-results/$D-r2; mkdir -p $R
 ```
 
 The sweep builds `streammoe-serve` itself. Leave the round 1 folders
@@ -367,8 +376,8 @@ On the 32 GB mini, check free memory first, as the runbook says.
 ## I. Send
 
 ```bash
-rm -f $R/streammoe-serve-* $R/*/streammoe-serve-*
-cd ~/streammoe-results && tar czf $D-r2.tgz $D-r2
+find $R -name 'streammoe-serve-*' -type f -delete
+(cd ~/streammoe-results && tar czf $D-r2.tgz $D-r2)
 ```
 
 Send `$D-r2.tgz`, with `notes.txt` saying what (if anything) ran
