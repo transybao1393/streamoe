@@ -178,8 +178,8 @@ history of `.claude/memory/`, which is no longer tracked.
 
 ### Speed
 
-- **The server lost 16 ms per token to a vocabulary copy** (2026-12-26
-  → fixed 2026-12-28): `Tok::decode` called tokenizers'
+- **The server lost 16 ms per token to a vocabulary copy** (07cfee9,
+  2026-12-25 → fixed 2026-12-28): `Tok::decode` called tokenizers'
   `get_vocab_size(true)` per generated token, and that builds the full
   ~248K-entry vocabulary map (14.4 ms on an M3 Pro). Seen as a constant
   16–27 ms per token between the server's decode time and the engine's
