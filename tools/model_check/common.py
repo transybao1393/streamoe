@@ -56,7 +56,7 @@ REPO = Path(__file__).resolve().parents[2]
 LOCKS = REPO / "tmp" / "locks"
 GIB = 1 << 30
 
-ALL_CHECKS = ["short", "json", "tools", "long", "multi"]
+ALL_CHECKS = ["short", "json", "tools", "long", "multi", "cancel", "parallel"]
 
 
 # --- host ---------------------------------------------------------------
@@ -283,6 +283,64 @@ SHORT = [
     ("code", 250, "Write a Python function is_prime(n) that returns True if n is a prime number. Code only, with a short docstring."),
     ("summary", 120, None),  # SUMMARY_TEXT
 ]
+
+
+def check_cancel(c, fam):
+    """A streamed request dropped after a few tokens, then a normal one:
+    the server must free the slot and answer the next request as before."""
+    q = [{"role": "user", "content": SHORT[0][2]}]
+    status, before, _ = c.chat("cancel-before", q, SHORT[0][1])
+    body = {"messages": [{"role": "user", "content": "Write a long story about a lighthouse keeper."}],
+            "max_tokens": 400, "temperature": 0, "stream": True}
+    req = urllib.request.Request(c.base + "/v1/chat/completions", json.dumps(body).encode(),
+                                 {"Content-Type": "application/json"})
+    got = 0
+    with urllib.request.urlopen(req, timeout=600) as r:
+        for line in r:
+            if line.startswith(b"data: ") and b'"content"' in line:
+                got += 1
+                if got >= 12:
+                    break  # closing the connection cancels the request
+    time.sleep(2)
+    status2, after, secs = c.chat("cancel-after", q, SHORT[0][1])
+    same = text_of(before) == text_of(after)
+    ok = status == 200 and status2 == 200 and got >= 12 and same
+    c.record("cancel", "drop-then-ask", ok,
+             f"dropped after {got} chunks; next answer {'unchanged' if same else 'CHANGED'}: {short_one_line(text_of(after))}",
+             after, secs)
+
+
+def check_parallel(c, fam):
+    """Two requests at once (needs `--serve-args '-np 2'`): both answer, and
+    greedy answers match the same prompts asked one at a time."""
+    prompts = [("p1", "Name three primary colors, one per line."),
+               ("p2", "Write one sentence about the moon.")]
+    solo = {n: text_of(c.chat(f"parallel-solo-{n}", [{"role": "user", "content": t}], 60)[1]) for n, t in prompts}
+    out = {}
+
+    def ask(n, t):
+        st, r, secs = c.chat(f"parallel-{n}", [{"role": "user", "content": t}], 60)
+        out[n] = (st, text_of(r), secs)
+
+    th = [threading.Thread(target=ask, args=nt) for nt in prompts]
+    for t in th:
+        t.start()
+    for t in th:
+        t.join()
+    ok = all(out[n][0] == 200 and out[n][1].strip() for n, _ in prompts)
+    same = all(out[n][1] == solo[n] for n, _ in prompts)
+    c.record("parallel", "two-at-once", ok and same,
+             f"both answered: {ok}; same as one at a time: {same}", None, max(v[2] for v in out.values()))
+
+
+def open_memory(log_text):
+    """From a capped server's log: unplanned GiB at open (footprint
+    before the hot tier less what the plan itemizes) and the footprint
+    when open returned."""
+    un = re.search(r"unplanned ([+-][\d.]+) GiB", log_text)
+    fp = re.search(r"\[budget\] open footprint ([\d.]+) GiB of cap [\d.]+ GiB(?: \((\d+) MiB\))?", log_text)
+    at_open = (int(fp.group(2)) / 1024 if fp.group(2) else float(fp.group(1))) if fp else None
+    return (float(un.group(1)) if un else None), at_open
 
 
 def check_short(c, fam):
@@ -572,6 +630,8 @@ def main(fam):
     ap.add_argument("--port", type=int, default=8097)
     ap.add_argument("--out", help="results folder [tmp/model_check/<family>-<time>]")
     ap.add_argument("--compare", help="an earlier run's folder: report which greedy answers changed")
+    ap.add_argument("--growth-limit-mib", type=float, default=192,
+                    help="fail if the footprint grows more than this from open to peak [%(default)s]")
     a = ap.parse_args()
 
     if variants:
@@ -625,14 +685,23 @@ def main(fam):
     over = footprint is not None and footprint > a.cap
     if over:
         failed.append("memory/peak-footprint")
+    unplanned, at_open = open_memory((out / "serve.log").read_text(errors="replace"))
+    growth = (footprint - at_open) * 1024 if footprint and at_open else None
+    if growth is not None and growth > a.growth_limit_mib:
+        failed.append("memory/growth")
     summary = {"family": fam["name"], "feature": fam["feature"], "model": str(model), "cap_gib": a.cap, "ctx": ctx,
                "checks": checks, "rows": c.rows, "failed": failed,
-               "peak_footprint_gib": round(footprint, 2) if footprint else None, "peak_rss_gib": round(srv.peak, 2),
-               "guard": srv.killed, "jsonschema": jsonschema is not None}
+               "peak_footprint_gib": round(footprint, 3) if footprint else None, "peak_rss_gib": round(srv.peak, 2),
+               "guard": srv.killed, "jsonschema": jsonschema is not None,
+               "unplanned_at_open_gib": unplanned, "footprint_at_open_gib": at_open,
+               "growth_open_to_peak_mib": round(growth) if growth is not None else None}
     if a.compare:
         summary["compare"] = compare(out, a.compare)
     (out / "summary.json").write_text(json.dumps(summary, indent=1))
     fp = f"{footprint:.2f} GiB" if footprint else "unknown"
+    if growth is not None:
+        print(f"[check] memory: unplanned at open {unplanned:+.2f} GiB, footprint at open {at_open:.2f} GiB, "
+              f"peak {footprint:.2f} GiB, growth {growth:.0f} MiB (limit {a.growth_limit_mib:.0f})", flush=True)
     print(f"[check] {passed} of {len(c.rows)} passed, peak footprint {fp} of cap {a.cap}"
           f"{' (OVER THE CAP)' if over else ''} (process RSS with mapped files {srv.peak:.2f} GiB)"
           f"{f', guard: {srv.killed}' if srv.killed else ''}; {out}", flush=True)
