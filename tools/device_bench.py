@@ -11,7 +11,9 @@ over a range of memory caps. Directions: docs/device-bench.md.
 `info` writes device.json (chip, RAM, GPU cores, macOS, SSD, power,
 commit). `ssd` reads the model's expert files with F_NOCACHE, the way
 the engine does: sequential 8 MiB blocks and random single experts, each
-with 1 and 6 readers at once (the default prefetch). `sweep` starts a
+with 1 and 6 readers at once (the default prefetch). Every pass reads
+its own data and starts from an emptied page cache (msync
+MS_INVALIDATE, no sudo); the cached fraction is recorded per pass. `sweep` starts a
 fresh `streammoe-serve` per (precision, cap, rep), sends the three
 standard prompts greedy (docs/benchmarks.md), and records per prompt
 the decode tok/s, time to first token, hot-tier hits, disk MiB per
@@ -26,6 +28,7 @@ for the build, the locks and the memory guard.
 
 import argparse
 import concurrent.futures
+import ctypes
 import fcntl
 import hashlib
 import json
@@ -110,6 +113,38 @@ def open_nocache(path):
     return fd
 
 
+LIBC = ctypes.CDLL(None, use_errno=True)
+LIBC.mmap.restype = ctypes.c_void_p
+LIBC.mmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_longlong]
+LIBC.munmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+LIBC.msync.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+LIBC.mincore.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_char_p]
+PROT_READ, MAP_SHARED, MS_INVALIDATE = 1, 1, 2
+
+
+def page_cache(files, drop):
+    """The fraction of `files` in the page cache (mincore); with `drop`,
+    first evict their clean pages (msync MS_INVALIDATE, no sudo).
+    F_NOCACHE reads still hit pages that are already cached."""
+    page, held, total = os.sysconf("SC_PAGE_SIZE"), 0, 0
+    for f in files:
+        size = f.stat().st_size
+        fd = os.open(f, os.O_RDONLY)
+        addr = LIBC.mmap(None, size, PROT_READ, MAP_SHARED, fd, 0)
+        os.close(fd)
+        if addr in (None, ctypes.c_void_p(-1).value):
+            raise OSError(ctypes.get_errno(), f"mmap {f}")
+        if drop:
+            LIBC.msync(addr, size, MS_INVALIDATE)
+        n = (size + page - 1) // page
+        vec = ctypes.create_string_buffer(n)
+        LIBC.mincore(addr, size, vec)
+        held += sum(b & 1 for b in vec.raw)
+        total += n
+        LIBC.munmap(addr, size)
+    return held / total
+
+
 def ssd(a):
     root = Path(os.path.expanduser(a.model or MODELS["a3b"])) / "root" / "packed_experts"
     files = sorted(root.glob("layer_*.bin"))
@@ -117,31 +152,37 @@ def ssd(a):
         sys.exit(f"no layer files in {root}")
     size = files[0].stat().st_size
     expert = size // a.experts
-    res = {"files": len(files), "layer_bytes": size, "expert_bytes": expert}
-
-    # Sequential: 8 MiB blocks, 2 GiB with 1 reader, then another 2 GiB
-    # (other files) with 6.
+    res = {"files": len(files), "layer_bytes": size, "expert_bytes": expert,
+           "cached_before": round(page_cache(files, drop=False), 3)}
     fds = [open_nocache(f) for f in files]
+
+    def timed(name, readers, n, jobs):
+        """One pass from an emptied page cache; `jobs` are (fd, offset)."""
+        res[f"{name}_cached_at_start"] = round(page_cache(files, drop=True), 3)
+        t0 = time.time()
+        with concurrent.futures.ThreadPoolExecutor(readers) as ex:
+            got = sum(ex.map(lambda j: len(os.pread(j[0], n, j[1])), jobs))
+        dt = time.time() - t0
+        res[f"{name}_gb_s"] = round(got / dt / 1e9, 2)
+        return dt
+
+    # Sequential: 8 MiB blocks, 2 GiB with 1 reader, another 2 GiB with 6.
     blocks = [(fd, off) for fd in fds for off in range(0, size, 8 * MIB)]
     half = 2 * GIB // (8 * MIB)
-    for readers, part in ((1, blocks[:half]), (6, blocks[half:2 * half])):
-        t0 = time.time()
-        with concurrent.futures.ThreadPoolExecutor(readers) as ex:
-            got = sum(ex.map(lambda j: len(os.pread(j[0], 8 * MIB, j[1])), part))
-        res[f"seq_{readers}_gb_s"] = round(got / (time.time() - t0) / 1e9, 2)
+    timed("seq_1", 1, 8 * MIB, blocks[:half])
+    timed("seq_6", 6, 8 * MIB, blocks[half:2 * half])
 
-    # Random single experts, 1 and 6 readers (prefetch 6), 2000 reads each.
-    rnd = random.Random(1)
-    jobs = [(rnd.choice(fds), rnd.randrange(a.experts) * expert) for _ in range(2000)]
-    for readers in (1, 6):
-        t0 = time.time()
-        with concurrent.futures.ThreadPoolExecutor(readers) as ex:
-            got = sum(ex.map(lambda j: len(os.pread(j[0], expert, j[1])), jobs))
-        dt = time.time() - t0
-        res[f"rand_{readers}_gb_s"] = round(got / dt / 1e9, 2)
+    # Random single experts, 1 and 6 readers (prefetch 6): 2000 distinct
+    # experts per pass, none shared between the passes.
+    slots = [(fd, e * expert) for fd in fds for e in range(a.experts)]
+    random.Random(1).shuffle(slots)
+    for i, readers in enumerate((1, 6)):
+        jobs = slots[i * 2000:(i + 1) * 2000]
+        dt = timed(f"rand_{readers}", readers, expert, jobs)
         res[f"rand_{readers}_ms_per_expert"] = round(dt / len(jobs) * 1e3 * readers, 3)
     for fd in fds:
         os.close(fd)
+    res["cached_after"] = round(page_cache(files, drop=True), 3)
     (a.out / "ssd.json").write_text(json.dumps(res, indent=1))
     print(json.dumps(res, indent=1))
 

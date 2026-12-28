@@ -8,7 +8,7 @@ prompts and settings, so the rows can share one table.
 | Device | Name to use (`D`) |
 | --- | --- |
 | Mac Studio, M4 Max, 36 GB | `m4max-studio-36` |
-| MacBook Pro, M4 Pro, 48 GB | `m4pro-mbp-48` |
+| Mac mini, M4 Pro, 48 GB | `m4pro-mbp-48` (first listed as a MacBook Pro; the name is kept so the result folders match) |
 | Mac mini, 32 GB | `mini-32` |
 
 `tools/device_bench.py info` records each Mac's exact chip, core
@@ -35,8 +35,7 @@ more per model.
 
 ## 0. Before every session
 
-- **Power:** plug in the MacBook Pro. Turn off Low Power Mode in
-  System Settings → Battery (Energy Saver on the desktops).
+- **Power:** turn off Low Power Mode (System Settings → Energy).
 - **Quit everything else:** browsers, IDEs, Docker, sync clients
   (Dropbox, iCloud Drive uploads), Time Machine (`sudo tmutil disable`
   for the session, `sudo tmutil enable` afterwards). Nothing else may use the
@@ -45,8 +44,9 @@ more per model.
   `sudo mdutil -i off ~/models` (or add the folder to Spotlight's
   Privacy list).
 - **Stay awake:** run each long step under `caffeinate -i`, as shown below.
-- **Thermals:** the Mac mini and Mac Studio need nothing special. Keep the
-  MacBook Pro open, on a hard surface.
+- **Services:** stop servers and background jobs (local LLM servers,
+  databases, crawlers, gateways). Runs taken with them up go in
+  `notes.txt` and can't go in the paper's tables.
 
 ## 1. Install (once per device)
 
@@ -108,10 +108,14 @@ python3 -I tools/device_bench.py info --out $R
 python3 -I tools/device_bench.py ssd  --out $R
 ```
 
-`ssd` reads the expert files the way the engine does (`F_NOCACHE`,
-which bypasses the page cache). It reads 2 GiB sequentially with 1 reader and 2 GiB with 6, then
-2,000 random single experts (1.7 MiB each) with 1 reader and with 6.
-It takes under a minute and writes `ssd.json`.
+`ssd` reads the expert files the way the engine does (`F_NOCACHE`). It
+reads 2 GiB sequentially with 1 reader and another 2 GiB with 6, then
+2,000 random single experts (1.7 MiB each) with 1 reader and 2,000
+different ones with 6. `F_NOCACHE` still returns pages that are
+already cached, so before each pass the script evicts the files from
+the page cache (`msync` `MS_INVALIDATE`, no sudo) and records the
+fraction still cached (`*_cached_at_start`, which should be 0). It
+takes under a minute and writes `ssd.json`.
 
 ## 4. Cap sweep (the main figure)
 
