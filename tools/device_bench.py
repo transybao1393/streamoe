@@ -58,6 +58,15 @@ PROMPTS = [
     ("hiking", "Give me a short packing list for a weekend hiking trip."),
 ]
 MAX_TOKENS = 120
+# Long answers for clock and power captures (`--long-decode N`): N tokens
+# of decode is many powermetrics samples (one a second). Lists, so the
+# model does not stop early.
+LONG_PROMPTS = [
+    ("count", "Count from 1 to 3000, writing each number in digits on its own line. "
+              "Do not skip any number and do not stop early."),
+    ("times", "Write out the multiplication tables from 1 x 1 up to 30 x 30, one equation per line "
+              "in the form '7 x 8 = 56'. Do not skip any line and do not stop early."),
+]
 MODELS = {"a3b": "~/models/qwen3-6-35b-a3b", "nh": "~/models/nemotron-h-30b-a3b",
           "q4": "~/models/qwen4-35b-a3b"}
 
@@ -202,10 +211,23 @@ def metrics(port):
     return out
 
 
-def ask(port, text):
-    """One greedy streamed request: (answer, time to first token, timings)."""
+def stop_ids(model):
+    """The ids of the tokens that end an answer, from the model's
+    tokenizer.json (in it or its mlx-4bit/, as chat-core finds it)."""
+    for f in (Path(model) / "mlx-4bit/tokenizer.json", Path(model) / "tokenizer.json"):
+        if f.exists():
+            added = json.loads(f.read_text())["added_tokens"]
+            return sorted(t["id"] for t in added if t["content"] in ("<|im_end|>", "<|endoftext|>", "</s>"))
+    sys.exit(f"[bench] no tokenizer.json in {model} or its mlx-4bit/")
+
+
+def ask(port, text, max_tokens=MAX_TOKENS, ban=()):
+    """One greedy streamed request: (answer, time to first token, timings).
+    `ban`: token ids given a -100 logit bias, so the answer runs to
+    max_tokens."""
     body = {"messages": [{"role": "user", "content": text}], "temperature": 0,
-            "max_tokens": MAX_TOKENS, "stream": True, "stream_options": {"include_usage": True}}
+            "logit_bias": {str(t): -100 for t in ban},
+            "max_tokens": max_tokens, "stream": True, "stream_options": {"include_usage": True}}
     req = urllib.request.Request(f"http://127.0.0.1:{port}/v1/chat/completions",
                                  json.dumps(body).encode(), {"Content-Type": "application/json"})
     t0, first, content, timings = time.time(), None, "", {}
@@ -560,9 +582,13 @@ def run(a, binary, model, feature, prec, cap, rep, rows, canary=None, base=None,
             else:
                 row["open_s"] = round(time.time() - t0, 1)
                 row["prompts"] = []
-                for name, text in PROMPTS:
+                long_n = getattr(a, "long_decode", 0)
+                for name, text in (LONG_PROMPTS if long_n else PROMPTS):
                     t_send = time.time()
-                    content, first, t = ask(a.port, text)
+                    content, first, t = ask(a.port, text, long_n or MAX_TOKENS, stop_ids(model) if long_n else ())
+                    if long_n and (t.get("predicted_n") or 0) < 0.9 * long_n:
+                        print(f"[bench] SHORT ANSWER: {name} stopped at {t.get('predicted_n')} of {long_n} tokens",
+                              flush=True)
                     row["prompts"].append({
                         "t_send": round(t_send, 2), "t_done": round(time.time(), 2),
                         "name": name, "tok_s": t.get("predicted_per_second"), "tokens": t.get("predicted_n"),
@@ -754,8 +780,9 @@ def powermetrics_samples(path):
 
 
 def decode_window(p):
-    """(start, end) of a prompt's decode: its first token to its end."""
-    return p["t_send"] + (p.get("first_token_s") or 0), p["t_done"]
+    """(start, end) of a prompt's decode: its first token to its end,
+    less a second at each end (powermetrics samples once a second)."""
+    return p["t_send"] + (p.get("first_token_s") or 0) + 1, p["t_done"] - 1
 
 
 def pm_median(samples, windows, k):
@@ -765,19 +792,57 @@ def pm_median(samples, windows, k):
 
 
 def mlx_windows(path):
-    """Decode windows of an MLX log: `mlx_lm.generate` output with an
-    `END <epoch s>` line after each run; decode is the generation's
-    tokens / tok/s before that end."""
-    out, gen = [], None
-    for line in path.read_text(errors="replace").splitlines():
-        m = re.match(r"Generation: (\d+) tokens, ([\d.]+) tokens-per-sec", line)
-        if m:
-            gen = int(m.group(1)) / float(m.group(2))
-        m = re.match(r"END (\d+)", line)
-        if m and gen:
-            out.append((int(m.group(1)) - gen, int(m.group(1))))
-            gen = None
-    return out
+    """Decode windows from `mlx-decode`'s rows (first to last token, timed
+    inside the process), less a second at each end."""
+    rows = [json.loads(l) for l in path.read_text().splitlines() if l.strip()]
+    return [(r["t_first"] + 1, r["t_last"] - 1) for r in rows]
+
+
+def mlx_decode(a):
+    """MLX's decode for `power --mlx`: the long prompts (`--long-decode`,
+    default 1500 tokens) `--reps` times with mlx_lm.stream_generate,
+    greedy, thinking off; the times of the first and last token, taken in
+    this process, as rows in DIR/mlx-decode.jsonl. Needs mlx-lm in this
+    Python."""
+    import mlx.core as mx
+    from mlx_lm import load, stream_generate
+    from mlx_lm.sample_utils import make_sampler
+    n = a.long_decode or 1500
+    model, tok = load(os.path.expanduser(a.mlx_model))
+    # the same -100 bias on the end-of-answer tokens as our long runs
+    ban = sorted(set(stop_ids(os.path.expanduser(a.mlx_model))) | set(tok.eos_token_ids))
+    bias = None
+    rows, short = a.out / "mlx-decode.jsonl", []
+    for rep in range(1, a.reps + 1):
+        for name, text in LONG_PROMPTS:
+            prompt = tok.apply_chat_template([{"role": "user", "content": text}], add_generation_prompt=True,
+                                             enable_thinking=False)
+            t_first = t_last = None
+            last = None
+            def no_end(tokens, logits):
+                nonlocal bias
+                if bias is None:
+                    b = [0.0] * logits.shape[-1]
+                    for t in ban:
+                        b[t] = -100.0
+                    bias = mx.array(b, dtype=logits.dtype)
+                return logits + bias
+            for r in stream_generate(model, tok, prompt, max_tokens=n, sampler=make_sampler(temp=0.0),
+                                     logits_processors=[no_end]):
+                t_last = time.time()
+                t_first = t_first or t_last
+                last = r
+            row = {"rep": rep, "name": name, "t_first": round(t_first, 3), "t_last": round(t_last, 3),
+                   "tokens": last.generation_tokens, "tok_s": round(last.generation_tps, 2),
+                   "peak_gib": round(last.peak_memory, 2), "finish": last.finish_reason}
+            with rows.open("a") as f:
+                f.write(json.dumps(row) + "\n")
+            print(f"[mlx] r{rep} {name}: {row['tokens']} tokens, {row['tok_s']} tok/s, "
+                  f"decode {t_last - t_first:.1f} s", flush=True)
+            if row["tokens"] < 0.9 * n:
+                short.append(f"r{rep} {name} {row['tokens']}")
+    if short:
+        sys.exit(f"[mlx] SHORT ANSWERS (< 90% of {n} tokens): {', '.join(short)}")
 
 
 def power(a):
@@ -821,7 +886,7 @@ def power(a):
         hist.append(("mlx", got))
         med = lambda k: (f"{statistics.median(v[k] for v in got if k in v):.0f}"
                          if any(k in v for v in got) else "–")
-        print(f"| mlx ({len(w)} runs) | {len(got)} | " + " | ".join(med(k) for k in PM_FIELDS) + " | – |")
+        print(f"| mlx ({len(w)} answers) | {len(got)} | " + " | ".join(med(k) for k in PM_FIELDS) + " | – |")
     # mean % of decode time at each GPU clock, idle, and per requested state
     mhz = sorted({f for _, got in hist for v in got for f in v.get("gpu_res", {})})
     req = sorted({k for _, got in hist for v in got for k in v.get("gpu_req", {})}, key=lambda k: int(k[1:]))
@@ -848,6 +913,10 @@ def power(a):
     for pr, rep, name, t0, srv, io, rest, pm in sorted(per_prompt, key=lambda x: (x[0], x[1], x[3])):
         print(f"| {pr} | {rep} | {name} | {time.strftime('%H:%M:%S', time.localtime(t0))} | {srv:.1f} | {io:.1f} | "
               f"{rest:.1f} | " + " | ".join(fmt(v) for v in pm) + " |")
+    few = [f"{name} {len(got)}" for name, got in hist if len(got) < a.min_samples]
+    if few:
+        sys.exit(f"[power] FAILED: fewer than {a.min_samples} powermetrics samples in the decode of: "
+                 f"{', '.join(few)}. Was powermetrics running, with -i 1000, for the whole capture?")
 
 
 def run_tok_s(r):
@@ -926,7 +995,8 @@ def summary(a):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("what", choices=["info", "ssd", "canary", "anchor", "sweep", "summary", "ab", "ab-summary", "power"])
+    ap.add_argument("what", choices=["info", "ssd", "canary", "anchor", "sweep", "summary", "ab", "ab-summary", "power",
+                                     "mlx-decode"])
     ap.add_argument("--out", required=True, type=Path, help="results folder (created)")
     ap.add_argument("--model", help="model folder [~/models/qwen3-6-35b-a3b for a3b]")
     ap.add_argument("--feature", default="a3b", help="build feature: a3b, nh, q4 [a3b]")
@@ -958,14 +1028,19 @@ def main():
                     help="ab: also run every arm under gpu_canary --load; sweep: run every config idle and "
                          "under the load, back to back")
     ap.add_argument("--powermetrics", default="~/powermetrics-spin.txt", help="power: the powermetrics text file")
-    ap.add_argument("--mlx", help="power: an MLX log with END <epoch> lines, as one more arm")
+    ap.add_argument("--mlx", help="power: mlx-decode's mlx-decode.jsonl, as one more arm")
+    ap.add_argument("--mlx-model", help="mlx-decode: the MLX model folder")
+    ap.add_argument("--long-decode", type=int, default=0,
+                    help="sweep / ab / mlx-decode: the long prompts with this many tokens [off; mlx-decode 1500]")
+    ap.add_argument("--min-samples", type=int, default=30,
+                    help="power: fail if an arm has fewer powermetrics samples than this [30]")
     ap.add_argument("--ref", default="off", help="ab-summary: the arm the others are paired with [off]")
     ap.add_argument("--server-limit-ms", type=float, default=2.0,
                     help="fail the sweep if the server adds more than this per token to the engine [2]")
     a = ap.parse_args()
     a.out.mkdir(parents=True, exist_ok=True)
     {"info": info, "ssd": ssd, "canary": canary, "anchor": anchor, "sweep": sweep, "summary": summary,
-     "ab": ab, "ab-summary": ab_summary, "power": power}[a.what](a)
+     "ab": ab, "ab-summary": ab_summary, "power": power, "mlx-decode": mlx_decode}[a.what](a)
 
 
 if __name__ == "__main__":
