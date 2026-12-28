@@ -335,8 +335,8 @@ impl RsCtx<MetalBackend> {
             // path does it (guessed from the pass's last token).
             let prefetch_set = layer_idx % 2;
             if prefetch.mode().is_pread() && !prefetch.in_flight_for(layer_idx) {
-                let max_k = crate::riir::moe::expert_forward::MAX_K;
-                let cross = prefetch.cross_mut().and_then(|c| c.guess(wf, layer_idx, max_k)).map(|g| (g, max_k));
+                let pool_n = io::prefetch::cross_pool(prefetch.max_experts());
+                let cross = prefetch.cross_mut().and_then(|c| c.guess(wf, layer_idx, pool_n)).map(|g| (g, pool_n));
                 if let Some((mut predicted, n)) = cross.or_else(|| prefetch.predict_for(layer_idx).map(|g| (g, prefetch.max_experts().min(k_active)))) {
                     io::prefetch::mask_hot_compact(experts.hot_tier(), layer_idx, &mut predicted, n);
                     let data_prefetch = moe_buffers.data_prefetch_slots_mut_array(buffer_pool, prefetch_set);

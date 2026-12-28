@@ -321,8 +321,9 @@ previous-token guess reads ~5 experts per token and 17% of them are
 used (the "1.6%" in the first report was hits over all demand reads).
 Topping the guess up from the weaker picks (read the first N non-hot
 ones) doesn't help: 26% of those reads were used on Flash-Next and
-decode fell 1.01 → 0.42 tok/s. That top-up is kept for the cross guess
-only.
+decode fell 1.01 → 0.42 tok/s. The cross guess had the same top-up
+from db49d01 to 2026-12-28, and it cost the same way (below, "What
+runs"); neither guess tops up now.
 
 **Replay.** `STREAMMOE_GUESS_TRACE` logs, per decode layer, the
 residual a guess starts from, the picks and the hot-tier residency;
@@ -352,11 +353,26 @@ the engine); 47 tokens are too few for a transition table; boosting
 the previous token's picks inside the cross ranking only lost.
 
 **What runs.** Qwen3-Next (qwen3_5_moe path) already had
-`CrossLayerGuesser` on the CPU; it now ranks 16 candidates and reads
-the strongest `prefetch_experts` that are not in the hot tier (it used
-to drop resident ones from its top `prefetch_experts`, often leaving
-1–2), and its 512 × 2048 8-bit gate matvec is vectorized (1.49 →
-0.34 ms per layer, ~72 → ~16 ms per token). Flash-Next's engine runs
+`CrossLayerGuesser` on the CPU; its 512 × 2048 8-bit gate matvec is
+vectorized (1.49 → 0.34 ms per layer, ~72 → ~16 ms per token). From
+db49d01 (2026-11-07) it ranked 16 candidates and read the strongest
+`prefetch_experts` not in the hot tier, where it used to drop the
+resident ones from its top `prefetch_experts` (often leaving 1–2).
+That was never measured against the old rule, and on Qwen3.6-35B-A3B
+it doubled the bytes read: at 4 GiB with prefetch 6, 221 experts
+prefetched per token, 36% used, decode no faster than prefetch off
+(4-bit 6.59 ± 0.12 tok/s, 411 MiB per token; off 6.60). Back to the
+old rule (`io::prefetch::cross_pool`, 2026-12-28): 75 prefetched, 72%
+used, 7.79 ± 0.04 tok/s, 207 MiB; packed 3-bit 7.57 → 8.53 tok/s,
+303 → 143 MiB (M3 Pro, 5 runs each in random order, hits and answers
+unchanged). db49d01 against its parent, same Mac (`verify_bench`,
+4-bit, 4 GiB, 5 alternating rounds): 7.63 ± 0.41 vs 9.01 ± 0.22 tok/s,
+426 vs 232 MiB per token. Qwen4-35B-A3B (Flash-Next path, 6 GiB,
+prefetch 4): the same speed either way (5.85 ± 0.03 vs 5.92 ± 0.33),
+140 vs 303 MiB per token. The weaker candidates cost more than they save because
+the disk, not the guess, sets the pace: each wasted read takes
+bandwidth from a demand read. The Qwen3-Next and Flash-Next numbers
+below were measured with the 16-candidate rule. Flash-Next's engine runs
 layer L+1's router on layer L's MoE input on the GPU, in the router's
 command buffer (one more matvec, 4 KiB more readback), and issues the
 reads as soon as layer L's own reads land, so they also run under layer

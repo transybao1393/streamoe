@@ -289,8 +289,9 @@ python3 -I tools/sim_tokps.py validate      # the known runs below
 
 **What it models.** Per token and layer: the hot tier as
 `hot_tier.rs` runs it (decayed counters, sampled-LFU admission, every
-disk read offered); the cross guess (its top 16 minus hot experts,
-first N read; `--guess-pool` for older builds), issued at the top of
+disk read offered); the cross guess (its top N minus hot experts, N
+the prefetch width; `--guess-pool 16` for the builds from db49d01 to
+2026-12-28), issued at the top of
 the layer on the qwen3_5_moe path and as soon as the previous layer's
 reads land on Flash-Next; demand misses after the router, on the
 critical path; warm-tier experts on the internal SSD and the rest on

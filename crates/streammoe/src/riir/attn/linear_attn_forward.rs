@@ -1718,24 +1718,24 @@ pub(in crate::riir) fn layer_prefetch(
     if !prefetch.mode().is_pread() || prefetch.in_flight_for(layer_idx) {
         return;
     }
-    // The cross guess ranks MAX_K candidates, so that after the hot
-    // tier's experts are dropped there are still enough to read.
+    // The cross guess ranks its strongest `prefetch_experts` candidates
+    // (`cross_pool`); the resident ones are dropped below.
+    let pool_n = crate::riir::io::prefetch::cross_pool(prefetch.max_experts());
     let cross = prefetch
         .cross_mut()
-        .and_then(|c| c.guess(wf, layer_idx, crate::riir::moe::expert_forward::MAX_K));
+        .and_then(|c| c.guess(wf, layer_idx, pool_n));
     let (mut predicted, n) = match cross {
-        Some(g) => (g, crate::riir::moe::expert_forward::MAX_K),
+        Some(g) => (g, pool_n),
         None => match prefetch.predict_for(layer_idx) {
             Some(g) => (g, prefetch.max_experts().min(k_active)),
             None => return,
         },
     };
     // Experts already in the hot tier bind from RAM; don't spend SSD
-    // bandwidth prefetching them. The cross guess reads its strongest
-    // `max_experts` non-resident candidates; the previous-token guess
-    // only its first `max_experts` minus the resident ones (topping it
-    // up from the weaker picks costs more in wasted reads than it hits:
-    // docs/design-notes.md, "Cross-layer guess").
+    // bandwidth prefetching them. Either guess reads its first
+    // `max_experts` minus the resident ones: topping them up from the
+    // weaker picks costs more in wasted reads than it hits
+    // (`cross_pool`; docs/design-notes.md, "Cross-layer guess").
     crate::riir::io::prefetch::mask_hot_compact(expert_files.hot_tier(), layer_idx, &mut predicted, n);
     let data_prefetch = moe.data_prefetch_slots_mut_array(buffer_pool, layer_idx % 2);
     prefetch.dispatch(layer_idx, predicted, k_active, data_prefetch, pool, expert_files);

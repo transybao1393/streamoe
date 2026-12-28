@@ -178,6 +178,22 @@ history of `.claude/memory/`, which is no longer tracked.
 
 ### Speed
 
+- **Cross-layer prefetch read twice the expert bytes it needed**
+  (db49d01, 2026-11-07 → fixed 2026-12-28): the cross guess ranked 16
+  candidates and read the strongest `prefetch_experts` not in the hot
+  tier, so a better hot tier meant weaker guesses read. Qwen3.6 at
+  4 GiB, prefetch 6: 221 experts prefetched per token, 36% used, decode
+  no faster than prefetch off (4-bit 6.59 tok/s, 411 MiB per token).
+  Back to the top `prefetch_experts` minus the resident ones
+  (`io::prefetch::cross_pool`): 7.79 tok/s, 207 MiB, 72% used. Seen
+  in the three-Mac benchmark as disk per token doubled since the
+  2026-10-28 build with the same hit rate; the change had only been
+  measured as guess types against each other, never against the old
+  rule. Lesson: a prefetch change needs its bytes per token and the
+  share of prefetched experts used next to tok/s, against the rule it
+  replaces. `STREAMMOE_CROSS_POOL=<n>` sets the candidate count for
+  A/B runs.
+
 - **Chat page, Nemotron-H: the first turn's typing was always thrown
   away** (2026-12-26): with no system prompt, prefill while typing
   (`tools/chat/src/draft.rs`) built the turn's head without the empty

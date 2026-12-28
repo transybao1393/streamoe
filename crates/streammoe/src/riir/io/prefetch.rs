@@ -627,13 +627,28 @@ impl PrefetchState {
     }
 }
 
+/// How many cross-layer candidates are ranked before the hot tier's
+/// experts are dropped: the strongest `max_experts`, so a prefetch
+/// reads the top `max_experts` guesses minus the resident ones.
+/// Ranking more and topping the reads up from weaker candidates (MAX_K,
+/// db49d01) read two thirds wasted experts on a3b: 4 GiB, prefetch 6,
+/// 4-bit 7.79 vs 6.59 tok/s, 207 vs 411 MiB per token, 72% vs 36% of
+/// the prefetched experts used (M3 Pro, 5 runs each, docs/benchmarks.md).
+/// `STREAMMOE_CROSS_POOL=<n>` (read once, 1..=MAX_K) overrides it, as
+/// an A/B knob.
+pub fn cross_pool(max_experts: usize) -> usize {
+    static N: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    let over = *N.get_or_init(|| {
+        std::env::var("STREAMMOE_CROSS_POOL").ok().and_then(|v| v.parse::<usize>().ok())
+    });
+    over.unwrap_or(max_experts).clamp(1, MAX_K)
+}
+
 /// Of the first `n` guesses in `predicted` (strongest first), keep the
 /// ones not resident in `hot`, in order, at the front; set the rest
 /// to `-1`. [`PrefetchState::dispatch`] then reads the first
-/// `max_experts` of them — the strongest guesses that would otherwise
-/// be demand reads, rather than the strongest guesses minus the ones
-/// already resident (often all of them: the previous token's picks
-/// are mostly admitted to the tier by now).
+/// `max_experts` of them. With `n` = `max_experts` ([`cross_pool`]),
+/// that is the strongest guesses minus the ones already resident.
 pub fn mask_hot_compact(
     hot: Option<&crate::riir::io::hot_tier::HotTier>,
     layer_idx: usize,
@@ -759,5 +774,26 @@ mod tests {
         let mut a = g;
         mask_hot_compact(Some(&hot), 0, &mut a, 6);
         assert_eq!(&a[..5], &[5, 7, 2, 9, -1]);
+    }
+
+    #[test]
+    fn cross_pool_is_the_prefetch_width() {
+        if std::env::var_os("STREAMMOE_CROSS_POOL").is_some() {
+            return; // the override is under test, not the default
+        }
+        assert_eq!(cross_pool(6), 6);
+        assert_eq!(cross_pool(4), 4);
+        // Within 1..=MAX_K.
+        assert_eq!(cross_pool(0), 1);
+        assert_eq!(cross_pool(MAX_K + 8), MAX_K);
+        // With the top 6 as candidates, a resident expert leaves 5
+        // reads, not a weaker 7th candidate in its place.
+        let mut g = [-1i32; MAX_K];
+        g[..8].copy_from_slice(&[0, 1, 2, 3, 4, 5, 6, 7]);
+        let dev = metal::Device::system_default().expect("Metal device");
+        let hot = crate::riir::io::hot_tier::HotTier::new(&dev, 4, 64, 1, 16).unwrap();
+        assert!(hot.offer(0, 3, &[0u8; 64]));
+        mask_hot_compact(Some(&hot), 0, &mut g, cross_pool(6));
+        assert_eq!(&g[..6], &[0, 1, 2, 4, 5, -1]);
     }
 }

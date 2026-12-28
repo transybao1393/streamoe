@@ -360,9 +360,10 @@ def simulate(p, routing, tokens, warmup, seed=0):
         # between are second order).
         pf_sets = [()] * L
         if rho is not None and decode:
-            # The engine ranks the guess's top MAX_K (16), drops the hot
-            # ones and reads the first N left (mask_hot_compact); builds
-            # before 2026-11-07 dropped them from the top N only (pool N).
+            # The engine ranks the guess's top N (the prefetch width), drops
+            # the hot ones and reads what is left (cross_pool); builds from
+            # 2026-11-07 (db49d01) to the fix ranked MAX_K (16) and read
+            # the first N left (pool 16).
             s = guess_scores(p.logw, key, rng.gumbel(size=(L, E)), picks, rho, keyed)
             cand = np.argsort(-s, axis=1)[:, : max(p.pool, p.prefetch)]
             for l in range(p.first_pf_layer, L):
@@ -453,7 +454,7 @@ def build_params(a, calib=None):
         p.hot = a.hot or 0
     p.prefetch = a.prefetch
     p.guess_acc = a.guess_acc if a.guess_acc is not None else c.get("guess_acc", pr.get("guess_acc", 0.85))
-    p.pool = a.guess_pool
+    p.pool = a.guess_pool if a.guess_pool is not None else a.prefetch
     p.first_pf_layer = 1
     p.pf_early = pr.get("pf_early", False)
     p.hits_excl_prefetch = pr.get("hits_excl_prefetch", False)
@@ -653,7 +654,7 @@ def calibrate(a):
                                for _, ev, _ in grp], weights=tw)
             p.hot, p.prefetch = cap[0], cap[1]
             cross = cap[2] == "CrossLayer"
-            p.pool = MAX_K if cross else p.prefetch
+            p.pool = a.guess_pool if a.guess_pool is not None else p.prefetch
             p.guess_acc = p.guess_acc if cross else 0.17
             fit_acc = cross and p.prefetch > 0 and a.guess_acc is None
             for _ in range(2 if fit_acc else 1):
@@ -808,9 +809,9 @@ def add_common(ap):
     ap.add_argument("--guess-acc", type=float,
                     help="share of the guess's top-k the router picks (Qwen3-Next cross guess: 0.85; "
                          "default: the calibration's or the preset's)")
-    ap.add_argument("--guess-pool", type=int, default=MAX_K,
-                    help="guess candidates ranked before hot ones are dropped (engine: 16; "
-                         "builds before 2026-11-07: the prefetch width)")
+    ap.add_argument("--guess-pool", type=int,
+                    help="guess candidates ranked before hot ones are dropped (default and engine: the "
+                         "prefetch width; builds from db49d01, 2026-11-07, to the fix: 16)")
     ap.add_argument("--skew", type=float, help="Zipf skew of the synthetic routing")
     ap.add_argument("--stick", type=float, default=0.0, help="nats added to the previous token's picks")
     ap.add_argument("--trace", nargs="+", help="STREAMMOE_ROUTING_TRACE files instead of Zipf routing")

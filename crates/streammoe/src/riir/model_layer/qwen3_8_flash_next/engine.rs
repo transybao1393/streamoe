@@ -1283,15 +1283,14 @@ impl<B: Q38Exec> Q38Engine<B> {
             _ => None,
         };
         let (mut predicted, n) = match cross {
-            Some(g) => (g, MAX_K),
+            Some(g) => (g, crate::riir::io::prefetch::cross_pool(p)),
             None => match pf.predict_for(layer) {
                 Some(g) => (g, p),
                 None => return,
             },
         };
-        // Cross guess: the strongest p non-resident of MAX_K ranked
-        // candidates. Previous-token guess: its first p minus the
-        // resident ones (topping it up from the weaker picks read
+        // Either guess: its first p minus the resident ones (`cross_pool`;
+        // topping the previous-token guess up from the weaker picks read
         // 26%-useful guesses that queued ahead of the demand reads and
         // cut real-model decode 1.01 -> 0.42 tok/s).
         mask_hot_compact(experts.hot_tier(), layer, &mut predicted, n);
