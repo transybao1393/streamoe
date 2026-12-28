@@ -705,6 +705,7 @@ name = "streammoe-chat"
 version = "0.0.0"
 dependencies = [
  "libc",
+ "metal",
  "serde_json",
  "streammoe",
  "streammoe-chat-core",
