@@ -175,6 +175,36 @@ class Server:
         self.log.flush()
 
 
+class FootprintLog:
+    """The server's `phys_footprint` (/metrics `memory_bytes`) every
+    `ms` ms into DIR/footprint.csv: time, MiB, the check group running,
+    rows done. Finds when in a suite the memory grows."""
+
+    def __init__(self, port, path, ms):
+        self.url, self.ms, self.group, self.rows = f"http://127.0.0.1:{port}/metrics", ms, "", None
+        self.f = open(path, "w")
+        self.f.write("t,footprint_mib,group,rows_done\n")
+        self.stopped = False
+        threading.Thread(target=self._poll, daemon=True).start()
+
+    def _poll(self):
+        while not self.stopped:
+            try:
+                text = urllib.request.urlopen(self.url, timeout=2).read().decode()
+                m = re.search(r"^\S*memory_bytes\s+(\S+)", text, re.M)
+                if m:
+                    done = len(self.rows) if self.rows is not None else 0
+                    self.f.write(f"{time.time():.3f},{float(m.group(1)) / 2**20:.1f},{self.group},{done}\n")
+            except (urllib.error.URLError, OSError, ValueError):
+                pass
+            time.sleep(self.ms / 1000)
+
+    def stop(self):
+        self.stopped = True
+        time.sleep(self.ms / 1000 * 2)
+        self.f.close()
+
+
 def port_free(port):
     with socket.socket() as s:
         return s.connect_ex(("127.0.0.1", port)) != 0
@@ -630,6 +660,8 @@ def main(fam):
     ap.add_argument("--port", type=int, default=8097)
     ap.add_argument("--out", help="results folder [tmp/model_check/<family>-<time>]")
     ap.add_argument("--compare", help="an earlier run's folder: report which greedy answers changed")
+    ap.add_argument("--footprint-log-ms", type=float, default=0,
+                    help="log the server's footprint every this many ms to footprint.csv [off]")
     ap.add_argument("--growth-limit-mib", type=float, default=192,
                     help="fail if the footprint grows more than this from open to peak [%(default)s]")
     a = ap.parse_args()
@@ -664,13 +696,19 @@ def main(fam):
         print(f"[check] {fam['name']}, {model}, cap {a.cap} GiB, ctx {ctx}, checks {checks}, "
               f"free + inactive {free_gib():.2f} GiB, results {out}", flush=True)
         srv = Server(binary, model, a.cap, ctx, a.port, extra, out / "serve.log")
-        footprint = None
+        footprint, flog = None, None
         try:
             if not srv.wait_ready():
                 print((out / "serve.log").read_text()[-2000:])
                 sys.exit("[check] the server did not come up")
+            if a.footprint_log_ms:
+                flog = FootprintLog(a.port, out / "footprint.csv", a.footprint_log_ms)
             c = Client(a.port, out, extra)
+            if flog:
+                flog.rows = c.rows
             for g in checks:
+                if flog:
+                    flog.group = g
                 if g == "long":
                     check_long(c, fam, sizes)
                 else:
@@ -679,6 +717,8 @@ def main(fam):
                     break
             footprint = c.footprint_peak_gib()
         finally:
+            if flog:
+                flog.stop()
             srv.stop()
     passed = sum(r["ok"] for r in c.rows)
     failed = [f"{r['group']}/{r['name']}" for r in c.rows if not r["ok"]]
