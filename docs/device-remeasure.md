@@ -2,83 +2,177 @@
 
 Round 2 has two parts:
 
-- **Part 1, now (Studio only):** checks that decide what
-  goes into the frozen commit: option C's memory checks and the
-  Studio's 4–20 GiB curve. These run on the branch
-  `option-c`.
+- **Part 1, now (Studio only):** checks that decide what goes into the
+  frozen commit: the GPU clock during decode (ours and MLX), option C's
+  memory checks, and the 4–20 GiB curve idle and under a light GPU
+  load. These run on the branch `option-c`.
 - **Part 2, at the tag:** a short Studio pilot, then the full remeasure
   on all Macs (sections A–I below). It waits until we send the tag.
 
 ## Part 1: before the tag
 
+About 5 hours in all, in this order:
+
+| Step | What | Time |
+| --- | --- | --- |
+| 1.0 | Setup and idle canary | 10 min |
+| 1.1 | GPU clock at 20 GiB, ours and MLX (powermetrics) | 15 min |
+| 1.2 | Option C memory checks | 1.5 h |
+| 1.3 | The 4–20 GiB curve, idle and GPU load interleaved | 3 h |
+| 1.4 | Send | 2 min |
+
+1.1 goes first: it is the shortest and decides the most. Send its
+files (1.4) as soon as it is done, then go on with 1.2.
+
 ### 1.0 Setup
 
 Do section A first: services stopped, browsers and IDEs quit, Time
-Machine and Spotlight off, Low Power Mode off, on power. Then:
+Machine and Spotlight off, Low Power Mode off, on power.
+
+The Python environment is conda now, not the venv from round 1. Once:
 
 ```bash
-cd ~/streamoe && source ~/streammoe-venv/bin/activate
+conda create -n streammoe python=3.12 -y
+conda activate streammoe
+pip install numpy jsonschema mlx-lm
+```
+
+In every new terminal:
+
+```bash
+conda activate streammoe
+python3 -I -c "import numpy, jsonschema, mlx_lm; print('ok')"   # must print ok
+which python3 mlx_lm.generate                                   # both inside the conda env
+```
+
+Then:
+
+```bash
+cd ~/streamoe
 git fetch && git checkout option-c && git pull
 git log -1 --format='%h %s'                       # write it in notes.txt
 D=m4max-studio-36; R=~/streammoe-results/$D-p1; mkdir -p $R
 python3 -I tools/device_bench.py canary --out $R  # idle canary, once per Mac
 ```
 
-### 1.1 Studio only: option C memory checks
+### 1.1 GPU clock at 20 GiB, ours and MLX
+
+At 20 GiB every expert is in RAM, so decode does not wait for the disk.
+This compares the GPU clock and the GPU state the power manager asks
+for during decode, in our engine and in MLX. On the M3 Pro our decode
+spends most of its time at the lowest clocks, and a light GPU load
+raised the clock and cut the non-I/O time in every round; the reason
+is open. If MLX runs near the top clock here and ours far below, the
+likely cause is our many small command buffers with a CPU wait per
+layer.
+
+In a second terminal, start powermetrics and leave it running until
+the last MLX run is done:
+
+```bash
+sudo powermetrics --samplers cpu_power,gpu_power -i 1000 -o ~/powermetrics-clock.txt
+```
+
+Then, in the first terminal:
+
+```bash
+caffeinate -i python3 -I tools/device_bench.py sweep --out $R/clock --caps 20 --precisions 4 --reps 3 \
+  --anchor '' 2>&1 | tee $R/clock.txt
+M=~/models/qwen3-6-35b-a3b/mlx-4bit
+for i in 1 2 3; do
+  for p in "Explain photosynthesis to a ten-year-old in one paragraph." \
+           "Write a JavaScript function that checks whether a string is a palindrome." \
+           "Give me a short packing list for a weekend hiking trip."; do
+    mlx_lm.generate --model $M --prompt "$p" --max-tokens 120 --temp 0 \
+      --chat-template-config '{"enable_thinking": false}' 2>&1
+    echo "END $(date +%s)"
+  done
+done | tee $R/clock-mlx.txt
+pip show mlx-lm | head -2 >> $R/notes.txt
+```
+
+Stop powermetrics (Ctrl-C in the second terminal), then:
+
+```bash
+cp ~/powermetrics-clock.txt $R/
+python3 -I tools/device_bench.py power --out $R/clock --powermetrics $R/powermetrics-clock.txt \
+  --mlx $R/clock-mlx.txt | tee $R/clock-power.txt
+```
+
+The `cp` puts the raw powermetrics file in `$R`, so it goes in the
+archive; send it even if `power` fails. `clock-power.txt` has, for our
+decode and MLX's (decode windows only): clocks and power, the share of
+decode time at each GPU clock, the requested GPU states, and our runs
+per round and per prompt. Now do 1.4 once and send `$D-p1.tgz`, then
+go on with 1.2.
+
+### 1.2 Option C memory checks
 
 The Studio had the most unplanned memory at open (+0.19 to +0.23 GiB,
 up to +0.32 at peak). Each check logs the unplanned memory at open, the
 footprint at open, the peak, and the growth from open to peak. It fails
-when the growth is 192 MiB or more (64 MiB of the 256 MiB reserve left).
+when the growth is 192 MiB or more (64 MiB of the 256 MiB reserve
+left). On the M3 Pro one full suite once grew 184 MiB and 75 MiB when
+repeated, so the suite at 4 GiB, 4-bit runs 5 times, with the
+footprint logged every 50 ms (`footprint.csv` in each folder: time,
+MiB, the check group running) to show where any growth happens.
 
 ```bash
-for cap in 3 4; do
-  for bits in 4 3; do
-    caffeinate -i python3 -I tools/model_check/qwen3_6.py --cap $cap --serve-args "--precision $bits" \
-      --checks short,json,tools,multi,long,cancel --long 8000,32000 \
-      --out $R/check-$bits-bit-$cap 2>&1 | tee $R/check-$bits-bit-$cap.txt
-    caffeinate -i python3 -I tools/model_check/qwen3_6.py --cap $cap --serve-args "--precision $bits -np 2" \
-      --checks parallel --out $R/check-$bits-bit-$cap-np2 2>&1 | tee $R/check-$bits-bit-$cap-np2.txt
-  done
+FULL="--checks short,json,tools,multi,long,cancel --long 8000,32000 --footprint-log-ms 50"
+for i in 1 2 3 4 5; do
+  caffeinate -i python3 -I tools/model_check/qwen3_6.py --cap 4 --serve-args "--precision 4" $FULL \
+    --out $R/check-4-bit-4-run$i 2>&1 | tee $R/check-4-bit-4-run$i.txt
+done
+for cfg in 4:3 3:4 3:3; do                      # bits:cap, once each
+  bits=${cfg%%:*}; cap=${cfg#*:}
+  caffeinate -i python3 -I tools/model_check/qwen3_6.py --cap $cap --serve-args "--precision $bits" $FULL \
+    --out $R/check-$bits-bit-$cap 2>&1 | tee $R/check-$bits-bit-$cap.txt
+done
+for cfg in 4:4 4:3 3:4 3:3; do                  # parallel requests, -np 2
+  bits=${cfg%%:*}; cap=${cfg#*:}
+  caffeinate -i python3 -I tools/model_check/qwen3_6.py --cap $cap --serve-args "--precision $bits -np 2" \
+    --checks parallel --footprint-log-ms 50 --out $R/check-$bits-bit-$cap-np2 2>&1 | tee $R/check-$bits-bit-$cap-np2.txt
 done
 grep -h "\[check\]" $R/check-*.txt
 ```
 
-About 2 hours. Every line must be `OK`, and each `[check] memory:` line
-shows the growth. If `-np 2` does not open at a cap (the server says the
-plan does not fit), that is a valid result: write it in `notes.txt`.
+About 1.5 hours: each full suite about 8 minutes (most of it reading
+the 32K prompt twice), each `-np 2` check about 2. Every line must be
+`OK`, and each `[check] memory:` line shows the growth. If `-np 2` does
+not open at a cap (the server says the plan does not fit), that is a
+valid result: write it in `notes.txt`.
 
-### 1.2 Studio only: the 4–20 GiB curve with C
+### 1.3 The 4–20 GiB curve, idle and GPU load interleaved
 
-Two conditions, each in its own folder with its own anchor value:
-idle, and with a light GPU load (a small kernel every 2 ms) running the
-whole time.
+Each config runs twice back to back, idle and with a light GPU load (a
+small kernel every 2 ms), which of the two goes first alternating, so
+both conditions see the same state of the Mac. The anchor runs idle.
 
 ```bash
-caffeinate -i python3 -I tools/device_bench.py anchor --out $R/curve-idle 2>&1 | tee $R/curve-idle.txt
-caffeinate -i python3 -I tools/device_bench.py sweep --out $R/curve-idle --caps 4,5,6,8,12,16,20 \
-  --precisions 4,3 --reps 5 2>&1 | tee -a $R/curve-idle.txt
-
-tools/chat/target/release/gpu_canary --load 36000 &   # light GPU load, up to 10 h
-caffeinate -i python3 -I tools/device_bench.py anchor --out $R/curve-gpuload 2>&1 | tee $R/curve-gpuload.txt
-caffeinate -i python3 -I tools/device_bench.py sweep --out $R/curve-gpuload --caps 4,5,6,8,12,16,20 \
-  --precisions 4,3 --reps 5 2>&1 | tee -a $R/curve-gpuload.txt
-kill %1
+caffeinate -i python3 -I tools/device_bench.py anchor --out $R/curve 2>&1 | tee $R/curve.txt
+caffeinate -i python3 -I tools/device_bench.py sweep --out $R/curve --caps 4,6,8,12,16,20 \
+  --precisions 4 --reps 5 --gpu-load 2>&1 | tee -a $R/curve.txt
+python3 -I tools/device_bench.py summary --out $R/curve | tee $R/curve-summary.txt
 ```
 
-`anchor` makes 5 runs of 4-bit at 4 GiB and saves their median non-I/O
-time. If they spread more than 10% it stops and saves nothing: find what
-else is running before going on. During the sweep the anchor runs again
-every 10 runs. If one is more than 10% off, the runs since the last good
-anchor are repeated (twice at most). If it is still off, the sweep stops
-with a message. Its data stays, marked unstable. Fix the cause and run
-the same command again. Each condition takes about 3 hours.
+`anchor` makes 5 runs of 4-bit at 4 GiB (about 10 minutes) and saves
+their median non-I/O time. If they spread more than 10% it stops and
+saves nothing: find what else is running before going on. During the
+sweep the anchor runs again every 10 configs. If one is more than 10%
+off, the runs since the last good anchor are repeated (twice at most).
+If it is still off, the sweep stops with a message. Its data stays,
+marked unstable. Fix the cause and run the same command again. The
+sweep is 60 runs plus the anchors, about 3 hours. `curve-summary.txt`
+ends with the GPU-load run against the idle run per cap, paired by
+rep.
 
-### 1.3 Send
+### 1.4 Send
 
 ```bash
 cd ~/streammoe-results && tar czf $D-p1.tgz $D-p1
 ```
+
+Send it after 1.1, and again when everything is done.
 
 ## Part 2: at the tag
 
@@ -131,7 +225,7 @@ ps -Ao rss,comm -r | head -8            # the largest processes, RSS in KiB
 ## B. Update the code
 
 ```bash
-cd ~/streamoe && source ~/streammoe-venv/bin/activate
+conda activate streammoe && cd ~/streamoe
 git fetch --tags && git checkout TAG     # the tag we send; the same commit on every Mac
 git log -1 --format='%h %s'
 D=m4max-studio-36; R=~/streammoe-results/$D-r2; mkdir -p $R   # D from the table above
@@ -161,7 +255,7 @@ caffeinate -i python3 -I tools/device_bench.py anchor --out $R 2>&1 | tee $R/anc
 `anchor` runs 4-bit at 4 GiB 5 times and saves the median non-I/O time
 in `$R/anchor-ref.json`. If the runs spread more than 10%, it saves
 nothing and stops: find what else is running first. The sweep checks
-an anchor run against this value every 10 runs (see Part 1.2).
+an anchor run against this value every 10 runs (see Part 1.3).
 
 ## C3. Studio only: pilot, before the other Macs start
 
