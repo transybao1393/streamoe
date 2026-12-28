@@ -346,7 +346,7 @@ def anchor(a):
 
 def mark_dropped(rows, runs, why):
     """Mark the given (prec, cap, rep, started) runs dropped in sweep.jsonl."""
-    keys = {(p, c, r, t) for p, c, r, t in runs}
+    keys = {tuple(j[:4]) for j in runs}
     lines = []
     for line in rows.read_text().splitlines():
         r = json.loads(line)
@@ -424,7 +424,7 @@ def sweep(a):
         for line in rows.read_text().splitlines():
             r = json.loads(line)
             if not r.get("dropped"):
-                done.add((r["feature"], r["precision"], r["cap"], r["rep"]))
+                done.add((r["feature"], r["precision"], r["cap"], r["rep"], r.get("load", "idle")))
     precisions = [int(p) for p in a.precisions.split(",")]
     if 3 in precisions and not (model / "root-3bit").exists():
         print(f"[bench] no {model}/root-3bit: skipping 3-bit (get_model.py --3bit makes it)")
@@ -454,17 +454,25 @@ def sweep(a):
         # A resumed sweep starts with a fresh anchor (rep 1001, 1002, …):
         # the runs it repeats need one before them.
         if done:
-            n = 1 + sum(1 for f, p_, c_, r_ in done if r_ > 1000)
+            n = 1 + sum(1 for f, p_, c_, r_, l_ in done if r_ > 1000)
             jobs.insert(0, (*anchor, 1000 + n))
     regressions = 0
     ref = anchor_ref(a) if a.anchor else None
+    loader = build_canary() if a.gpu_load else None
     since, redone = [], 0  # runs since the last good anchor; blocks repeated
     queue = list(jobs)
     i = 0
     while queue:
         prec, cap, rep = queue.pop(0)
         i += 1
-        if (feature, prec, cap, rep) in done:
+        # With `--gpu-load` every config runs twice back to back, idle and
+        # under gpu_canary's light GPU load, the first of the two
+        # alternating; the anchor runs idle only.
+        loads = ["idle"]
+        if a.gpu_load and rep <= 100:
+            loads = ["idle", "gpu"] if i % 2 else ["gpu", "idle"]
+        loads = [l for l in loads if (feature, prec, cap, rep, l) not in done]
+        if not loads:
             continue
         free = common.free_gib()
         for _ in range(6):  # the last server's memory takes a moment to return
@@ -477,18 +485,30 @@ def sweep(a):
                   f"free + inactive {free:.1f} < {cap + 1.3:.1f} GiB")
             continue
         print(f"[bench] run {i} of {len(jobs)}", flush=True)
-        # A run whose canary is off the idle baseline, before or after,
-        # is kept but marked dropped, and repeated (at most 2 more times).
-        # Runs are never picked by their tok/s.
-        for attempt in range(3):
-            row = run(a, binary, model, feature, prec, cap, rep, rows, canary, base)
-            if not row.get("dropped"):
-                break
-            print(f"[bench] dropped ({row['dropped']}); repeating", flush=True)
-            time.sleep(30)
-        regressions += bool(row.get("server_overhead_over"))
+        for load in loads:
+            if a.gpu_load:
+                print(f"[bench] {load}", flush=True)
+            hog = subprocess.Popen([loader, "--load", "36000"], stderr=subprocess.DEVNULL) if load == "gpu" else None
+            try:
+                # A run whose canary is off the idle baseline, before or
+                # after, is kept but marked dropped, and repeated (at most
+                # 2 more times). Runs are never picked by their tok/s.
+                # Under the GPU load the canary is off by design: no check.
+                for attempt in range(3):
+                    row = run(a, binary, model, feature, prec, cap, rep, rows,
+                              None if hog else canary, base, load if a.gpu_load else None)
+                    if not row.get("dropped"):
+                        break
+                    print(f"[bench] dropped ({row['dropped']}); repeating", flush=True)
+                    time.sleep(30)
+            finally:
+                if hog:
+                    hog.kill()
+                    hog.wait()
+            regressions += bool(row.get("server_overhead_over"))
+            if rep <= 100:
+                since.append((prec, cap, rep, row["started"], row.get("load", "idle")))
         if rep <= 100:
-            since.append((prec, cap, rep, row["started"]))
             continue
         # An anchor: its non-I/O time against the Mac's saved value.
         rest = anchor_rest(row)
@@ -499,8 +519,9 @@ def sweep(a):
                   f"repeating the {len(since)} run(s) since the last good anchor", flush=True)
             mark_dropped(rows, since, f"anchor rest {rest} ms vs {ref['rest_ms']} ms")
             for j in since:
-                done.discard((feature, *j[:3]))
-            queue = [j[:3] for j in since] + [(prec, cap, rep + 50)] + queue
+                done.discard((feature, *j[:3], j[4]))
+            again = list(dict.fromkeys(j[:3] for j in since))
+            queue = again + [(prec, cap, rep + 50)] + queue
             since = []
         elif off and since:
             # Still off after the repeats: keep the data, mark the block
@@ -520,11 +541,13 @@ def sweep(a):
         sys.exit(f"[bench] {regressions} run(s) over the server-only limit ({a.server_limit_ms} ms/token)")
 
 
-def run(a, binary, model, feature, prec, cap, rep, rows, canary=None, base=None):
-    log = a.out / f"serve-{feature}-{prec}bit-{cap:g}-r{rep}.log"
+def run(a, binary, model, feature, prec, cap, rep, rows, canary=None, base=None, load=None):
+    log = a.out / f"serve-{feature}-{prec}bit-{cap:g}-r{rep}{'-' + load if load else ''}.log"
     extra = ["--precision", str(prec), "--kv", "f32", "--temp", "0", *a.serve_args.split()]
     row = {"feature": feature, "precision": prec, "cap": cap, "rep": rep, "free_gib_before": round(common.free_gib(), 2),
            "load_avg_before": [round(x, 2) for x in os.getloadavg()], "started": time.strftime("%Y-%m-%dT%H:%M:%S")}
+    if load:
+        row["load"] = load
     if canary:
         row["host_before"] = host_state(canary)
     os.environ["STREAMMOE_SERVE_IO_CSV"] = "1"  # the engine's own decode time, per request
@@ -605,18 +628,21 @@ def ab(a):
     """Paired A/B with one server binary: `--arms 'off=;spin500=STREAMMOE_SPIN_WAIT_US=500'`
     (name=ENV=VALUE,…; empty for none; `ARGS=…` adds server arguments,
     e.g. `p0=ARGS=--prefetch 0`) at one precision and cap, each arm
-    idle and, with `--cpu-load`, under 2 × `yes`; `--reps` rounds, the
-    arm order rotated each round. Rows in DIR/<arm>-<load>/sweep.jsonl;
+    idle and, with `--cpu-load`, under 2 × `yes`, with `--gpu-load` under
+    gpu_canary's light GPU load; `--reps` rounds, the arm order rotated
+    each round. Rows in DIR/<arm>-<load>/sweep.jsonl;
     `ab-summary` pairs them by round."""
     model = Path(os.path.expanduser(a.model or MODELS.get(a.feature, MODELS["a3b"])))
     binary = Path(a.bin) if a.bin else common.build(a.feature)
     canary = None if a.no_canary else build_canary()
     base = None if a.no_canary else baseline(a, canary)
+    loader = build_canary() if a.gpu_load else None
+    loads = ["idle"] + (["cpu"] if a.cpu_load else []) + (["gpu"] if a.gpu_load else [])
     arms = []
     for spec in a.arms.split(";"):
         name, _, env = spec.partition("=")
         envs = dict(e.split("=", 1) for e in env.split(",") if e)
-        for load in (["idle", "cpu"] if a.cpu_load else ["idle"]):
+        for load in loads:
             arms.append((f"{name}-{load}", envs, load))
     keys = {k for _, e, _ in arms for k in e if k != "ARGS"}
     prec, cap = int(a.precisions.split(",")[0]), float(a.caps.split(",")[0])
@@ -633,6 +659,8 @@ def ab(a):
                 os.environ.pop(key, None)
             os.environ.update({k: v for k, v in envs.items() if k != "ARGS"})
             hogs = [subprocess.Popen(["yes"], stdout=subprocess.DEVNULL) for _ in range(2)] if load == "cpu" else []
+            if load == "gpu":
+                hogs = [subprocess.Popen([loader, "--load", "36000"], stderr=subprocess.DEVNULL)]
             try:
                 print(f"[ab] round {r} of {a.reps}: {name}", flush=True)
                 ns = argparse.Namespace(**{**vars(a), "out": out,
@@ -710,35 +738,116 @@ def powermetrics_samples(path):
             m = re.search(pat, block, re.M)
             if m:
                 vals[k] = float(m.group(1))
+        # % of the sample's time at each GPU clock (repeated labels summed)
+        # and in each state the power manager asked for
+        m = re.search(r"GPU HW active residency: +[\d.]+% \((.*)\)", block)
+        if m:
+            res = {}
+            for mhz, pct in re.findall(r"(\d+) MHz: +([\d.]+)%", m.group(1)):
+                res[int(mhz)] = res.get(int(mhz), 0) + float(pct)
+            vals["gpu_res"] = res
+        m = re.search(r"GPU SW requested state: \((.*)\)", block)
+        if m:
+            vals["gpu_req"] = {f"P{n}": float(pct) for n, pct in re.findall(r"P(\d+) : +([\d.]+)%", m.group(1))}
         out.append((t, vals))
+    return out
+
+
+def decode_window(p):
+    """(start, end) of a prompt's decode: its first token to its end."""
+    return p["t_send"] + (p.get("first_token_s") or 0), p["t_done"]
+
+
+def pm_median(samples, windows, k):
+    # a sample covers the second before its time stamp
+    v = [s[k] for t, s in samples if k in s and any(s0 <= t - 1 and t <= s1 for s0, s1 in windows)]
+    return statistics.median(v) if v else None
+
+
+def mlx_windows(path):
+    """Decode windows of an MLX log: `mlx_lm.generate` output with an
+    `END <epoch s>` line after each run; decode is the generation's
+    tokens / tok/s before that end."""
+    out, gen = [], None
+    for line in path.read_text(errors="replace").splitlines():
+        m = re.match(r"Generation: (\d+) tokens, ([\d.]+) tokens-per-sec", line)
+        if m:
+            gen = int(m.group(1)) / float(m.group(2))
+        m = re.match(r"END (\d+)", line)
+        if m and gen:
+            out.append((int(m.group(1)) - gen, int(m.group(1))))
+            gen = None
     return out
 
 
 def power(a):
     """CPU / GPU clocks and power per arm: the `powermetrics` samples
-    (`--powermetrics FILE`) that fall inside each arm's decoding prompts
-    (t_send .. t_done of every prompt row under DIR), medians; with the
-    spin time per token where the server logged it."""
+    (`--powermetrics FILE`, matched by their own time stamps) that fall
+    inside each arm's decode (first token to end of every prompt under
+    DIR), medians; with the spin time per token where the server logged
+    it; with `--mlx FILE`, MLX's decode as one more arm. Then the GPU
+    clock histogram and requested states per arm, and the clock and
+    power per arm and round next to the run's times."""
     samples = powermetrics_samples(Path(os.path.expanduser(a.powermetrics)))
+    per_round, per_prompt, hist = [], [], []
     print(f"| Arm | Samples | P-cluster MHz | E-cluster MHz | GPU MHz | GPU active % | CPU mW | GPU mW | Package mW | Spin ms/token |")
     print("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |")
     for rows in sorted(a.out.glob("*/sweep.jsonl")) + sorted(a.out.glob("sweep.jsonl")):
         windows, spin = [], []
+        name = rows.parent.name if rows.parent != a.out else a.out.name
         for line in rows.read_text().splitlines():
             r = json.loads(line)
+            w = [decode_window(p) for p in r.get("prompts", []) if "t_send" in p]
+            windows += w
+            spin += [p["spin_ms_per_token"] for p in r.get("prompts", []) if "spin_ms_per_token" in p]
             for p in r.get("prompts", []):
-                if "t_send" in p:
-                    windows.append((p["t_send"], p["t_done"]))
-                if "spin_ms_per_token" in p:
-                    spin.append(p["spin_ms_per_token"])
-        # a sample covers the second before its time stamp
-        got = [v for t, v in samples if any(s0 <= t - 1 and t <= s1 + 1 for s0, s1 in windows)]
+                if "t_send" in p and "engine_ms_per_token" in p:
+                    pw = [decode_window(p)]
+                    per_prompt.append((p["name"], r["rep"], name, pw[0][0], 1e3 / p["tok_s"], p["io_wait_ms_per_token"],
+                                       p["engine_ms_per_token"] - p["io_wait_ms_per_token"],
+                                       [pm_median(samples, pw, k) for k in ("gpu_mhz", "gpu_mw", "package_mw")]))
+            if w and "engine_ms_per_token" in r["prompts"][0]:
+                per_round.append((r["rep"], name, split_ms(r), [pm_median(samples, w, k)
+                                                                for k in ("gpu_mhz", "gpu_mw", "package_mw")]))
+        got = [v for t, v in samples if any(s0 <= t - 1 and t <= s1 for s0, s1 in windows)]
+        hist.append((name, got))
         med = lambda k: (f"{statistics.median(v[k] for v in got if k in v):.0f}"
                          if any(k in v for v in got) else "–")
-        name = rows.parent.name if rows.parent != a.out else a.out.name
         print(f"| {name} | {len(got)} | " + " | ".join(med(k) for k in PM_FIELDS)
-              + f" | {statistics.median(spin):.2f} |" if spin else f"| {name} | {len(got)} | "
-              + " | ".join(med(k) for k in PM_FIELDS) + " | – |")
+              + (f" | {statistics.median(spin):.2f} |" if spin else " | – |"))
+    if a.mlx:
+        w = mlx_windows(Path(os.path.expanduser(a.mlx)))
+        got = [v for t, v in samples if any(s0 <= t - 1 and t <= s1 for s0, s1 in w)]
+        hist.append(("mlx", got))
+        med = lambda k: (f"{statistics.median(v[k] for v in got if k in v):.0f}"
+                         if any(k in v for v in got) else "–")
+        print(f"| mlx ({len(w)} runs) | {len(got)} | " + " | ".join(med(k) for k in PM_FIELDS) + " | – |")
+    # mean % of decode time at each GPU clock, idle, and per requested state
+    mhz = sorted({f for _, got in hist for v in got for f in v.get("gpu_res", {})})
+    req = sorted({k for _, got in hist for v in got for k in v.get("gpu_req", {})}, key=lambda k: int(k[1:]))
+    mean = lambda got, key, k: statistics.mean(v[key].get(k, 0) for v in got if key in v) if any(key in v for v in got) else 0
+    print("\nGPU clock, % of decode time:\n")
+    print("| Arm | " + " | ".join(f"{f}" for f in mhz) + " | idle |")
+    print("| --- |" + " --- |" * (len(mhz) + 1))
+    for name, got in hist:
+        idle = 100 - statistics.mean(v["gpu_active_pct"] for v in got if "gpu_active_pct" in v) if got else 0
+        print(f"| {name} | " + " | ".join(f"{mean(got, 'gpu_res', f):.0f}" for f in mhz) + f" | {idle:.0f} |")
+    print("\nGPU state the power manager requested, % of decode time:\n")
+    print("| Arm | " + " | ".join(req) + " |")
+    print("| --- |" + " --- |" * len(req))
+    for name, got in hist:
+        print(f"| {name} | " + " | ".join(f"{mean(got, 'gpu_req', k):.0f}" for k in req) + " |")
+    print("\n| Round | Arm | Total ms/token | I/O wait | Rest | GPU MHz | GPU mW | Package mW |")
+    print("| --- | --- | --- | --- | --- | --- | --- | --- |")
+    fmt = lambda v: f"{v:.0f}" if v is not None else "–"
+    for rep, name, (srv, _, io, rest, _), pm in sorted(per_round):
+        print(f"| {rep} | {name} | {srv:.1f} | {io:.1f} | {rest:.1f} | " + " | ".join(fmt(v) for v in pm) + " |")
+    # prompts differ in length and routing: compare one prompt across arms
+    print("\n| Prompt | Round | Arm | Decode from | Total ms/token | I/O wait | Rest | GPU MHz | GPU mW | Package mW |")
+    print("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |")
+    for pr, rep, name, t0, srv, io, rest, pm in sorted(per_prompt, key=lambda x: (x[0], x[1], x[3])):
+        print(f"| {pr} | {rep} | {name} | {time.strftime('%H:%M:%S', time.localtime(t0))} | {srv:.1f} | {io:.1f} | "
+              f"{rest:.1f} | " + " | ".join(fmt(v) for v in pm) + " |")
 
 
 def run_tok_s(r):
@@ -765,11 +874,11 @@ def summary(a):
     rows = [json.loads(l) for l in (a.out / "sweep.jsonl").read_text().splitlines()]
     groups = {}
     for r in rows:
-        groups.setdefault((r["feature"], r["precision"], r["cap"]), []).append(r)
+        groups.setdefault((r["feature"], r["precision"], r["cap"], r.get("load", "idle")), []).append(r)
     anchors = []
-    print("| Model | Bits | Cap GiB | Runs kept | Dropped | tok/s median | min–max | sd | Hits | Disk MiB/token | Peak GiB |")
-    print("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |")
-    for (feat, prec, cap), rs in sorted(groups.items()):
+    print("| Model | Bits | Cap GiB | Load | Runs kept | Dropped | tok/s median | min–max | sd | Hits | Disk MiB/token | Peak GiB |")
+    print("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |")
+    for (feat, prec, cap, load), rs in sorted(groups.items()):
         anchors += [((feat, prec, cap), r) for r in rs if r["rep"] > 100]
         rs = [r for r in rs if r["rep"] <= 100]
         if not rs:
@@ -782,14 +891,35 @@ def summary(a):
             hits.append(sum(p["hot_hit_rate"] or 0 for p in ps) / len(ps))
             disk.append(sum(p["disk_mib_per_token"] or 0 for p in ps) / len(ps))
         if not tok:
-            print(f"| {feat} | {prec} | {cap:g} | 0 | {len(rs)} | | | | | | |")
+            print(f"| {feat} | {prec} | {cap:g} | {load} | 0 | {len(rs)} | | | | | | |")
             continue
         sd = statistics.stdev(tok) if len(tok) > 1 else 0.0
         peak = max((r["metrics"]["memory_peak_bytes"] or 0) / GIB for r in kept)
-        print(f"| {feat} | {prec} | {cap:g} | {len(kept)} | {len(rs) - len(kept)} | {statistics.median(tok):.2f} | "
+        print(f"| {feat} | {prec} | {cap:g} | {load} | {len(kept)} | {len(rs) - len(kept)} | {statistics.median(tok):.2f} | "
               f"{min(tok):.2f}–{max(tok):.2f} | {sd:.2f} | {statistics.median(hits) * 100:.0f}% | "
               f"{statistics.median(disk):.0f} | {peak:.2f} |")
     print()
+    # `sweep --gpu-load`: the GPU-load run against the idle run of the
+    # same config and rep, medians of the paired differences
+    ok = lambda r: "prompts" in r and not r.get("dropped") and "engine_ms_per_token" in r["prompts"][0]
+    pairs = {}
+    for r in rows:
+        if r["rep"] <= 100 and ok(r):
+            pairs.setdefault((r["feature"], r["precision"], r["cap"], r["rep"]), {})[r.get("load", "idle")] = r
+    paired = {}
+    for (feat, prec, cap, rep), p in pairs.items():
+        if "idle" in p and "gpu" in p:
+            i, g = split_ms(p["idle"]), split_ms(p["gpu"])
+            paired.setdefault((feat, prec, cap), []).append((g[0] - i[0], g[2] - i[2], g[3] - i[3], (g[0] - i[0]) / i[0]))
+    if paired:
+        print("GPU load minus idle, paired by rep (ms/token, medians):\n")
+        print("| Model | Bits | Cap GiB | Pairs | Total | Faster in | I/O wait | Rest | Total % |")
+        print("| --- | --- | --- | --- | --- | --- | --- | --- | --- |")
+        for (feat, prec, cap), d in sorted(paired.items()):
+            med = lambda k: statistics.median(x[k] for x in d)
+            print(f"| {feat} | {prec} | {cap:g} | {len(d)} | {med(0):+.1f} | {sum(x[0] < 0 for x in d)} of {len(d)} | "
+                  f"{med(1):+.1f} | {med(2):+.1f} | {med(3) * 100:+.1f}% |")
+        print()
     for key in sorted({k for k, _ in anchors}):
         print_anchor(*key, [r for k, r in anchors if k == key])
 
@@ -824,7 +954,11 @@ def main():
     ap.add_argument("--anchor-retries", type=int, default=2, help="repeats per block of runs [2]")
     ap.add_argument("--arms", default="off=", help="ab: name=ENV=VALUE,…;name2=… [off=]")
     ap.add_argument("--cpu-load", action="store_true", help="ab: also run every arm under 2 x yes")
+    ap.add_argument("--gpu-load", action="store_true",
+                    help="ab: also run every arm under gpu_canary --load; sweep: run every config idle and "
+                         "under the load, back to back")
     ap.add_argument("--powermetrics", default="~/powermetrics-spin.txt", help="power: the powermetrics text file")
+    ap.add_argument("--mlx", help="power: an MLX log with END <epoch> lines, as one more arm")
     ap.add_argument("--ref", default="off", help="ab-summary: the arm the others are paired with [off]")
     ap.add_argument("--server-limit-ms", type=float, default=2.0,
                     help="fail the sweep if the server adds more than this per token to the engine [2]")
