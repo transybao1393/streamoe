@@ -178,6 +178,18 @@ history of `.claude/memory/`, which is no longer tracked.
 
 ### Speed
 
+- **The server lost 16 ms per token to a vocabulary copy** (2026-12-26
+  → fixed 2026-12-28): `Tok::decode` called tokenizers'
+  `get_vocab_size(true)` per generated token, and that builds the full
+  ~248K-entry vocabulary map (14.4 ms on an M3 Pro). Seen as a constant
+  16–27 ms per token between the server's decode time and the engine's
+  own `decode_ns` (it grows on a slow host), and as `verify_bench`
+  being ~14% faster than the server at the same commit. Fixed by
+  reading the size once: server 10.39 → 12.19 tok/s at 4 GiB, server-only
+  0.19 ms per token. Lesson: compare the front end's time with the
+  engine counters; `device_bench` records both per prompt and fails a
+  sweep whose server-only time passes 2 ms per token.
+
 - **Cross-layer prefetch read twice the expert bytes it needed**
   (db49d01, 2026-11-07 → fixed 2026-12-28): the cross guess ranked 16
   candidates and read the strongest `prefetch_experts` not in the hot

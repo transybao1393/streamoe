@@ -15,6 +15,11 @@ pub struct Tok {
     pub im_end: i32,
     /// `<|endoftext|>` (Nemotron-H: `</s>`; [`Kind::eos_token`]).
     pub eos: i32,
+    /// Vocabulary size, added tokens included. Kept here because
+    /// tokenizers' `get_vocab_size(true)` builds the whole vocabulary
+    /// map (~248K entries for Qwen) on every call: called per decoded
+    /// token, it cost the server 16-27 ms per token (2026-12-28).
+    n_vocab: i32,
 }
 
 /// The tokenizer file of the model folder `model`: the MLX download's
@@ -36,7 +41,8 @@ impl Tok {
     /// Wrap an already loaded tokenizer.
     pub fn from_tokenizer(tok: Tokenizer, kind: Kind) -> Result<Self, String> {
         let id = |s: &str| tok.token_to_id(s).map(|i| i as i32).ok_or_else(|| format!("tokenizer has no {s}"));
-        Ok(Self { im_end: id("<|im_end|>")?, eos: id(kind.eos_token())?, tok })
+        let n_vocab = tok.get_vocab_size(true) as i32;
+        Ok(Self { im_end: id("<|im_end|>")?, eos: id(kind.eos_token())?, n_vocab, tok })
     }
 
     /// `tok` ends an answer (`<|im_end|>` or the end of text).
@@ -62,8 +68,7 @@ impl Tok {
     /// Text of `ids`, special tokens included (`</think>` must show for
     /// the reasoning split). `None` for an id outside the vocabulary.
     pub fn decode(&self, ids: &[i32]) -> Option<String> {
-        let n = self.tok.get_vocab_size(true) as i32;
-        if ids.iter().any(|&i| i < 0 || i >= n) {
+        if ids.iter().any(|&i| i < 0 || i >= self.n_vocab) {
             return None;
         }
         let ids: Vec<u32> = ids.iter().map(|&i| i as u32).collect();
