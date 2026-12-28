@@ -56,7 +56,7 @@ Needs [Homebrew](https://brew.sh).
 xcode-select --install                  # if git / clang are missing
 curl https://sh.rustup.rs -sSf | sh     # Rust 1.89 or newer
 source ~/.cargo/env                     # or open a new terminal
-brew install python llama.cpp           # Python 3.10+; llama.cpp for step 6
+brew install python cmake               # Python 3.10+; cmake builds llama.cpp for step 6
 
 # One Python environment for every script here
 /opt/homebrew/bin/python3 -m venv ~/streammoe-venv
@@ -121,8 +121,14 @@ takes under a minute and writes `ssd.json`.
 
 ```bash
 caffeinate -i python3 -I tools/device_bench.py sweep --out $R \
-  --caps 3,4,5,6,8,12,16,20 --precisions 4,3 --reps 2 2>&1 | tee -a $R/sweep.txt
+  --caps 3,4,5,6,8,12,16,20 --precisions 4,3 --reps 5 2>&1 | tee -a $R/sweep.txt
 ```
+
+The 80 runs go in random order (`--order fixed` for the old order),
+so heat or a background job spreads over every cap instead of landing
+on the last ones. Each row also records the free memory and load
+average before its run, which shows a run that something else
+disturbed.
 
 For each precision (4-bit, packed 3-bit), cap and repeat, the sweep
 starts a fresh `streammoe-serve` with these settings:
@@ -132,7 +138,7 @@ starts a fresh `streammoe-serve` with these settings:
 
 It sends the three standard prompts (Photosynthesis, JavaScript,
 Hiking; at most 120 tokens each, greedy, streamed) and records each
-answer's speed, hits, disk reads and hash, plus the server's peak
+answer's speed, hits, disk reads, text and hash, plus the server's peak
 footprint and budget plan.
 
 - **Skipped caps:** a cap is skipped if free + inactive memory is
@@ -145,7 +151,7 @@ footprint and budget plan.
   summary line per run on screen.
 - **Interrupted?** Rerun the same command. Finished runs are kept and
   skipped.
-- **Time:** about 1–2 minutes per run, so about an hour for 32 runs.
+- **Time:** about 1–2 minutes per run, so 2–3 hours for 80 runs.
 
 ## 5. Full model check at 4 GiB
 
@@ -194,9 +200,16 @@ so every device uses the same file:
 caffeinate -i hf download unsloth/Qwen3.6-35B-A3B-GGUF Qwen3.6-35B-A3B-UD-Q4_K_M.gguf \
   --revision a483e9e6cbd595906af30beda3187c2663a1118c --local-dir ~/models/gguf
 G=~/models/gguf/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf
-/usr/bin/time -l llama-bench -m $G -p 512 -n 128 -r 3 2>&1 | tee $R/llamacpp.txt
-llama-cli --version 2>&1 | tail -2 >> $R/notes.txt
+git clone --depth 1 --branch b12774 https://github.com/ggml-org/llama.cpp ~/llama.cpp
+cd ~/llama.cpp                                # tag b12774 = commit 171527522, the same on every Mac
+cmake -B build -DGGML_METAL=ON -DLLAMA_CURL=OFF && cmake --build build -j --target llama-bench
+cd ~/streamoe
+/usr/bin/time -l ~/llama.cpp/build/bin/llama-bench -m $G -p 512 -n 128 -r 5 2>&1 | tee $R/llamacpp.txt
 ```
+
+`llama-bench` prints its build (`build: 171527522 (12774)`) at the
+end; it must be that one on every Mac. Don't use a Homebrew
+`llama-bench`: Homebrew installs whatever is newest that day.
 
 `llama-bench` prints `pp512` (prefill) and `tg128` (decode) tok/s.
 `/usr/bin/time -l` adds `maximum resident set size`, the memory it used.
@@ -209,14 +222,14 @@ sweep, with fewer caps:
 ```bash
 python3 -I tools/get_model.py nh
 caffeinate -i python3 -I tools/device_bench.py sweep --out $R --feature nh \
-  --caps 3,4,6,8 --precisions 4 --reps 2 2>&1 | tee -a $R/sweep.txt
+  --caps 3,4,6,8 --precisions 4 --reps 5 2>&1 | tee -a $R/sweep.txt
 caffeinate -i python3 -I tools/model_check/nemotron_h.py --cap 4 \
   --checks short,json,tools,multi,long --long 8000,32000,128000 \
   --out $R/check-nh-4 2>&1 | tee $R/check-nh-4.txt
 
 python3 -I tools/get_model.py q4
 caffeinate -i python3 -I tools/device_bench.py sweep --out $R --feature q4 \
-  --caps 5,6,8,12 --precisions 4 --reps 2 2>&1 | tee -a $R/sweep.txt
+  --caps 5,6,8,12 --precisions 4 --reps 5 2>&1 | tee -a $R/sweep.txt
 ```
 
 The Nemotron-H 128K-token recall needs about 10 minutes of prefill.
