@@ -39,8 +39,20 @@ const TWO_MIB: u64 = 2 << 20;
 /// 2026-10-25): ≈ 60 MiB above the exactly-planned bytes at open, and
 /// the peak through a 25-token prefill + 32 decode steps stays within
 /// 5 MiB of that. 512 MiB is that plus a > 5× margin for longer
-/// prefill chunks and larger variants. Only used under a cap.
+/// prefill chunks and larger variants. Only used under a cap, to
+/// decide whether the other accounts fit; the hot tier is sized from
+/// the measured footprint instead ([`DEFAULT_GROWTH_RESERVE`]).
 pub const DEFAULT_RUNTIME_OVERHEAD: u64 = GIB / 2;
+
+/// Default room a capped open leaves above its measured footprint for
+/// what grows after open (heap, driver state of longer passes): the
+/// hot tier is `cap - footprint - growth_reserve`, measured once every
+/// other resource is built and touched. Measured growth from open to
+/// peak (2026-12-28): 0.02-0.12 GiB over the standard prompts at caps
+/// 3-20 GiB on M3 Pro, M4, M4 Pro and M4 Max, 0.10-0.19 GiB through a
+/// 32K-token prompt; Nemotron-H 0.04, Qwen4 0.05-0.13. Only used
+/// under a cap.
+pub const DEFAULT_GROWTH_RESERVE: u64 = 256 << 20;
 
 /// Prefill staging slots a capped open falls back to when staging
 /// every expert of a layer does not fit the plan (and

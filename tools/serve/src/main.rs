@@ -83,7 +83,8 @@ streammoe-serve: OpenAI-compatible server for a streammoe model (docs/serve.md)
   --spec-min-match N   lookup match needed to draft                  [8]
   --fast-dir DIR       second, faster disk holding DIR/root (or root-3bit)
   --attn-threads N     CPU attention threads
-  --overhead-mib N     room the cap keeps for what the plan doesn't itemize [512]
+  --overhead-mib N     room the plan keeps for what it doesn't itemize [512]
+  --reserve-mib N      room left above the footprint measured at open [256]
   --no-prompt-checkpoint  -np 1: don't checkpoint prompts (more hot tier)
   --prefix-checkpoint  -np 1: also checkpoint a prompt 64-320 tokens before its end,
                        so a prompt that changes only there reuses the rest [on for nh]
@@ -127,6 +128,7 @@ struct Opts {
     fast_dir: Option<PathBuf>,
     attn_threads: Option<usize>,
     overhead_mib: Option<u64>,
+    reserve_mib: Option<u64>,
     checkpoint: bool,
     /// `None`: on where a checkpoint is small (Nemotron-H).
     prefix_checkpoint: Option<bool>,
@@ -163,6 +165,7 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
         fast_dir: None,
         attn_threads: None,
         overhead_mib: None,
+        reserve_mib: None,
         checkpoint: true,
         prefix_checkpoint: None,
         checkpoint_every: None,
@@ -219,6 +222,7 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
             "--fast-dir" => o.fast_dir = Some(PathBuf::from(val()?)),
             "--attn-threads" => o.attn_threads = Some(num(a, val()?)?),
             "--overhead-mib" => o.overhead_mib = Some(num(a, val()?)?),
+            "--reserve-mib" => o.reserve_mib = Some(num(a, val()?)?),
             "--no-prompt-checkpoint" => o.checkpoint = false,
             "--prefix-checkpoint" => o.prefix_checkpoint = Some(true),
             "--no-prefix-checkpoint" => o.prefix_checkpoint = Some(false),
@@ -749,6 +753,9 @@ fn main() {
     };
     if let Some(n) = o.attn_threads {
         cfg.attn_threads = n;
+    }
+    if let Some(m) = o.reserve_mib {
+        cfg.growth_reserve = m << 20;
     }
     if let Some(m) = o.overhead_mib {
         cfg.runtime_overhead = m << 20;

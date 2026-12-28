@@ -483,12 +483,11 @@ pub struct RsCtx<B: Backend = MetalBackend> {
     /// Built by [`Self::ensure_linear_resources`] when
     /// `layer_major_chunks > 0`.
     layer_major: Option<attn::linear_attn_forward::LayerMajorScratch>,
-    /// Under a cap: the plan total less `runtime_overhead`, i.e. every
-    /// byte the plan accounts for exactly. The open-time log reports
-    /// the measured footprint above it as `unplanned`.
+    /// Under a cap: the plan total less `runtime_overhead` and the hot
+    /// tier, i.e. every byte the plan accounts for exactly that is built
+    /// before the hot tier. The open-time log reports the measured
+    /// footprint above it as `unplanned`.
     planned_exact: Option<u64>,
-    /// [`OpenConfig::runtime_overhead`], for the open-time log.
-    runtime_overhead: u64,
     /// Process lifetime-peak footprint sampled when `open_with`
     /// started; the cap checks count only a peak above it
     /// ([`budget::check_footprint`]). 0 when uncapped.
@@ -845,6 +844,13 @@ impl RsCtx<MetalBackend> {
             Some(_) => budget::footprint().ok_or(RsError::InitFailed)?.peak,
             None => 0,
         };
+        // `STREAMMOE_POOL_DUMP=1`: what the process held before open (the
+        // caller's own memory, counted against the cap too).
+        if std::env::var_os("STREAMMOE_POOL_DUMP").is_some() {
+            if let Some(fp) = budget::footprint() {
+                eprintln!("[budget] footprint before open {}", budget::fmt_gib(fp.current));
+            }
+        }
         let n_ctx = config.n_ctx;
         let prefill_chunk = config.resolved_prefill_chunk();
         let layer_range = config.resolved_layer_range();
@@ -1050,7 +1056,9 @@ impl RsCtx<MetalBackend> {
             );
             plan.set(budget::Account::HotTier, hot_tier_bytes);
             plan.check(cap).map_err(|detail| RsError::OverBudget { detail })?;
-            planned_exact = Some(plan.total() - plan.get(budget::Account::RuntimeOverhead));
+            planned_exact = Some(
+                plan.total() - plan.get(budget::Account::RuntimeOverhead) - plan.get(budget::Account::HotTier),
+            );
             eprintln!(
                 "[budget] cap {} — plan {} ({})",
                 budget::fmt_gib(cap),
@@ -1203,7 +1211,6 @@ impl RsCtx<MetalBackend> {
             layer_major_chunks,
             layer_major: None,
             planned_exact,
-            runtime_overhead: config.runtime_overhead,
             baseline_peak,
             requests: requests::RequestTable::new(config.max_requests),
             parked,
@@ -1212,11 +1219,36 @@ impl RsCtx<MetalBackend> {
             #[cfg(feature = "model-nemotron-h-30b-a3b")]
             nh: model_layer::nemotron_h::ctx::NhSlot::new(experts_dir, nh_io, config.kv_format),
         };
-        if hot_tier_bytes >= expert_size {
-            ctx.attach_hot_tier(hot_tier_bytes, config.hot_tier_profile.as_deref())?;
-        }
-        if let Some(cap) = ctx.mem_cap {
-            ctx.reserve_at_open(cap)?;
+        match ctx.mem_cap {
+            // Under a cap the hot tier is sized last, from the footprint
+            // measured once everything else is built and touched: the
+            // unplanned bytes (driver state, heap, the caller's own
+            // memory) vary by Mac and macOS version (0.10-0.23 GiB,
+            // 2026-12-28), so a fixed margin either wastes the room or
+            // risks the cap.
+            Some(cap) => {
+                let footprint = ctx.reserve_at_open(cap)?;
+                let room = cap.saturating_sub(footprint).saturating_sub(config.growth_reserve);
+                let want = config.hot_tier_bytes.unwrap_or(u64::MAX).min(room).min(range_expert_bytes);
+                let hot = if expert_size == 0 { 0 } else { want / expert_size * expert_size };
+                eprintln!(
+                    "[budget] hot tier {} = cap {} - measured {} - growth reserve {} (the plan had {})",
+                    budget::fmt_gib(hot),
+                    budget::fmt_gib(cap),
+                    budget::fmt_gib(footprint),
+                    budget::fmt_gib(config.growth_reserve),
+                    budget::fmt_gib(hot_tier_bytes),
+                );
+                if hot >= expert_size {
+                    ctx.attach_hot_tier(hot, config.hot_tier_profile.as_deref())?;
+                }
+                ctx.check_open(cap)?;
+            }
+            None => {
+                if hot_tier_bytes >= expert_size {
+                    ctx.attach_hot_tier(hot_tier_bytes, config.hot_tier_profile.as_deref())?;
+                }
+            }
         }
         Ok(ctx)
     }
@@ -1337,10 +1369,10 @@ impl RsCtx<MetalBackend> {
             .map_err(|_| RsError::StateFailed)
     }
 
-    /// Hard-cap open path: build every resource now and touch the KV
-    /// caches, so the context reaches its steady-state footprint
-    /// before `open` returns, then check the measured footprint.
-    fn reserve_at_open(&mut self, cap: u64) -> Result<(), RsError> {
+    /// Hard-cap open path: build every resource but the hot tier now
+    /// and touch the KV caches, so the context reaches its steady-state
+    /// footprint before the hot tier is sized; returns that footprint.
+    fn reserve_at_open(&mut self, cap: u64) -> Result<u64, RsError> {
         #[cfg(feature = "model-qwen3-8-flash-next")]
         self.ensure_q38()?;
         #[cfg(feature = "model-nemotron-h-30b-a3b")]
@@ -1412,19 +1444,18 @@ impl RsCtx<MetalBackend> {
             buf.resize(self.checkpoint_slot_bytes, 0u8);
             self.checkpoint_spare.push(buf);
         }
-        let fp = budget::footprint();
+        let fp = budget::check_footprint(cap, self.baseline_peak, "open")
+            .map_err(|detail| RsError::OverBudget { detail })?;
         // What the plan does not itemize — Metal/driver state, pipeline
-        // objects, the non-chunk pool buffers, heap — is what
-        // `runtime_overhead` has to cover. Logged so it can be measured.
-        if let (Some(fp), Some(exact)) = (fp, self.planned_exact) {
+        // objects, the non-chunk pool buffers, heap, the caller's memory —
+        // is measured here and leaves the hot tier less room.
+        if let Some(exact) = self.planned_exact {
             eprintln!(
-                "[budget] open footprint {} (peak {}); planned exactly {}, \
-                 unplanned {:+.3} GiB (runtime_overhead {} covers it)",
+                "[budget] footprint before the hot tier {} (peak {}); planned exactly {}, unplanned {:+.3} GiB",
                 budget::fmt_gib(fp.current),
                 budget::fmt_gib(fp.peak),
                 budget::fmt_gib(exact),
                 (fp.current as f64 - exact as f64) / (1u64 << 30) as f64,
-                budget::fmt_gib(self.runtime_overhead),
             );
         }
         // `STREAMMOE_POOL_DUMP=1`: the GPU pool by allocation label.
@@ -1437,12 +1468,19 @@ impl RsCtx<MetalBackend> {
                 }
             }
         }
+        Ok(fp.current)
+    }
+
+    /// Hard-cap open path, last step: the footprint with the hot tier
+    /// attached, checked against the cap.
+    fn check_open(&self, cap: u64) -> Result<(), RsError> {
         let fp = budget::check_footprint(cap, self.baseline_peak, "open")
             .map_err(|detail| RsError::OverBudget { detail })?;
         eprintln!(
-            "[budget] open footprint {} of cap {}",
+            "[budget] open footprint {} of cap {} ({} MiB)",
             budget::fmt_gib(fp.current),
-            budget::fmt_gib(cap)
+            budget::fmt_gib(cap),
+            fp.current >> 20
         );
         Ok(())
     }

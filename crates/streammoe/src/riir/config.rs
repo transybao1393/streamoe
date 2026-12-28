@@ -8,7 +8,7 @@
 //! so existing callers see no behavior change.
 
 pub use crate::riir::attn::kv_quant::KvFormat;
-use crate::riir::budget::DEFAULT_RUNTIME_OVERHEAD;
+use crate::riir::budget::{DEFAULT_GROWTH_RESERVE, DEFAULT_RUNTIME_OVERHEAD};
 use crate::riir::io::expert_io_mode::ExpertIoMode;
 pub use crate::riir::io::prefetch::PrefetchGuess;
 use crate::riir::variants::MAX_SEQ_LEN;
@@ -90,17 +90,25 @@ pub struct OpenConfig {
     ///   the measured footprint is checked against the cap;
     /// - each `eval_*` call re-checks the footprint.
     pub mem_cap: Option<u64>,
-    /// Bytes reserved inside `mem_cap` for what the budget plan does
-    /// not itemize (Metal/driver state, small fixed buffers, heap).
-    /// The prefill scratch is planned separately (`prefill_scratch`).
-    /// Default [`DEFAULT_RUNTIME_OVERHEAD`] (512 MiB, measured + margin;
-    /// a capped open logs the measured `unplanned` bytes). Only used
-    /// when `mem_cap` is set.
+    /// Bytes the budget plan reserves inside `mem_cap` for what it does
+    /// not itemize (Metal/driver state, small fixed buffers, heap), when
+    /// it decides whether the other accounts fit. The prefill scratch is
+    /// planned separately (`prefill_scratch`). The hot tier is sized
+    /// from the measured footprint, not from this
+    /// ([`Self::growth_reserve`]). Default [`DEFAULT_RUNTIME_OVERHEAD`]
+    /// (512 MiB; a capped open logs the measured `unplanned` bytes).
+    /// Only used when `mem_cap` is set.
     pub runtime_overhead: u64,
+    /// Under a cap: room left above the footprint measured at open,
+    /// once everything but the hot tier is built and touched, for what
+    /// grows later. The hot tier takes `mem_cap - footprint -
+    /// growth_reserve`. Default [`DEFAULT_GROWTH_RESERVE`] (256 MiB).
+    pub growth_reserve: u64,
     /// Size of the RAM hot tier for experts
-    /// ([`crate::riir::io::hot_tier`]). `None`: under a cap, everything
-    /// left after the budget plan; without a cap, no hot tier.
-    /// `Some(0)` disables it. Requires `Pread` expert IO.
+    /// ([`crate::riir::io::hot_tier`]). `None`: under a cap, what the
+    /// measured footprint leaves ([`Self::growth_reserve`]); without a
+    /// cap, no hot tier. `Some(n)` under a cap: at most `n`. `Some(0)`
+    /// disables it. Requires `Pread` expert IO.
     pub hot_tier_bytes: Option<u64>,
     /// Routing profile to seed the hot tier from at open (written by
     /// [`crate::riir::RsCtx::save_routing_profile`]). Most-picked
@@ -281,6 +289,7 @@ impl Default for OpenConfig {
             io_bytes_per_sec: None,
             mem_cap: None,
             runtime_overhead: DEFAULT_RUNTIME_OVERHEAD,
+            growth_reserve: DEFAULT_GROWTH_RESERVE,
             hot_tier_bytes: None,
             hot_tier_profile: None,
             fast_experts_dir: None,
