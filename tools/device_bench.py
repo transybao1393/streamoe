@@ -5,8 +5,8 @@ over a range of memory caps. Directions: docs/device-bench.md.
     python3 -I tools/device_bench.py info  --out DIR
     python3 -I tools/device_bench.py ssd   --out DIR [--model M]
     python3 -I tools/device_bench.py sweep --out DIR [--model M] [--feature a3b]
-                                           [--caps 3,4,5,6,8,12,16,20] [--reps 2]
-                                           [--precisions 4,3]
+                                           [--caps 3,4,5,6,8,12,16,20] [--reps 5]
+                                           [--precisions 4,3] [--order random|fixed]
 
 `info` writes device.json (chip, RAM, GPU cores, macOS, SSD, power,
 commit). `ssd` reads the model's expert files with F_NOCACHE, the way
@@ -14,11 +14,12 @@ the engine does: sequential 8 MiB blocks and random single experts, each
 with 1 and 6 readers at once (the default prefetch). Every pass reads
 its own data and starts from an emptied page cache (msync
 MS_INVALIDATE, no sudo); the cached fraction is recorded per pass. `sweep` starts a
-fresh `streammoe-serve` per (precision, cap, rep), sends the three
+fresh `streammoe-serve` per (precision, cap, rep), in random order by
+default, sends the three
 standard prompts greedy (docs/benchmarks.md), and records per prompt
 the decode tok/s, time to first token, hot-tier hits, disk MiB per
-token and a hash of the answer, plus the server's peak footprint and
-budget plan. A cap the host can't hold (free + inactive < cap + 1.3
+token and the answer (text and hash), plus the server's peak footprint,
+budget plan, and the free memory and load average before the run. A cap the host can't hold (free + inactive < cap + 1.3
 GiB) is skipped and logged. Results are appended to DIR/sweep.jsonl,
 so an interrupted sweep can rerun with the missing caps.
 
@@ -35,6 +36,7 @@ import json
 import os
 import random
 import re
+import statistics
 import subprocess
 import sys
 import time
@@ -222,6 +224,189 @@ def ask(port, text):
     return content, first, timings
 
 
+# What the drop rule compares. The canary's CPU check is recorded but
+# not used: it varies ±8% on an idle Mac (2026-12-28).
+CANARY_KEYS = ("lm_head_decode", "layer_decode")
+
+
+def build_canary():
+    """tools/chat's gpu_canary (no model): a fixed GPU / CPU check."""
+    cmd = ["cargo", "build", "--release", "--manifest-path", str(REPO / "tools/chat/Cargo.toml"), "--bin", "gpu_canary"]
+    with common.Lock("build", "device_bench gpu_canary"):
+        env = {**os.environ, "CARGO_BUILD_JOBS": os.environ.get("CARGO_BUILD_JOBS", "4")}
+        r = subprocess.run(cmd, cwd=REPO, env=env, capture_output=True, text=True)
+        if r.returncode != 0:
+            sys.exit(f"[bench] gpu_canary build failed:\n{r.stderr[-3000:]}")
+    return REPO / "tools/chat/target/release/gpu_canary"
+
+
+def host_state(canary):
+    """The canary's line, `pmset -g therm`, and the GPU's active
+    frequency when `sudo powermetrics` runs without a password."""
+    st = {"t": time.strftime("%H:%M:%S"), "load_avg": [round(x, 2) for x in os.getloadavg()]}
+    try:
+        r = subprocess.run([str(canary)], capture_output=True, text=True, timeout=60)
+        st["canary"] = json.loads(r.stdout.strip().splitlines()[-1])
+    except Exception as e:  # noqa: BLE001 - recorded, the run goes on
+        st["canary"] = None
+        st["canary_error"] = f"{type(e).__name__}: {e}"
+    r = subprocess.run(["pmset", "-g", "therm"], capture_output=True, text=True)
+    st["therm"] = " ".join(l.strip() for l in r.stdout.splitlines() if l.strip() and "No " not in l) or "none"
+    r = subprocess.run(["sudo", "-n", "powermetrics", "--samplers", "gpu_power", "-n", "1", "-i", "500"],
+                       capture_output=True, text=True)
+    m = re.search(r"GPU HW active frequency: (\d+) MHz", r.stdout)
+    st["gpu_mhz"] = int(m.group(1)) if m else None
+    return st
+
+
+def spin_split(log):
+    """Per request, from the server's cumulative `[spin]` lines: (ns spent
+    spinning, waits ended while spinning, waits that blocked)."""
+    rows = [tuple(int(v) for v in re.findall(r"=(\d+)", l))
+            for l in log.read_text(errors="replace").splitlines() if l.startswith("[spin] ")]
+    prev, out = (0, 0, 0), []
+    for r in rows:
+        out.append(tuple(b - a for a, b in zip(prev, r)))
+        prev = r
+    return out
+
+
+def io_split(log):
+    """Per request, from the server's `[io] pre` / `[io] post` rows
+    (STREAMMOE_SERVE_IO_CSV): decode tokens, engine decode ms and I/O
+    wait ms."""
+    head, rows = None, []
+    for line in log.read_text(errors="replace").splitlines():
+        f = line.split()
+        if line.startswith("[io] header"):
+            head = f[2].split(",")
+        elif line.startswith(("[io] pre", "[io] post")) and head:
+            rows.append(dict(zip(head, (float(x) if x else 0.0 for x in f[2].split(",")))))
+    out = []
+    for pre, post in zip(rows[::2], rows[1::2]):
+        n = post["decode_tokens"] - pre["decode_tokens"]
+        out.append((n, (post["decode_ns"] - pre["decode_ns"]) / 1e6, (post["io_wait_ns"] - pre["io_wait_ns"]) / 1e6))
+    return out
+
+
+def anchor_rest(row):
+    """An anchor run's engine non-I/O ms per token (total over prompts)."""
+    try:
+        return round(split_ms(row)[3], 1)
+    except (KeyError, ZeroDivisionError, TypeError):
+        return None
+
+
+def head_commit():
+    r = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=REPO, capture_output=True, text=True)
+    return r.stdout.strip() or None
+
+
+def anchor_ref(a):
+    """The Mac's saved anchor value for this commit (`anchor`), or exit."""
+    f = Path(a.anchor_ref) if a.anchor_ref else a.out / "anchor-ref.json"
+    if not f.exists():
+        sys.exit(f"[bench] no anchor value at {f}: run `device_bench.py anchor --out DIR` first "
+                 "(5 anchor runs, services stopped)")
+    ref = json.loads(f.read_text())
+    if ref.get("commit") != head_commit():
+        sys.exit(f"[bench] the anchor value is for commit {ref.get('commit')}, this is {head_commit()}: "
+                 "take it again at this commit")
+    return ref
+
+
+def anchor(a):
+    """The Mac's anchor value, once per commit: 5 anchor runs (services
+    stopped), the median engine non-I/O ms per token saved in
+    DIR/anchor-ref.json. A spread over `--anchor-tol` saves nothing."""
+    model = Path(os.path.expanduser(a.model or MODELS.get(a.feature, MODELS["a3b"])))
+    binary = Path(a.bin) if a.bin else common.build(a.feature)
+    prec, cap = (int(a.anchor.split(":")[0]), float(a.anchor.split(":")[1]))
+    canary = None if a.no_canary else build_canary()
+    base = None if a.no_canary else baseline(a, canary)
+    rows = a.out / "anchor-runs.jsonl"
+    rests = []
+    for k in range(1, 6):
+        print(f"[bench] anchor run {k} of 5", flush=True)
+        rests.append(anchor_rest(run(a, binary, model, a.feature, prec, cap, 200 + k, rows, canary, base)))
+    if None in rests:
+        sys.exit(f"[bench] an anchor run failed ({rests}); see {rows} and the server logs")
+    med = statistics.median(rests)
+    spread = (max(rests) - min(rests)) / med
+    print(f"[bench] anchor rest ms/token: {', '.join(f'{x:.1f}' for x in rests)} (median {med:.1f}, "
+          f"spread {spread * 100:.0f}%)", flush=True)
+    if spread > a.anchor_tol:
+        sys.exit(f"[bench] the anchor runs spread {spread * 100:.0f}% (> {a.anchor_tol * 100:.0f}%): "
+                 "the Mac is not steady. Find what runs before the sweep; nothing was saved.")
+    ref = {"rest_ms": round(med, 1), "runs": rests, "precision": prec, "cap": cap, "commit": head_commit(),
+           "taken": time.strftime("%Y-%m-%dT%H:%M:%S")}
+    (a.out / "anchor-ref.json").write_text(json.dumps(ref, indent=1) + "\n")
+    print(f"[bench] saved {a.out / 'anchor-ref.json'}", flush=True)
+
+
+def mark_dropped(rows, runs, why):
+    """Mark the given (prec, cap, rep, started) runs dropped in sweep.jsonl."""
+    keys = {(p, c, r, t) for p, c, r, t in runs}
+    lines = []
+    for line in rows.read_text().splitlines():
+        r = json.loads(line)
+        if (r["precision"], r["cap"], r["rep"], r["started"]) in keys and not r.get("dropped"):
+            r["dropped"] = why
+        lines.append(json.dumps(r))
+    rows.write_text("\n".join(lines) + "\n")
+
+
+def canary_off(st, base, tol):
+    """Which canary numbers are more than `tol` off the idle baseline."""
+    c = (st or {}).get("canary")
+    if not c:
+        return ["no canary"]
+    return [f"{k} {c[k]:.3g} vs {base[k]:.3g}" for k in CANARY_KEYS if abs(c[k] / base[k] - 1) > tol]
+
+
+def canary_median(canary):
+    runs = [host_state(canary)["canary"] for _ in range(5)]
+    runs = [r for r in runs if r]
+    if not runs:
+        sys.exit("[bench] gpu_canary gave no result")
+    base = {k: sorted(r[k] for r in runs)[len(runs) // 2] for k in runs[0]}
+    base["runs"] = runs
+    base["taken"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+    return base
+
+
+def canary(a):
+    """The Mac's idle baseline (`canary --out DIR`): median of 5 canaries
+    on an idle Mac, in DIR/idle-canary.json. Take it once per Mac; each
+    sweep is checked against it (`sweep --idle FILE`)."""
+    base = canary_median(build_canary())
+    (a.out / "idle-canary.json").write_text(json.dumps(base, indent=1) + "\n")
+    print(json.dumps({k: base[k] for k in CANARY_KEYS}))
+
+
+def baseline(a, canary):
+    """The sweep's starting canary, kept in DIR/canary-baseline.json so an
+    interrupted sweep keeps the same reference. With `--idle FILE` (the
+    Mac's idle baseline) a start more than `--canary-tol` off it stops
+    the sweep, and runs are compared with the idle baseline."""
+    f = a.out / "canary-baseline.json"
+    if f.exists():
+        start = json.loads(f.read_text())
+    else:
+        start = canary_median(canary)
+        f.write_text(json.dumps(start, indent=1) + "\n")
+    print(f"[bench] starting canary: {json.dumps({k: start[k] for k in CANARY_KEYS})}", flush=True)
+    if not a.idle:
+        return start
+    idle = json.loads(Path(a.idle).read_text())
+    off = canary_off({"canary": start}, idle, a.canary_tol)
+    if off:
+        f.unlink()
+        sys.exit(f"[bench] the Mac is not as fast as when idle ({'; '.join(off)}): "
+                 "find what runs (Activity Monitor, GPU History) and start again")
+    return idle
+
+
 def sweep(a):
     feature = a.feature
     model = Path(os.path.expanduser(a.model or MODELS.get(feature, MODELS["a3b"])))
@@ -231,39 +416,118 @@ def sweep(a):
         keep.write_bytes(binary.read_bytes())
         keep.chmod(0o755)
         binary = keep
+    canary = None if a.no_canary else build_canary()
+    base = None if a.no_canary else baseline(a, canary)
     rows = a.out / "sweep.jsonl"
     done = set()
     if rows.exists():
         for line in rows.read_text().splitlines():
             r = json.loads(line)
-            done.add((r["feature"], r["precision"], r["cap"], r["rep"]))
+            if not r.get("dropped"):
+                done.add((r["feature"], r["precision"], r["cap"], r["rep"]))
     precisions = [int(p) for p in a.precisions.split(",")]
+    if 3 in precisions and not (model / "root-3bit").exists():
+        print(f"[bench] no {model}/root-3bit: skipping 3-bit (get_model.py --3bit makes it)")
+        precisions.remove(3)
     caps = [float(c) for c in a.caps.split(",")]
-    for prec in precisions:
-        if prec == 3 and not (model / "root-3bit").exists():
-            print(f"[bench] no {model}/root-3bit: skipping 3-bit (get_model.py --3bit makes it)")
+    jobs = [(prec, cap, rep) for prec in precisions for cap in caps for rep in range(1, a.reps + 1)]
+    # Random order by default, so a slow drift (heat, a background job)
+    # spreads over every config instead of landing on the last caps.
+    if a.order == "random":
+        random.Random(a.seed).shuffle(jobs)
+    # The anchor: one fixed config (`--anchor PREC:CAP`) run first and
+    # then after every `--anchor-every` runs, as rep 101, 102, … Its
+    # engine non-I/O time is compared with the Mac's saved value
+    # (`--anchor-ref`); more than `--anchor-tol` off repeats the runs
+    # since the last good anchor. `summary` shows its drift.
+    if a.anchor:
+        ap_, ac_ = a.anchor.split(":")
+        anchor = (int(ap_), float(ac_))
+        with_anchor, k = [], 0
+        for i, job in enumerate(jobs):
+            if i % a.anchor_every == 0:
+                k += 1
+                with_anchor.append((*anchor, 100 + k))
+            with_anchor.append(job)
+        k += 1
+        jobs = with_anchor + [(*anchor, 100 + k)]
+        # A resumed sweep starts with a fresh anchor (rep 1001, 1002, …):
+        # the runs it repeats need one before them.
+        if done:
+            n = 1 + sum(1 for f, p_, c_, r_ in done if r_ > 1000)
+            jobs.insert(0, (*anchor, 1000 + n))
+    regressions = 0
+    ref = anchor_ref(a) if a.anchor else None
+    since, redone = [], 0  # runs since the last good anchor; blocks repeated
+    queue = list(jobs)
+    i = 0
+    while queue:
+        prec, cap, rep = queue.pop(0)
+        i += 1
+        if (feature, prec, cap, rep) in done:
             continue
-        for cap in caps:
-            for rep in range(1, a.reps + 1):
-                key = (feature, prec, cap, rep)
-                if key in done:
-                    continue
-                free = common.free_gib()
-                for _ in range(6):  # the last server's memory takes a moment to return
-                    if free >= cap + 1.3:
-                        break
-                    time.sleep(10)
-                    free = common.free_gib()
-                if free < cap + 1.3:
-                    print(f"[bench] {prec}-bit cap {cap}: skipped, free + inactive {free:.1f} < {cap + 1.3:.1f} GiB")
-                    break
-                run(a, binary, model, feature, prec, cap, rep, rows)
+        free = common.free_gib()
+        for _ in range(6):  # the last server's memory takes a moment to return
+            if free >= cap + 1.3:
+                break
+            time.sleep(10)
+            free = common.free_gib()
+        if free < cap + 1.3:
+            print(f"[bench] {i}/{len(jobs)} {prec}-bit cap {cap:g} r{rep}: skipped, "
+                  f"free + inactive {free:.1f} < {cap + 1.3:.1f} GiB")
+            continue
+        print(f"[bench] run {i} of {len(jobs)}", flush=True)
+        # A run whose canary is off the idle baseline, before or after,
+        # is kept but marked dropped, and repeated (at most 2 more times).
+        # Runs are never picked by their tok/s.
+        for attempt in range(3):
+            row = run(a, binary, model, feature, prec, cap, rep, rows, canary, base)
+            if not row.get("dropped"):
+                break
+            print(f"[bench] dropped ({row['dropped']}); repeating", flush=True)
+            time.sleep(30)
+        regressions += bool(row.get("server_overhead_over"))
+        if rep <= 100:
+            since.append((prec, cap, rep, row["started"]))
+            continue
+        # An anchor: its non-I/O time against the Mac's saved value.
+        rest = anchor_rest(row)
+        off = rest is None or abs(rest / ref["rest_ms"] - 1) > a.anchor_tol
+        if off and since and redone < a.anchor_retries:
+            redone += 1
+            print(f"[bench] anchor rest {rest} ms vs saved {ref['rest_ms']} ms: "
+                  f"repeating the {len(since)} run(s) since the last good anchor", flush=True)
+            mark_dropped(rows, since, f"anchor rest {rest} ms vs {ref['rest_ms']} ms")
+            for j in since:
+                done.discard((feature, *j[:3]))
+            queue = [j[:3] for j in since] + [(prec, cap, rep + 50)] + queue
+            since = []
+        elif off and since:
+            # Still off after the repeats: keep the data, mark the block
+            # unstable and stop.
+            mark_dropped(rows, since, f"unstable: anchor rest {rest} ms vs {ref['rest_ms']} ms after "
+                                      f"{a.anchor_retries} repeats")
+            sys.exit(f"[bench] STOPPED: the anchor is still {rest} ms vs the saved {ref['rest_ms']} ms after "
+                     f"{a.anchor_retries} repeats. The last {len(since)} run(s) are kept in {rows}, marked "
+                     "unstable. Find what changed on the Mac (Activity Monitor, heat, power), then rerun "
+                     "the same command: it repeats the unstable runs.")
+        elif off:
+            sys.exit(f"[bench] STOPPED: the first anchor is {rest} ms vs the saved {ref['rest_ms']} ms. "
+                     "The Mac is not as it was when the anchor value was taken.")
+        else:
+            since, redone = [], 0
+    if regressions:
+        sys.exit(f"[bench] {regressions} run(s) over the server-only limit ({a.server_limit_ms} ms/token)")
 
 
-def run(a, binary, model, feature, prec, cap, rep, rows):
+def run(a, binary, model, feature, prec, cap, rep, rows, canary=None, base=None):
     log = a.out / f"serve-{feature}-{prec}bit-{cap:g}-r{rep}.log"
     extra = ["--precision", str(prec), "--kv", "f32", "--temp", "0", *a.serve_args.split()]
-    row = {"feature": feature, "precision": prec, "cap": cap, "rep": rep, "free_gib_before": round(common.free_gib(), 2)}
+    row = {"feature": feature, "precision": prec, "cap": cap, "rep": rep, "free_gib_before": round(common.free_gib(), 2),
+           "load_avg_before": [round(x, 2) for x in os.getloadavg()], "started": time.strftime("%Y-%m-%dT%H:%M:%S")}
+    if canary:
+        row["host_before"] = host_state(canary)
+    os.environ["STREAMMOE_SERVE_IO_CSV"] = "1"  # the engine's own decode time, per request
     with common.Lock("model", f"device_bench {feature} {prec}-bit cap {cap}"):
         t0 = time.time()
         srv = common.Server(binary, model, cap, a.ctx, a.port, extra, log)
@@ -274,19 +538,46 @@ def run(a, binary, model, feature, prec, cap, rep, rows):
                 row["open_s"] = round(time.time() - t0, 1)
                 row["prompts"] = []
                 for name, text in PROMPTS:
+                    t_send = time.time()
                     content, first, t = ask(a.port, text)
                     row["prompts"].append({
+                        "t_send": round(t_send, 2), "t_done": round(time.time(), 2),
                         "name": name, "tok_s": t.get("predicted_per_second"), "tokens": t.get("predicted_n"),
                         "prompt_tokens": t.get("prompt_n"), "prompt_tok_s": t.get("prompt_per_second"),
                         "first_token_s": round(first, 3) if first else None,
                         "hot_hit_rate": t.get("hot_hit_rate"), "disk_mib_per_token": t.get("disk_mib_per_token"),
                         "answer_sha": hashlib.sha256(content.encode()).hexdigest()[:16],
+                        "answer": content,
                     })
                 row["metrics"] = metrics(a.port)
         except Exception as e:  # keep the row; the log has the details
             row["error"] = f"{type(e).__name__}: {e}"
         finally:
             srv.stop()
+    if canary:
+        row["host_after"] = host_state(canary)
+        off = canary_off(row["host_before"], base, a.canary_tol) + canary_off(row["host_after"], base, a.canary_tol)
+        if off:
+            row["dropped"] = "canary: " + "; ".join(off)
+    # Server-only time per token: the server's decode time less the
+    # engine's (sampling, text, streaming). A few ms at most; more is a
+    # server regression (2026-12-28: a vocabulary copy per token cost
+    # 16-27 ms).
+    if "prompts" in row:
+        spins = spin_split(log)
+        for p, (n, eng, io), sp in zip(row["prompts"], io_split(log), spins or [None] * len(row["prompts"])):
+            if sp and n:
+                p["spin_ms_per_token"] = round(sp[0] / 1e6 / n, 2)
+                p["spin_waits_done"], p["spin_waits_blocked"] = sp[1], sp[2]
+            if n and p["tokens"] and p["tok_s"]:
+                server_ms = p["tokens"] / p["tok_s"] * 1e3
+                p["engine_ms_per_token"] = round(eng / n, 2)
+                p["io_wait_ms_per_token"] = round(io / n, 2)
+                p["server_only_ms_per_token"] = round((server_ms - eng) / n, 2)
+        over = [p["server_only_ms_per_token"] for p in row["prompts"]
+                if p.get("server_only_ms_per_token", 0) > a.server_limit_ms]
+        if over:
+            row["server_overhead_over"] = over
     plan = re.search(r"\[budget\] cap .*", log.read_text(errors="replace"))
     row["plan"] = plan.group(0) if plan else None
     row["guard"] = srv.killed
@@ -298,30 +589,249 @@ def run(a, binary, model, feature, prec, cap, rep, rows):
         hits = " / ".join(f"{(p['hot_hit_rate'] or 0) * 100:.0f}" for p in ps)
         disk = " / ".join(f"{p['disk_mib_per_token'] or 0:.0f}" for p in ps)
         tok = sum(p["tokens"] or 0 for p in ps) / max(1e-9, sum((p["tokens"] or 0) / (p["tok_s"] or 1e9) for p in ps))
+        only = " / ".join(f"{p.get('server_only_ms_per_token', 0):.1f}" for p in ps)
         print(f"[bench] {feature} {prec}-bit cap {cap:g} r{rep}: {tok:.2f} tok/s, "
-              f"hits {hits}%, disk {disk} MiB/tok, "
+              f"hits {hits}%, disk {disk} MiB/tok, server-only {only} ms/tok, "
               f"peak {(m['memory_peak_bytes'] or 0) / GIB:.2f} GiB", flush=True)
+        if row.get("server_overhead_over"):
+            print(f"[bench] REGRESSION: server-only time {row['server_overhead_over']} ms/token "
+                  f"> {a.server_limit_ms} ms", flush=True)
     else:
         print(f"[bench] {feature} {prec}-bit cap {cap:g} r{rep}: FAILED: {row.get('error')}", flush=True)
+    return row
+
+
+def ab(a):
+    """Paired A/B with one server binary: `--arms 'off=;spin500=STREAMMOE_SPIN_WAIT_US=500'`
+    (name=ENV=VALUE,…; empty for none; `ARGS=…` adds server arguments,
+    e.g. `p0=ARGS=--prefetch 0`) at one precision and cap, each arm
+    idle and, with `--cpu-load`, under 2 × `yes`; `--reps` rounds, the
+    arm order rotated each round. Rows in DIR/<arm>-<load>/sweep.jsonl;
+    `ab-summary` pairs them by round."""
+    model = Path(os.path.expanduser(a.model or MODELS.get(a.feature, MODELS["a3b"])))
+    binary = Path(a.bin) if a.bin else common.build(a.feature)
+    canary = None if a.no_canary else build_canary()
+    base = None if a.no_canary else baseline(a, canary)
+    arms = []
+    for spec in a.arms.split(";"):
+        name, _, env = spec.partition("=")
+        envs = dict(e.split("=", 1) for e in env.split(",") if e)
+        for load in (["idle", "cpu"] if a.cpu_load else ["idle"]):
+            arms.append((f"{name}-{load}", envs, load))
+    keys = {k for _, e, _ in arms for k in e if k != "ARGS"}
+    prec, cap = int(a.precisions.split(",")[0]), float(a.caps.split(",")[0])
+    for r in range(1, a.reps + 1):
+        k = (r - 1) % len(arms)
+        for name, envs, load in arms[k:] + arms[:k]:
+            out = a.out / name
+            out.mkdir(parents=True, exist_ok=True)
+            rows = out / "sweep.jsonl"
+            if rows.exists() and any(json.loads(l)["rep"] == r and not json.loads(l).get("dropped")
+                                     for l in rows.read_text().splitlines()):
+                continue
+            for key in keys:
+                os.environ.pop(key, None)
+            os.environ.update({k: v for k, v in envs.items() if k != "ARGS"})
+            hogs = [subprocess.Popen(["yes"], stdout=subprocess.DEVNULL) for _ in range(2)] if load == "cpu" else []
+            try:
+                print(f"[ab] round {r} of {a.reps}: {name}", flush=True)
+                ns = argparse.Namespace(**{**vars(a), "out": out,
+                                           "serve_args": f"{a.serve_args} {envs.get('ARGS', '')}".strip()})
+                run(ns, binary, model, a.feature, prec, cap, r, rows, canary, base)
+            finally:
+                for h in hogs:
+                    h.kill()
+    for key in keys:
+        os.environ.pop(key, None)
+
+
+def split_ms(r):
+    """(server, engine, I/O wait, rest, server-only) ms per token over a
+    run's prompts: total time / total tokens."""
+    ps = r["prompts"]
+    n = sum(p["tokens"] for p in ps)
+    srv = sum(p["tokens"] / p["tok_s"] * 1e3 for p in ps) / n
+    eng = sum(p["engine_ms_per_token"] * p["tokens"] for p in ps) / n
+    io = sum(p["io_wait_ms_per_token"] * p["tokens"] for p in ps) / n
+    return srv, eng, io, eng - io, srv - eng
+
+
+def ab_summary(a):
+    """Each arm against the first, paired by round (both runs kept)."""
+    arms = sorted(d.name for d in a.out.iterdir() if (d / "sweep.jsonl").exists())
+    data = {}
+    for arm in arms:
+        for line in (a.out / arm / "sweep.jsonl").read_text().splitlines():
+            r = json.loads(line)
+            if "prompts" in r and not r.get("dropped"):
+                data[(arm, r["rep"])] = r
+    print("| Arm | Rounds | Server ms/token | Engine | I/O wait | Rest | Server-only | Answers |")
+    print("| --- | --- | --- | --- | --- | --- | --- | --- |")
+    for arm in arms:
+        v = [split_ms(r) for (x, _), r in sorted(data.items()) if x == arm]
+        ans = {tuple(p["answer_sha"] for p in r["prompts"]) for (x, _), r in data.items() if x == arm}
+        print(f"| {arm} | {len(v)} | " + " | ".join(f"{statistics.median(c):.1f}" for c in zip(*v)) + f" | {len(ans)} set(s) |")
+    print()
+    for load in sorted({x.rsplit("-", 1)[1] for x in arms}):
+        group = [x for x in arms if x.endswith("-" + load)]
+        ref = next((x for x in group if x.startswith(a.ref + "-")), group[0])
+        for arm in group:
+            if arm == ref:
+                continue
+            pairs = [(split_ms(data[(ref, n)]), split_ms(data[(arm, n)])) for (x, n) in sorted(data)
+                     if x == arm and (ref, n) in data]
+            d = lambda i: ", ".join(f"{b[i] - p[i]:+.1f}" for p, b in pairs)
+            gain = [(p[0] - b[0]) / p[0] * 100 for p, b in pairs]
+            print(f"{arm} vs {ref}, {len(pairs)} pairs: server {d(0)}; I/O wait {d(2)}; rest {d(3)}; "
+                  f"gain {min(gain):+.1f}% to {max(gain):+.1f}% (median {statistics.median(gain):+.1f}%)")
+    allans = {tuple(p["answer_sha"] for p in r["prompts"]) for r in data.values()}
+    print(f"\nanswers identical across arms: {len(allans) == 1}")
+
+
+PM_FIELDS = {
+    "p_mhz": r"P-Cluster HW active frequency: ([\d.]+) MHz",
+    "e_mhz": r"E-Cluster HW active frequency: ([\d.]+) MHz",
+    "gpu_mhz": r"GPU HW active frequency: ([\d.]+) MHz",
+    "gpu_active_pct": r"GPU HW active residency: +([\d.]+)%",
+    "cpu_mw": r"^CPU Power: ([\d.]+) mW",
+    "gpu_mw": r"^GPU Power: ([\d.]+) mW",
+    "package_mw": r"Combined Power \(CPU \+ GPU \+ ANE\): ([\d.]+) mW",
+}
+
+
+def powermetrics_samples(path):
+    """(end time, {field: value}) per sample of a `powermetrics -i 1000` text file."""
+    out = []
+    for block in path.read_text(errors="replace").split("*** Sampled system activity (")[1:]:
+        head = block.split(")", 1)[0]
+        t = time.mktime(time.strptime(head.rsplit(" ", 1)[0], "%a %b %d %H:%M:%S %Y"))
+        vals = {}
+        for k, pat in PM_FIELDS.items():
+            m = re.search(pat, block, re.M)
+            if m:
+                vals[k] = float(m.group(1))
+        out.append((t, vals))
+    return out
+
+
+def power(a):
+    """CPU / GPU clocks and power per arm: the `powermetrics` samples
+    (`--powermetrics FILE`) that fall inside each arm's decoding prompts
+    (t_send .. t_done of every prompt row under DIR), medians; with the
+    spin time per token where the server logged it."""
+    samples = powermetrics_samples(Path(os.path.expanduser(a.powermetrics)))
+    print(f"| Arm | Samples | P-cluster MHz | E-cluster MHz | GPU MHz | GPU active % | CPU mW | GPU mW | Package mW | Spin ms/token |")
+    print("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |")
+    for rows in sorted(a.out.glob("*/sweep.jsonl")) + sorted(a.out.glob("sweep.jsonl")):
+        windows, spin = [], []
+        for line in rows.read_text().splitlines():
+            r = json.loads(line)
+            for p in r.get("prompts", []):
+                if "t_send" in p:
+                    windows.append((p["t_send"], p["t_done"]))
+                if "spin_ms_per_token" in p:
+                    spin.append(p["spin_ms_per_token"])
+        # a sample covers the second before its time stamp
+        got = [v for t, v in samples if any(s0 <= t - 1 and t <= s1 + 1 for s0, s1 in windows)]
+        med = lambda k: (f"{statistics.median(v[k] for v in got if k in v):.0f}"
+                         if any(k in v for v in got) else "–")
+        name = rows.parent.name if rows.parent != a.out else a.out.name
+        print(f"| {name} | {len(got)} | " + " | ".join(med(k) for k in PM_FIELDS)
+              + f" | {statistics.median(spin):.2f} |" if spin else f"| {name} | {len(got)} | "
+              + " | ".join(med(k) for k in PM_FIELDS) + " | – |")
+
+
+def run_tok_s(r):
+    ps = r["prompts"]
+    return sum(p["tokens"] for p in ps) / sum(p["tokens"] / p["tok_s"] for p in ps)
+
+
+def print_anchor(feat, prec, cap, rows):
+    """The anchor config's non-I/O ms per token in session order: the
+    host's drift."""
+    ok = [r for r in sorted(rows, key=lambda r: r["started"]) if anchor_rest(r) is not None]
+    if not ok:
+        return
+    rest = [anchor_rest(r) for r in ok]
+    med = statistics.median(rest)
+    print(f"Anchor {feat} {prec}-bit {cap:g} GiB, rest ms/token of {len(ok)} runs in session order: "
+          + ", ".join(f"{t:.1f}" for t in rest)
+          + f" (median {med:.1f}, spread {(max(rest) - min(rest)) / med * 100:.0f}%)\n")
+
+
+def summary(a):
+    """Per (feature, precision, cap): kept runs, median and spread of the
+    three-prompt tok/s, hits and disk; how many runs were dropped."""
+    rows = [json.loads(l) for l in (a.out / "sweep.jsonl").read_text().splitlines()]
+    groups = {}
+    for r in rows:
+        groups.setdefault((r["feature"], r["precision"], r["cap"]), []).append(r)
+    anchors = []
+    print("| Model | Bits | Cap GiB | Runs kept | Dropped | tok/s median | min–max | sd | Hits | Disk MiB/token | Peak GiB |")
+    print("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |")
+    for (feat, prec, cap), rs in sorted(groups.items()):
+        anchors += [((feat, prec, cap), r) for r in rs if r["rep"] > 100]
+        rs = [r for r in rs if r["rep"] <= 100]
+        if not rs:
+            continue
+        kept = [r for r in rs if "prompts" in r and not r.get("dropped")]
+        tok, hits, disk = [], [], []
+        for r in kept:
+            ps = r["prompts"]
+            tok.append(sum(p["tokens"] for p in ps) / sum(p["tokens"] / p["tok_s"] for p in ps))
+            hits.append(sum(p["hot_hit_rate"] or 0 for p in ps) / len(ps))
+            disk.append(sum(p["disk_mib_per_token"] or 0 for p in ps) / len(ps))
+        if not tok:
+            print(f"| {feat} | {prec} | {cap:g} | 0 | {len(rs)} | | | | | | |")
+            continue
+        sd = statistics.stdev(tok) if len(tok) > 1 else 0.0
+        peak = max((r["metrics"]["memory_peak_bytes"] or 0) / GIB for r in kept)
+        print(f"| {feat} | {prec} | {cap:g} | {len(kept)} | {len(rs) - len(kept)} | {statistics.median(tok):.2f} | "
+              f"{min(tok):.2f}–{max(tok):.2f} | {sd:.2f} | {statistics.median(hits) * 100:.0f}% | "
+              f"{statistics.median(disk):.0f} | {peak:.2f} |")
+    print()
+    for key in sorted({k for k, _ in anchors}):
+        print_anchor(*key, [r for k, r in anchors if k == key])
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("what", choices=["info", "ssd", "sweep"])
+    ap.add_argument("what", choices=["info", "ssd", "canary", "anchor", "sweep", "summary", "ab", "ab-summary", "power"])
     ap.add_argument("--out", required=True, type=Path, help="results folder (created)")
     ap.add_argument("--model", help="model folder [~/models/qwen3-6-35b-a3b for a3b]")
     ap.add_argument("--feature", default="a3b", help="build feature: a3b, nh, q4 [a3b]")
     ap.add_argument("--bin", help="a built streammoe-serve with the feature (skips the build)")
     ap.add_argument("--caps", default="3,4,5,6,8,12,16,20", help="caps in GiB, low to high")
     ap.add_argument("--precisions", default="4,3")
-    ap.add_argument("--reps", type=int, default=2)
+    ap.add_argument("--reps", type=int, default=5)
+    ap.add_argument("--order", choices=["random", "fixed"], default="random",
+                    help="run order of the (precision, cap, rep) jobs [random]")
+    ap.add_argument("--seed", type=int, default=1, help="seed of the random order [1]")
     ap.add_argument("--ctx", type=int, default=4096)
     ap.add_argument("--port", type=int, default=8098)
     ap.add_argument("--serve-args", default="", help="extra streammoe-serve arguments")
     ap.add_argument("--experts", type=int, default=256, help="experts per layer file (ssd) [256]")
+    ap.add_argument("--canary-tol", type=float, default=0.10,
+                    help="drop and repeat a run whose canary is this far off the idle baseline [0.10]")
+    ap.add_argument("--no-canary", action="store_true", help="skip the canary (and the rejection rule)")
+    ap.add_argument("--idle", help="the Mac's idle baseline (idle-canary.json from `canary`)")
+    ap.add_argument("--anchor", default="4:4", help="anchor config PREC:CAP, run through the session; '' for none [4:4]")
+    ap.add_argument("--anchor-every", type=int, default=10, help="runs between anchor runs [10]")
+    ap.add_argument("--anchor-ref", help="the Mac's anchor value for this commit (`anchor` writes "
+                    "anchor-ref.json); sweep needs it unless --anchor ''")
+    ap.add_argument("--anchor-tol", type=float, default=0.10,
+                    help="repeat the runs since the last good anchor if an anchor's rest is this far off [0.10]")
+    ap.add_argument("--anchor-retries", type=int, default=2, help="repeats per block of runs [2]")
+    ap.add_argument("--arms", default="off=", help="ab: name=ENV=VALUE,…;name2=… [off=]")
+    ap.add_argument("--cpu-load", action="store_true", help="ab: also run every arm under 2 x yes")
+    ap.add_argument("--powermetrics", default="~/powermetrics-spin.txt", help="power: the powermetrics text file")
+    ap.add_argument("--ref", default="off", help="ab-summary: the arm the others are paired with [off]")
+    ap.add_argument("--server-limit-ms", type=float, default=2.0,
+                    help="fail the sweep if the server adds more than this per token to the engine [2]")
     a = ap.parse_args()
     a.out.mkdir(parents=True, exist_ok=True)
-    {"info": info, "ssd": ssd, "sweep": sweep}[a.what](a)
+    {"info": info, "ssd": ssd, "canary": canary, "anchor": anchor, "sweep": sweep, "summary": summary,
+     "ab": ab, "ab-summary": ab_summary, "power": power}[a.what](a)
 
 
 if __name__ == "__main__":
