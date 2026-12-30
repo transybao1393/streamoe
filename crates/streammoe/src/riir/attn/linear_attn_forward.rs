@@ -2541,23 +2541,28 @@ pub(in crate::riir) fn moe_dispatch_per_token(
             //    Hoist disjoint-slice array outside the rayon closure
             //    so the closure captures `[&mut [u8]; MAX_K]` (Send)
             //    instead of `&mut MoeBuffers` (which it can't).
+            //    No misses (every expert hot or prefetched): skip the
+            //    pool, whose wake-up alone costs ~40 µs a layer.
             let mut dsts = moe.data_synced_slots_mut_array(buffer_pool);
-            pool.install(
-                || -> Result<(), crate::riir::io::expert_io::ExpertIoError> {
-                    dsts[..k]
-                        .par_iter_mut()
-                        .enumerate()
-                        .try_for_each(|(slot, dst)| {
-                            if hot_bind[slot].is_none() && data_set_per_slot[slot] == SlotSource::Synced
-                            {
-                                let expert_idx = indices[slot] as usize;
-                                expert_files.read_expert_disk(layer_idx, expert_idx, *dst)
-                            } else {
-                                Ok(())
-                            }
-                        })
-                },
-            )?;
+            let misses = (0..k).any(|s| hot_bind[s].is_none() && data_set_per_slot[s] == SlotSource::Synced);
+            if misses {
+                pool.install(
+                    || -> Result<(), crate::riir::io::expert_io::ExpertIoError> {
+                        dsts[..k]
+                            .par_iter_mut()
+                            .enumerate()
+                            .try_for_each(|(slot, dst)| {
+                                if hot_bind[slot].is_none() && data_set_per_slot[slot] == SlotSource::Synced
+                                {
+                                    let expert_idx = indices[slot] as usize;
+                                    expert_files.read_expert_disk(layer_idx, expert_idx, *dst)
+                                } else {
+                                    Ok(())
+                                }
+                            })
+                    },
+                )?;
+            }
             // 3a. Wait for the prefetch slots this layer binds (wrong
             //     guesses keep reading in the background). A slot that
             //     failed is read synchronously instead.

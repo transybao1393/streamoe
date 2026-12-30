@@ -525,8 +525,10 @@ fn moe_dispatch_multi(
                 reads.push((union[u] as usize, slot_bytes(s)));
             }
         }
-        pool.install(|| reads.par_iter_mut().try_for_each(|(e, dst)| experts.read_expert_disk(layer_idx, *e, dst)))
-            .map_err(|_| RsError::EvalFailed)?;
+        if !reads.is_empty() {
+            pool.install(|| reads.par_iter_mut().try_for_each(|(e, dst)| experts.read_expert_disk(layer_idx, *e, dst)))
+                .map_err(|_| RsError::EvalFailed)?;
+        }
         for u in 0..union.len() {
             if let Source::Prefetched(b) = source[u] {
                 if !prefetch.wait_slot(layer_idx, b) {
