@@ -83,7 +83,7 @@ fn combine_kernel_name() -> &'static str {
 /// path. Variants without a shared expert (OLMoE) use the sibling
 /// that drops the `sigmoid(gate) * shared_out` term instead of
 /// relying on a zeroed `shared_out`.
-fn combine_flat_kernel_name() -> &'static str {
+pub(crate) fn combine_flat_kernel_name() -> &'static str {
     if VARIANT.has_shared_expert() {
         "moe_combine_residual_flat"
     } else {
@@ -1483,6 +1483,7 @@ fn encode_matvec_experts(
 }
 
 /// Encode the flat-buffer variant of moe_combine_residual.
+#[allow(clippy::too_many_arguments)]
 fn encode_combine_flat(
     enc: &metal::ComputeCommandEncoderRef,
     pipeline: &ComputePipelineState,
@@ -1494,12 +1495,28 @@ fn encode_combine_flat(
     dim: u32,
     k: u32,
 ) {
+    encode_combine_flat_at(enc, pipeline, h_mid, shared_out, hidden_out, expert_out_flat, (params, 0), dim, k);
+}
+
+/// [`encode_combine_flat`] with the params at a byte offset.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_combine_flat_at(
+    enc: &metal::ComputeCommandEncoderRef,
+    pipeline: &ComputePipelineState,
+    h_mid: &BufferRef,
+    shared_out: &BufferRef,
+    hidden_out: &BufferRef,
+    expert_out_flat: &Buffer,
+    (params, params_off): (&Buffer, NSUInteger),
+    dim: u32,
+    k: u32,
+) {
     enc.set_compute_pipeline_state(pipeline);
     enc.set_buffer(0, Some(h_mid), 0);
     enc.set_buffer(1, Some(shared_out), 0);
     enc.set_buffer(2, Some(hidden_out), 0);
     enc.set_buffer(3, Some(expert_out_flat), 0);
-    enc.set_buffer(4, Some(params), 0);
+    enc.set_buffer(4, Some(params), params_off);
     enc.set_bytes(5, 4, (&dim as *const u32).cast());
     enc.set_bytes(6, 4, (&k as *const u32).cast());
     let tgs = (dim + 255) / 256;

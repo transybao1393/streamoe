@@ -774,6 +774,40 @@ pub(in crate::riir) fn full_attn_layer_forward(
     Ok(())
 }
 
+/// [`full_attn_layer_forward`] for a layer of the decode chain
+/// (prototype B, [`crate::riir::moe::chain`]). CMD1 is committed and
+/// waited for (the host attention step needs its q / k / v; the wait
+/// also covers the chained layers queued before it); CMD2+3, the GPU
+/// router, the experts and the combine then go into one command
+/// buffer, committed without waiting and pushed onto `deferred`.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::riir) fn full_attn_layer_forward_chained(
+    metal: &mut MetalContext,
+    gpu: &GpuLayerCtx<'_>,
+    moe: &MoeBuffers,
+    deferred: &mut crate::riir::moe::deferred::DeferredRing,
+    chain: &mut crate::riir::moe::chain::ChainState,
+    layer_idx: usize,
+    pos: [i32; 3],
+    k_active: usize,
+    kv_state: &mut KvCache,
+    prev_layer_chained: bool,
+    chain_next_norm_off: Option<u64>,
+) -> Result<(), LayerForwardError> {
+    let queue = metal.queue_clone();
+    let cmdbuf = queue.new_command_buffer();
+    encode_full_attn_cmd1(metal, cmdbuf, gpu, layer_idx, prev_layer_chained)?;
+    metal.commit_and_wait_labeled_with(cmdbuf, "full_attn.cmd1", || {});
+    let (gpu_attn_args, o_proj) = full_attn_host_attention(gpu, layer_idx, pos, kv_state)?;
+    let cmdbuf = queue.new_command_buffer();
+    crate::riir::attn::linear_attn_forward::encode_post_attention(metal, cmdbuf, gpu, layer_idx, o_proj, gpu_attn_args)?;
+    chain.encode_moe(cmdbuf, gpu, moe, layer_idx, k_active, chain_next_norm_off)?;
+    cmdbuf.commit();
+    crate::riir::backend::gpu::gpu_timing::mark("commit:chain.layer");
+    deferred.push_chain(cmdbuf.to_owned(), layer_idx as i32, k_active)?;
+    Ok(())
+}
+
 /// Batched full-attention layer forward for chunked prefill.
 ///
 /// The pre-MoE half — input norm, Q/K/V projections, the per-head

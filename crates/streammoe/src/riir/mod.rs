@@ -357,6 +357,11 @@ pub struct RsCtx<B: Backend = MetalBackend> {
     /// `RsCtx` here is what eliminates the cross-Ctx NaN bug class
     /// (see [`deferred`] module docs).
     deferred: DeferredRing,
+    /// Decode chain (prototype B, `STREAMMOE_CHAIN`, read at open):
+    /// GPU routing, experts in the layer's command buffer. Built at
+    /// the first decode token; see [`moe::chain`].
+    chain_mode: moe::chain::ChainMode,
+    chain: Option<moe::chain::ChainState>,
     /// Persistent GPU LM head dispatcher. Lazily built by
     /// [`Self::ensure_linear_resources`] alongside the other GPU
     /// resources. Replaces the per-token `lm_head_cpu` call (which
@@ -1181,6 +1186,8 @@ impl RsCtx<MetalBackend> {
             head_tail_scratch: None,
             embed_rows: None,
             deferred: DeferredRing::new(),
+            chain_mode: moe::chain::ChainMode::from_env(),
+            chain: None,
             lm_head_gpu: None,
             io_pool,
             attn_pool,
@@ -1264,7 +1271,20 @@ impl RsCtx<MetalBackend> {
         let hot = HotTier::new(&device, capacity, expert_size, v.num_layers, v.num_experts)
             .map_err(|e| RsError::OverBudget { detail: e.to_string() })?;
         let range = self.layer_range.clone();
-        let seed: Vec<(usize, usize)> = if capacity >= range.len() * v.num_experts {
+        // Test mode for the decode chain on small hosts: seed the first
+        // N layers of the range whole (as many as fit) instead of from
+        // the profile, so those layers chain (`STREAMMOE_CHAIN`).
+        let seed_layers: Option<usize> =
+            std::env::var("STREAMMOE_HOT_SEED_LAYERS").ok().and_then(|s| s.parse().ok());
+        let seed: Vec<(usize, usize)> = if let Some(n) = seed_layers.filter(|_| capacity < range.len() * v.num_experts) {
+            let n = n.min(capacity / v.num_experts);
+            range
+                .clone()
+                .filter(|&l| self.experts.has_layer(l))
+                .take(n)
+                .flat_map(|l| (0..v.num_experts).map(move |e| (l, e)))
+                .collect()
+        } else if capacity >= range.len() * v.num_experts {
             // Mode B: every expert of the range fits — load them all
             // now, so the tier never misses.
             range
@@ -1292,6 +1312,14 @@ impl RsCtx<MetalBackend> {
                 None => Vec::new(),
             }
         };
+        if seed_layers.is_some() {
+            // Keep the seeded layers whole through prefill misses.
+            for &(l, e) in &seed {
+                if e == 0 {
+                    hot.pin_layer(l);
+                }
+            }
+        }
         self.experts.attach_hot_tier(hot);
         // Seed reads go through `read_expert_disk`, which offers each
         // blob to the (not yet full) tier.
@@ -2545,6 +2573,33 @@ impl RsCtx<MetalBackend> {
             }
         }
         out
+    }
+
+    /// Decode layers the last `eval_token` ran through the decode
+    /// chain (prototype B, `STREAMMOE_CHAIN`); 0 with the chain off.
+    pub fn decode_chained_layers(&self) -> usize {
+        self.chain.as_ref().map_or(0, moe::chain::ChainState::last_chained)
+    }
+
+    /// Build the decode chain's state at the first decode token when
+    /// `STREAMMOE_CHAIN` asks for it and the setup supports it: the
+    /// variant's dispatch ([`moe::chain::variant_supported`]) and
+    /// experts read either from the hot tier or from mmap'd files.
+    fn ensure_chain(&mut self) -> Result<(), RsError> {
+        if self.chain.is_some() || self.chain_mode == moe::chain::ChainMode::Off {
+            return Ok(());
+        }
+        let layout = self.experts.layout();
+        let mmap = self.prefetch.mode().is_mmap();
+        if !moe::chain::variant_supported(layout) || !(mmap || self.experts.hot_tier().is_some()) {
+            eprintln!("[chain] STREAMMOE_CHAIN set but this setup has no chained form; off");
+            self.chain_mode = moe::chain::ChainMode::Off;
+            return Ok(());
+        }
+        let mode = self.chain_mode;
+        let state = moe::chain::ChainState::new(self.metal_mut()?, mode, layout).map_err(|_| RsError::InitFailed)?;
+        self.chain = Some(state);
+        Ok(())
     }
 
     fn ensure_linear_resources(&mut self) -> Result<(), RsError> {
@@ -4074,6 +4129,7 @@ impl RsCtx<MetalBackend> {
 
         self.ensure_linear_resources()?;
         self.lend_idle_to_hot_tier();
+        self.ensure_chain()?;
         let k_active = self.k_active;
         let expert_io_mode = self.expert_io_mode;
         let range = self.layer_range.clone();
@@ -4094,6 +4150,7 @@ impl RsCtx<MetalBackend> {
             io_pool,
             attn_pool,
             prefetch,
+            chain,
             ..
         } = self;
         let backend = backend.as_mut().expect("ensure_linear_resources");
@@ -4149,6 +4206,9 @@ impl RsCtx<MetalBackend> {
         // 5d-8) so the drained N-2 dispatch is always chained — no
         // host readback needed during the loop.
         let mut prev_layer_chained = false;
+        if let Some(c) = chain.as_mut() {
+            c.refresh(experts, prefetch.mode().is_mmap(), range.clone());
+        }
         gpu_capture::decode_begin_token();
         for layer_idx in range.clone() {
             if let Some(cfg) = gpu_capture::config() {
@@ -4193,7 +4253,9 @@ impl RsCtx<MetalBackend> {
             // turns it off) moves it after the commit of the
             // layer's first command buffer (see `attn_first_from_env`).
             let attn_first = prefetch.attn_first();
-            if !attn_first {
+            let is_full = v.layer_kind(layer_idx) == variants::LayerKind::FullAttn;
+            let chained = chain.as_ref().is_some_and(|c| c.chains(layer_idx, is_full));
+            if !attn_first && !chained {
                 attn::linear_attn_forward::layer_prefetch(
                     prefetch,
                     moe_buffers,
@@ -4217,8 +4279,47 @@ impl RsCtx<MetalBackend> {
             let chain_next_norm_off =
                 chain_next.then(|| layer_caches[layer_idx + 1].input_layernorm_w);
 
-            let is_full = v.layer_kind(layer_idx) == variants::LayerKind::FullAttn;
-            if is_full {
+            if chained {
+                let chain = chain.as_mut().expect("chained");
+                let layer_ctx = backend::gpu::gpu_ctx::GpuLayerCtx {
+                    wf,
+                    wf_buf,
+                    layer_cache: &layer_caches[layer_idx],
+                    buffers: linear_buffers,
+                    buffer_pool,
+                    expert_io_mode,
+                    attn_pool: attn_pool.as_ref(),
+                };
+                if is_full {
+                    let kv_state = full_kv_mut(layer_states, layer_idx)?;
+                    attn::full_attn_forward::full_attn_layer_forward_chained(
+                        metal,
+                        &layer_ctx,
+                        moe_buffers,
+                        deferred,
+                        chain,
+                        layer_idx,
+                        rope_pos,
+                        k_active,
+                        kv_state,
+                        prev_layer_chained,
+                        chain_next_norm_off,
+                    )
+                } else {
+                    attn::linear_attn_forward::linear_attn_layer_forward_chained(
+                        metal,
+                        &layer_ctx,
+                        moe_buffers,
+                        deferred,
+                        chain,
+                        layer_idx,
+                        k_active,
+                        prev_layer_chained,
+                        chain_next_norm_off,
+                    )
+                }
+                .map_err(|_| RsError::EvalFailed)?;
+            } else if is_full {
                 let kv_state = full_kv_mut(layer_states, layer_idx)?;
                 let layer_ctx = backend::gpu::gpu_ctx::GpuLayerCtx {
                     wf,
@@ -4352,6 +4453,10 @@ impl RsCtx<MetalBackend> {
                     .forward(metal, wf_buf, &hidden_normed, logits)
                     .map_err(|_| RsError::EvalFailed)?;
             }
+        }
+        // Every command buffer of the token has completed.
+        if let Some(c) = chain.as_mut() {
+            c.after_token(experts, prefetch, k_active);
         }
 
         Ok(())

@@ -60,3 +60,26 @@ pub fn record(layer: usize, picks: &[i32]) {
     let _ = writeln!(out);
     let _ = out.flush();
 }
+
+/// Opt-in raw router input dump (`STREAMMOE_GATE_DUMP=<path>`), for
+/// checking the decode chain's GPU router against the CPU one on real
+/// logits (`tests/chain_route.rs`). Each CPU-routed dispatch appends
+/// one record of little-endian f32s: the `num_experts` gate logits,
+/// then the pre-sigmoid shared-gate score (read only when dumping).
+pub fn dump_gate(logits: &[f32], shared_gate: impl FnOnce() -> f32) {
+    static D: OnceLock<Option<Mutex<BufWriter<File>>>> = OnceLock::new();
+    let Some(d) = D
+        .get_or_init(|| {
+            let path = std::env::var_os("STREAMMOE_GATE_DUMP")?;
+            Some(Mutex::new(BufWriter::new(File::create(&path).ok()?)))
+        })
+        .as_ref()
+    else {
+        return;
+    };
+    let mut out = d.lock().unwrap();
+    for x in logits.iter().copied().chain(std::iter::once(shared_gate())) {
+        let _ = out.write_all(&x.to_le_bytes());
+    }
+    let _ = out.flush();
+}

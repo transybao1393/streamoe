@@ -1252,6 +1252,34 @@ pub fn linear_attn_layer_forward(
     )
 }
 
+/// [`linear_attn_layer_forward`] for a layer of the decode chain
+/// (prototype B, [`crate::riir::moe::chain`]): CMD1, CMD2+3, the GPU
+/// router, the experts and the combine in one command buffer,
+/// committed without waiting and pushed onto `deferred`. No prefetch:
+/// a chained layer's experts are all resident.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::riir) fn linear_attn_layer_forward_chained(
+    metal: &mut MetalContext,
+    gpu: &GpuLayerCtx<'_>,
+    moe: &MoeBuffers,
+    deferred: &mut crate::riir::moe::deferred::DeferredRing,
+    chain: &mut crate::riir::moe::chain::ChainState,
+    layer_idx: usize,
+    k_active: usize,
+    prev_layer_chained: bool,
+    chain_next_norm_off: Option<u64>,
+) -> Result<(), LayerForwardError> {
+    let queue = metal.queue_clone();
+    let cmdbuf = queue.new_command_buffer();
+    let o_proj = encode_linear_attn_cmd1(metal, cmdbuf, gpu, layer_idx, prev_layer_chained)?;
+    encode_post_attention(metal, cmdbuf, gpu, layer_idx, o_proj, None)?;
+    chain.encode_moe(cmdbuf, gpu, moe, layer_idx, k_active, chain_next_norm_off)?;
+    cmdbuf.commit();
+    crate::riir::backend::gpu::gpu_timing::mark("commit:chain.layer");
+    deferred.push_chain(cmdbuf.to_owned(), layer_idx as i32, k_active)?;
+    Ok(())
+}
+
 /// CMD1 of [`linear_attn_layer_forward`] — input norm (unless the
 /// previous layer chained it), projections, conv, gated delta-net step
 /// — encoded into `cmdbuf` without committing. The recurrence state
@@ -2135,6 +2163,9 @@ pub(in crate::riir) fn finish_post_attention(
 
     // ── CPU: MoE router on the gate logits ───────────────────────
     let mut scores = read_buffer_to_vec(buffer_pool.handle(buffers.gate_logits), v.num_experts);
+    crate::riir::io::routing_trace::dump_gate(&scores, || {
+        read_buffer_to_vec(buffer_pool.handle(buffers.shared_gate), 1)[0]
+    });
     let mut routing_indices = vec![0i32; k_active];
     let mut routing_weights = vec![0f32; k_active];
     moe_router_cpu(

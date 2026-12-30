@@ -1,3 +1,4 @@
+pub mod chain;
 pub mod cogito_moe_gpu;
 pub mod deferred;
 pub mod expert_forward;

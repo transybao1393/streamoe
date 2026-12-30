@@ -74,6 +74,9 @@ use crate::riir::{RsCtx, RsError};
 ///
 /// Going deeper would need a third prefetch set + another layer of
 /// pipeline for diminishing returns.
+/// Timeline label of a decode-chain layer's command buffer.
+pub(crate) const CHAIN_LABEL: &str = "chain.layer";
+
 pub struct DeferredRing {
     states: VecDeque<DeferredState>,
 }
@@ -125,6 +128,25 @@ impl DeferredRing {
             mode: DeferredMode::Gpu,
             layer_idx,
             actual_k,
+            label: None,
+        })
+    }
+
+    /// [`Self::push_gpu`] for a decode-chain layer (prototype B): the
+    /// command buffer holds the layer's attention as well as its
+    /// experts, and is traced as `chain.layer`.
+    pub(crate) fn push_chain(
+        &mut self,
+        cmd_buffer: metal::CommandBuffer,
+        layer_idx: i32,
+        actual_k: usize,
+    ) -> Result<(), DeferredError> {
+        self.push(DeferredState {
+            cmd_buffer,
+            mode: DeferredMode::Gpu,
+            layer_idx,
+            actual_k,
+            label: Some(CHAIN_LABEL),
         })
     }
 
@@ -205,6 +227,9 @@ pub struct DeferredState {
     /// Number of experts in the active dispatch. Read by the CPU-
     /// combine path to know how many `bufs.out[k]` slots to read.
     actual_k: usize,
+    /// Timeline label when it is waited, if not the default
+    /// (`chain.layer`: a decode-chain layer's whole command buffer).
+    label: Option<&'static str>,
 }
 
 /// Errors from the deferred-experts state machine.
@@ -300,6 +325,7 @@ pub(crate) fn gpu_batched_experts_begin(
         mode,
         layer_idx,
         actual_k: actual_k as usize,
+            label: None,
     })?;
     Ok(())
 }
@@ -357,6 +383,7 @@ pub(crate) fn gpu_batched_experts_begin_mmap(
         mode: DeferredMode::Gpu,
         layer_idx,
         actual_k: actual_k as usize,
+            label: None,
     })?;
     Ok(())
 }
@@ -388,7 +415,7 @@ pub(crate) fn complete_deferred_experts_into(
     };
     let t0 = std::time::Instant::now();
     state.cmd_buffer.wait_until_completed();
-    metal.record_wait("moe.experts", &state.cmd_buffer, t0.elapsed().as_nanos() as u64);
+    metal.record_wait(state.label.unwrap_or("moe.experts"), &state.cmd_buffer, t0.elapsed().as_nanos() as u64);
     match state.mode {
         DeferredMode::Gpu => {
             hidden_out.copy_from_slice(&bufs.moe_hidden_to_vec(buffer_pool));
@@ -428,7 +455,7 @@ pub(crate) fn complete_deferred_experts_chained(
     };
     let t0 = std::time::Instant::now();
     state.cmd_buffer.wait_until_completed();
-    metal.record_wait("moe.experts_chained", &state.cmd_buffer, t0.elapsed().as_nanos() as u64);
+    metal.record_wait(state.label.unwrap_or("moe.experts_chained"), &state.cmd_buffer, t0.elapsed().as_nanos() as u64);
     Ok(())
 }
 
@@ -504,7 +531,7 @@ fn cpu_combine(
 pub(crate) fn discard_deferred_experts_in(ring: &mut DeferredRing) {
     while let Some(state) = ring.pop_oldest() {
         state.cmd_buffer.wait_until_completed();
-        gpu_timing::record("moe.experts_discard", &state.cmd_buffer);
+        gpu_timing::record(state.label.unwrap_or("moe.experts_discard"), &state.cmd_buffer);
     }
 }
 
