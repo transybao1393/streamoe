@@ -188,6 +188,153 @@ rep.
 
 Send it after 1.1, and again when everything is done.
 
+## Part 1b: decode attention (step A2), one session
+
+The new CPU decode attention (`7fec2fe`) serves the 8 query heads of a
+KV head together on NEON; on the M3 Pro one layer runs 5–9× faster.
+This session measures it on the Studio against `871c010` (the build of
+Part 1): at 20 GiB, where the Studio trace put long answers' slowdown
+in attention, and at 4 GiB after 8K and 32K prompts. It also checks
+decode against MLX token by token, and takes one GPU timeline of the
+new build. The new build also skips the expert-read pool when a layer
+has no misses (step A, ~40 µs a layer at 100% hits), so the short
+answers at 20 GiB get a third arm, `a2` (`7fec2fe`, before step A).
+
+| Step | What | Time |
+| --- | --- | --- |
+| 1b.0 | Setup, three builds | 10 min |
+| 1b.1 | 20 GiB short answers, 5 rounds of 3 arms | 5 min |
+| 1b.2 | 20 GiB 1500-token answers, 5 pairs | 13 min |
+| 1b.3 | GPU timeline, new build, 20 GiB, 1500-token answers | 3 min |
+| 1b.4 | Decode against MLX (builds the test first) | 10 min |
+| 1b.5 | 4 GiB after 8K and 32K prompts, 3 pairs | 24 min |
+| 1b.6 | Send | 1 min |
+
+About an hour in all. If the session must stay near 30 minutes, run
+1b.0–1b.4, send (1b.6), and run 1b.5 in a later session: it is the
+longest and the M3 Pro already measured it (4.2 → 6.7 tok/s after 8K,
+1.7 → 4.3–5.3 after 32K).
+
+### 1b.0 Setup
+
+Section A as in Part 1: services stopped, browsers and IDEs quit, Time
+Machine and Spotlight off, Low Power Mode off, on power. Then:
+
+```bash
+conda activate streammoe
+cd ~/streamoe
+git fetch && git checkout option-c && git pull
+D=m4max-studio-36; R=~/streammoe-results/$D-a2; mkdir -p $R
+git log -1 --format='%h %s' | tee $R/notes.txt
+git worktree add ~/streamoe-871c010 871c010
+git worktree add ~/streamoe-7fec2fe 7fec2fe
+for w in ~/streamoe-871c010 ~/streamoe-7fec2fe ~/streamoe; do
+  cargo build --release --manifest-path $w/tools/serve/Cargo.toml --no-default-features --features a3b || break
+done
+cp ~/streamoe-871c010/tools/serve/target/release/streammoe-serve $R/serve-old
+cp ~/streamoe-7fec2fe/tools/serve/target/release/streammoe-serve $R/serve-a2
+cp tools/serve/target/release/streammoe-serve $R/serve-new
+ls -l $R/serve-old $R/serve-a2 $R/serve-new
+```
+
+The three builds must all be there before going on. The arms name
+their server with `BIN=` (an `ab` arm is `name=BIN=path`, arms
+separated by `;`, the whole list in double quotes):
+
+```bash
+A2="old=BIN=$R/serve-old;new=BIN=$R/serve-new"
+A3="old=BIN=$R/serve-old;a2=BIN=$R/serve-a2;new=BIN=$R/serve-new"
+```
+
+`ab-summary --ref old` pairs every arm with `old` by round. `--ref`
+takes the arm's name without the load (`old`, not `old-idle`); an
+unknown name is an error.
+
+### 1b.1 Short answers at 20 GiB
+
+```bash
+caffeinate -i python3 -I tools/device_bench.py ab --out $R/short-20 --bin $R/serve-new --caps 20 --precisions 4 \
+  --reps 5 --arms "$A3" 2>&1 | tee $R/short-20.txt
+python3 -I tools/device_bench.py ab-summary --out $R/short-20 --ref old 2>&1 | tee -a $R/short-20.txt
+```
+
+### 1b.2 1500-token answers at 20 GiB
+
+```bash
+caffeinate -i python3 -I tools/device_bench.py ab --out $R/long-20 --bin $R/serve-new --caps 20 --precisions 4 \
+  --reps 5 --long-decode 1500 --arms "$A2" 2>&1 | tee $R/long-20.txt
+python3 -I tools/device_bench.py ab-summary --out $R/long-20 --ref old 2>&1 | tee -a $R/long-20.txt
+```
+
+Both summaries must end with `answers identical across arms: True`.
+
+### 1b.3 GPU timeline of the new build
+
+The same setup as the trace of Part 1 (20 GiB, 1500-token answers),
+for the late-token attention gap (`full_attn.cmd1` → `cmd2_3`):
+
+```bash
+mkdir -p $R/trace
+STREAMMOE_GPU_TIMING=$R/trace/gpu-timeline.txt caffeinate -i python3 -I tools/device_bench.py sweep \
+  --out $R/trace --bin $R/serve-new --caps 20 --precisions 4 --reps 1 --long-decode 1500 --anchor '' \
+  2>&1 | tee $R/trace.txt
+python3 -I tools/gpu_timing_report.py $R/trace/gpu-timeline.txt > $R/trace/report.txt
+```
+
+Tracing slows decode a little: the tok/s of this run is not a result,
+the timeline is.
+
+### 1b.4 Decode against MLX
+
+MLX prefills a 1,100-token prompt (the start of `docs/technical.md`)
+and then takes 64 tokens one at a time, each its own greedy choice;
+the fixture keeps its top 40 after the prompt and after each token.
+The Rust test feeds the same tokens to streammoe at a 4 GiB cap and
+checks every step: MLX's argmax (unless MLX's top two are within 0.1)
+and at least 19 of its top 20. It runs twice, with the CPU decode
+attention (the new kernel) and with the GPU one.
+
+```bash
+python3 -I tools/mlx_reference/generate_decode_goldens.py --model ~/models/qwen3-6-35b-a3b/mlx-4bit \
+  --variant qwen3-6-35b-a3b --text docs/technical.md \
+  --out crates/streammoe/tests/fixtures/mlx_decode_golden_qwen3-6-35b-a3b.txt 2>&1 | tee $R/mlx-decode-golden.txt
+cp crates/streammoe/tests/fixtures/mlx_decode_golden_qwen3-6-35b-a3b.txt $R/
+export STREAMMOE_SMOKE_ARTIFACTS=~/models/qwen3-6-35b-a3b/artifacts STREAMMOE_SMOKE_ROOT=~/models/qwen3-6-35b-a3b/root
+for sdpa in cpu gpu; do
+  STREAMMOE_TEST_CAP_GIB=4 STREAMMOE_DECODE_SDPA=$sdpa cargo test --release -p streammoe \
+    --features model-qwen3-6-35b-a3b --test mlx_regression mlx_decode_regression_a3b -- --ignored --nocapture \
+    2>&1 | tee $R/mlx-decode-$sdpa.txt
+done
+```
+
+Each test file ends with a line `[decode] 65 steps, lowest top-20
+overlap N` and `test result: ok` or the steps that failed. Send the
+fixture either way: it goes into the repository.
+
+### 1b.5 After 8K and 32K prompts at 4 GiB
+
+Three pairs, the order alternating:
+
+```bash
+ctx() {
+  caffeinate -i python3 -I tools/model_check/qwen3_6.py --bin $R/serve-$1 --cap 4 --serve-args "--precision 4" \
+    --checks long --long 8000,32000 --out $R/ctx-$1-r$2 2>&1 | tee $R/ctx-$1-r$2.txt
+}
+ctx old 1; ctx new 1
+ctx new 2; ctx old 2
+ctx old 3; ctx new 3
+grep -h "long/" $R/ctx-old-r1.txt $R/ctx-new-r1.txt $R/ctx-new-r2.txt $R/ctx-old-r2.txt \
+  $R/ctx-old-r3.txt $R/ctx-new-r3.txt | tee $R/ctx-summary.txt
+```
+
+### 1b.6 Send
+
+```bash
+git worktree remove ~/streamoe-871c010; git worktree remove ~/streamoe-7fec2fe
+(cd ~/streammoe-results && tar czf $D-a2.tgz --exclude "$D-a2/serve-old" --exclude "$D-a2/serve-a2" \
+  --exclude "$D-a2/serve-new" $D-a2)
+```
+
 ## Part 2: at the tag
 
 The first round (commit c465776) can't go in the paper as it is:
