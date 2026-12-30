@@ -729,7 +729,10 @@ def ab_summary(a):
     print()
     for load in sorted({x.rsplit("-", 1)[1] for x in arms}):
         group = [x for x in arms if x.endswith("-" + load)]
-        ref = next((x for x in group if x.startswith(a.ref + "-")), group[0])
+        ref = next((x for x in group if x == f"{a.ref}-{load}"), None)
+        if ref is None:
+            sys.exit(f"[bench] no arm {a.ref!r} under load {load} (arms: {', '.join(group)}); "
+                     "pass --ref with an arm's name without the load, e.g. --ref old")
         for arm in group:
             if arm == ref:
                 continue
