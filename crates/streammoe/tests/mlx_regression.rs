@@ -221,6 +221,10 @@ fn mlx_regression_a3b() {
 /// prompt, the tokens fed one at a time after it, and per step the
 /// top-K as (token, logit), step 0 being the prompt's last row.
 struct DecodeGolden {
+    /// `dtype=` from the header: `float32` for a fixture made with
+    /// `--dtype float32`, `model` (or absent, older fixtures) for the
+    /// checkpoint's bf16.
+    dtype: String,
     prompt: Vec<i32>,
     fed: Vec<i32>,
     steps: Vec<Vec<(u32, f32)>>,
@@ -230,8 +234,13 @@ struct DecodeGolden {
 fn parse_decode_golden(text: &str) -> DecodeGolden {
     let ids = |v: &str| -> Vec<i32> { v.split(',').map(|t| t.parse().expect("token id")).collect() };
     let (mut prompt, mut fed, mut steps) = (None, None, Vec::<Vec<(u32, f32)>>::new());
+    let mut dtype = "model".to_string();
     for line in text.lines() {
-        if let Some(v) = line.strip_prefix("# prompt=") {
+        if line.starts_with("# variant=") {
+            if let Some(d) = line.split_whitespace().find_map(|w| w.strip_prefix("dtype=")) {
+                dtype = d.to_string();
+            }
+        } else if let Some(v) = line.strip_prefix("# prompt=") {
             prompt = Some(ids(v));
         } else if let Some(v) = line.strip_prefix("# fed=") {
             fed = Some(ids(v));
@@ -244,16 +253,112 @@ fn parse_decode_golden(text: &str) -> DecodeGolden {
             steps[step].push((f[2].parse().expect("token"), f[3].parse().expect("logit")));
         }
     }
-    let g = DecodeGolden { prompt: prompt.expect("# prompt="), fed: fed.expect("# fed="), steps };
+    let g = DecodeGolden { dtype, prompt: prompt.expect("# prompt="), fed: fed.expect("# fed="), steps };
     assert_eq!(g.steps.len(), g.fed.len() + 1, "one top-K per fed token plus the prompt's");
     g
 }
 
+/// MLX's top 40 per decode step (the fixture's `top=`).
+const DECODE_TOP: usize = 40;
+
+/// Logit tolerance of the decode check: how far below MLX's cut (its
+/// rank-1 or rank-20 logit) a token of ours may sit in MLX's logits and
+/// still count as tied with it. PROVISIONAL, until the Studio's f32
+/// fixture (2026-12-30): two tokens whose MLX logits are `g` apart can
+/// swap in our ranking only if our logits differ from MLX's by about
+/// `g / 2` or more, so the tolerance is to be twice the logit difference
+/// the two engines have where nothing is wrong, read from the
+/// per-step `max |d| top 40` of that run. `STREAMMOE_MLX_DECODE_TOL`
+/// overrides it, for that measurement only.
+const DECODE_TOL: f32 = 0.05;
+
+/// One decode step against MLX's top 40 (`mx`, by rank).
+#[derive(Debug)]
+struct StepJudgement {
+    /// The tolerance this step passes with: how far below MLX's top-1
+    /// our argmax sits in MLX's logits, or below MLX's rank-20 logit
+    /// the lowest of our top 20; 0 when the ranks agree.
+    need: f32,
+    /// Our argmax or top-20 tokens outside MLX's top 40.
+    outside: Vec<u32>,
+    /// The largest |ours − MLX| over MLX's top 40, and its token.
+    d: f32,
+    d_tok: u32,
+}
+
+fn judge_step(logits: &[f32], mx: &[(u32, f32)]) -> StepJudgement {
+    let mlx_logit = |t: u32| mx.iter().take(DECODE_TOP).find(|(id, _)| *id == t).map(|(_, l)| *l);
+    let (top1, cut, floor) = (mx[0].1, mx[TOP_K - 1].1, mx[DECODE_TOP - 1].1);
+    // A token outside MLX's top 40 is at least `cut - floor` below.
+    let mut outside = Vec::new();
+    let am = argmax_of(logits);
+    let mut need = match mlx_logit(am) {
+        Some(l) => top1 - l,
+        None => {
+            outside.push(am);
+            top1 - floor
+        }
+    };
+    let mut ours: Vec<(f32, u32)> = logits.iter().enumerate().map(|(i, &l)| (l, i as u32)).collect();
+    ours.select_nth_unstable_by(TOP_K - 1, |a, b| b.0.total_cmp(&a.0));
+    for &(_, t) in &ours[..TOP_K] {
+        need = need.max(match mlx_logit(t) {
+            Some(l) => cut - l,
+            None => {
+                outside.push(t);
+                cut - floor
+            }
+        });
+    }
+    let (d, d_tok) = mx
+        .iter()
+        .take(DECODE_TOP)
+        .map(|&(t, l)| ((logits[t as usize] - l).abs(), t))
+        .fold((0.0f32, 0u32), |a, b| if b.0 > a.0 { b } else { a });
+    StepJudgement { need: need.max(0.0), outside, d, d_tok }
+}
+
+/// `judge_step` on made-up logits: MLX's top 40 are tokens 0..40 at
+/// 30, 29.9, ...; ours start as the same values.
+#[test]
+fn decode_judgement_handles_ties() {
+    let mx: Vec<(u32, f32)> = (0..DECODE_TOP as u32).map(|t| (t, 30.0 - 0.1 * t as f32)).collect();
+    let base: Vec<f32> = (0..1000).map(|t| if t < DECODE_TOP { 30.0 - 0.1 * t as f32 } else { 0.0 }).collect();
+    let j = judge_step(&base, &mx);
+    assert!(j.need == 0.0 && j.outside.is_empty() && j.d < 1e-5, "{j:?}");
+    // Ranks 20 and 21 swap: MLX's rank-21 token is 0.1 below its cut.
+    let mut l = base.clone();
+    l.swap(19, 20);
+    let j = judge_step(&l, &mx);
+    assert!((j.need - 0.1).abs() < 1e-4 && j.outside.is_empty(), "{j:?}");
+    // Our argmax is MLX's second, 0.1 below its first.
+    let mut l = base.clone();
+    l[1] = 30.05;
+    let j = judge_step(&l, &mx);
+    assert!((j.need - 0.1).abs() < 1e-4 && (j.d - 0.15).abs() < 1e-4 && j.d_tok == 1, "{j:?}");
+    // A token MLX does not have in its top 40 enters our top 20.
+    let mut l = base.clone();
+    l[500] = 29.0;
+    let j = judge_step(&l, &mx);
+    assert_eq!(j.outside, vec![500]);
+    assert!(j.need >= 2.0 - 1e-4, "{j:?}");
+}
+
 /// Decode against MLX: the same tokens fed one at a time after a prompt
 /// of over 1,000 tokens, so the decode attention runs over 1,100+ rows
-/// (`mlx_regression_a3b` covers the prompt pass only). Every step must
-/// have MLX's argmax (unless MLX's top two are within 0.1, a near tie)
-/// and at least 19 of its top 20. The CPU decode attention is forced
+/// (`mlx_regression_a3b` covers the prompt pass only). The fixture must
+/// be float32 (`generate_decode_goldens.py --dtype float32`): bf16
+/// logits sit on a 0.125 grid from 16 up, so rank 20 is full of ties.
+///
+/// Every step, with `tol` = [`DECODE_TOL`]:
+/// - our argmax's MLX logit is within `tol` of MLX's top-1;
+/// - each token of our top 20 has an MLX logit within `tol` of MLX's
+///   rank-20 logit (a token outside MLX's top 40 fails);
+/// - reported, not judged: the largest |ours − MLX| over MLX's top 40.
+///
+/// Each step prints what it needed (`need`, the tolerance it would pass
+/// with); the summary gives the largest need and the spread of the
+/// top-40 difference. The CPU decode attention is forced
 /// (`STREAMMOE_DECODE_SDPA=cpu`) unless the variable is set, e.g. to
 /// `gpu` to check the other path.
 #[cfg(feature = "model-qwen3-6-35b-a3b")]
@@ -270,36 +375,56 @@ fn mlx_decode_regression_a3b() {
         return;
     }
     let g = parse_decode_golden(&std::fs::read_to_string(&path).expect("read the decode fixture"));
+    assert_eq!(
+        g.dtype, "float32",
+        "[decode] the fixture is {} (bf16 logits): regenerate it with generate_decode_goldens.py --dtype float32",
+        g.dtype
+    );
+    let tol = std::env::var("STREAMMOE_MLX_DECODE_TOL")
+        .ok()
+        .map(|v| v.parse::<f32>().expect("STREAMMOE_MLX_DECODE_TOL"))
+        .unwrap_or(DECODE_TOL);
     let paths = common::diff_helpers::default_a3b_paths();
     let mut ctx = open_model(&paths.weights, &paths.manifest, &paths.vocab, &paths.root, false).expect("Ctx::open");
     let mut logits = vec![0.0f32; ctx.n_vocab()];
     ctx.eval_prompt(&g.prompt, 0, 0, &mut logits).expect("eval_prompt");
     let mut failed = Vec::new();
-    let mut min_overlap = TOP_K;
+    let (mut needs, mut diffs) = (Vec::new(), Vec::new());
     for (step, mx) in g.steps.iter().enumerate() {
         if step > 0 {
             let pos = g.prompt.len() + step - 1;
             ctx.eval_token(g.fed[step - 1], pos, 0, &mut logits).expect("eval_token");
         }
+        assert!(mx.len() >= DECODE_TOP, "[decode] step {step}: the fixture has only {} rows", mx.len());
         let am = argmax_of(&logits);
-        let tie = mx[0].1 - mx[1].1 < 0.1;
-        let ours = top_k_set(&logits, TOP_K);
-        let theirs: HashSet<u32> = mx.iter().take(TOP_K).map(|(t, _)| *t).collect();
-        let overlap = ours.intersection(&theirs).count();
-        min_overlap = min_overlap.min(overlap);
+        let top1 = mx[0].1;
+        let StepJudgement { need, outside, d, d_tok } = judge_step(&logits, mx);
+        needs.push(need);
+        diffs.push(d);
+        let ok = need <= tol && outside.is_empty();
         eprintln!(
-            "[decode] step {step:2} rows {:4}  argmax {am} mlx {}{}  overlap {overlap}/{TOP_K}  top-1 logit {:.4} mlx {:.4}",
+            "[decode] step {step:2} rows {:4}  argmax {am} mlx {}  need {need:.4}{}  max |d| top {DECODE_TOP} {d:.4} (token {d_tok})  top-1 logit {:.4} mlx {top1:.4}{}",
             g.prompt.len() + step,
             mx[0].0,
-            if tie { " (near tie)" } else { "" },
+            if outside.is_empty() { String::new() } else { format!(" (outside MLX's top {DECODE_TOP}: {outside:?})") },
             logits[mx[0].0 as usize],
-            mx[0].1,
+            if ok { "" } else { "  FAIL" },
         );
-        if (am != mx[0].0 && !tie) || overlap < MIN_OVERLAP {
+        if !ok {
             failed.push(step);
         }
     }
-    eprintln!("[decode] {} steps, lowest top-{TOP_K} overlap {min_overlap}", g.steps.len());
+    let mut sorted = diffs.clone();
+    sorted.sort_by(f32::total_cmp);
+    let q = |p: f32| sorted[((sorted.len() - 1) as f32 * p).round() as usize];
+    eprintln!(
+        "[decode] {} steps, tolerance {tol}: largest need {:.4}; max |d| over MLX's top {DECODE_TOP}: median {:.4}, 90% {:.4}, max {:.4}",
+        g.steps.len(),
+        needs.iter().copied().fold(0.0f32, f32::max),
+        q(0.5),
+        q(0.9),
+        q(1.0),
+    );
     assert!(failed.is_empty(), "[decode] steps off MLX: {failed:?}");
 }
 
