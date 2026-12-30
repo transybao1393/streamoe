@@ -20,6 +20,19 @@ uv run --with mlx --with mlx-lm python3 generate_goldens.py \
   --out ../../crates/streammoe/tests/fixtures/mlx_golden_<slug>.txt
 ```
 
+For decode, `generate_decode_goldens.py` prefills a 1,100-token prompt
+and feeds 64 tokens one at a time, keeping MLX's top 40 after each;
+`mlx_decode_regression_a3b` (same test file) feeds streammoe the same
+tokens and checks every step (argmax unless MLX's top two are within
+0.1, top-20 overlap ≥ 19). It needs a host that holds the MLX
+checkpoint in RAM (~19 GiB for a3b 4-bit; not the 18 GB M3 Pro):
+
+```bash
+uv run --with mlx --with mlx-lm python3 generate_decode_goldens.py \
+  --model <mlx-model-dir> --variant qwen3-6-35b-a3b --text ../../docs/technical.md \
+  --out ../../crates/streammoe/tests/fixtures/mlx_decode_golden_qwen3-6-35b-a3b.txt
+```
+
 Run the test (per variant — variants are mutually exclusive Cargo
 features):
 

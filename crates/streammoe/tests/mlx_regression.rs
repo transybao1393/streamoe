@@ -217,6 +217,92 @@ fn mlx_regression_a3b() {
     assert_matches_golden(&logits, &golden, "qwen3-6-35b-a3b");
 }
 
+/// MLX's top-K over a decode run (`generate_decode_goldens.py`): the
+/// prompt, the tokens fed one at a time after it, and per step the
+/// top-K as (token, logit), step 0 being the prompt's last row.
+struct DecodeGolden {
+    prompt: Vec<i32>,
+    fed: Vec<i32>,
+    steps: Vec<Vec<(u32, f32)>>,
+}
+
+#[cfg(feature = "model-qwen3-6-35b-a3b")]
+fn parse_decode_golden(text: &str) -> DecodeGolden {
+    let ids = |v: &str| -> Vec<i32> { v.split(',').map(|t| t.parse().expect("token id")).collect() };
+    let (mut prompt, mut fed, mut steps) = (None, None, Vec::<Vec<(u32, f32)>>::new());
+    for line in text.lines() {
+        if let Some(v) = line.strip_prefix("# prompt=") {
+            prompt = Some(ids(v));
+        } else if let Some(v) = line.strip_prefix("# fed=") {
+            fed = Some(ids(v));
+        } else if !line.starts_with('#') && !line.is_empty() {
+            let f: Vec<&str> = line.split('|').collect();
+            let step: usize = f[0].parse().expect("step");
+            if steps.len() <= step {
+                steps.resize(step + 1, Vec::new());
+            }
+            steps[step].push((f[2].parse().expect("token"), f[3].parse().expect("logit")));
+        }
+    }
+    let g = DecodeGolden { prompt: prompt.expect("# prompt="), fed: fed.expect("# fed="), steps };
+    assert_eq!(g.steps.len(), g.fed.len() + 1, "one top-K per fed token plus the prompt's");
+    g
+}
+
+/// Decode against MLX: the same tokens fed one at a time after a prompt
+/// of over 1,000 tokens, so the decode attention runs over 1,100+ rows
+/// (`mlx_regression_a3b` covers the prompt pass only). Every step must
+/// have MLX's argmax (unless MLX's top two are within 0.1, a near tie)
+/// and at least 19 of its top 20. The CPU decode attention is forced
+/// (`STREAMMOE_DECODE_SDPA=cpu`) unless the variable is set, e.g. to
+/// `gpu` to check the other path.
+#[cfg(feature = "model-qwen3-6-35b-a3b")]
+#[test]
+#[ignore]
+fn mlx_decode_regression_a3b() {
+    if std::env::var_os("STREAMMOE_DECODE_SDPA").is_none() {
+        // SAFETY: set before any engine thread starts.
+        unsafe { std::env::set_var("STREAMMOE_DECODE_SDPA", "cpu") };
+    }
+    let path = fixtures_dir().join("mlx_decode_golden_qwen3-6-35b-a3b.txt");
+    if !path.exists() {
+        eprintln!("[decode] SKIP  fixture not found at {path:?} — regenerate with tools/mlx_reference/generate_decode_goldens.py");
+        return;
+    }
+    let g = parse_decode_golden(&std::fs::read_to_string(&path).expect("read the decode fixture"));
+    let paths = common::diff_helpers::default_a3b_paths();
+    let mut ctx = open_model(&paths.weights, &paths.manifest, &paths.vocab, &paths.root, false).expect("Ctx::open");
+    let mut logits = vec![0.0f32; ctx.n_vocab()];
+    ctx.eval_prompt(&g.prompt, 0, 0, &mut logits).expect("eval_prompt");
+    let mut failed = Vec::new();
+    let mut min_overlap = TOP_K;
+    for (step, mx) in g.steps.iter().enumerate() {
+        if step > 0 {
+            let pos = g.prompt.len() + step - 1;
+            ctx.eval_token(g.fed[step - 1], pos, 0, &mut logits).expect("eval_token");
+        }
+        let am = argmax_of(&logits);
+        let tie = mx[0].1 - mx[1].1 < 0.1;
+        let ours = top_k_set(&logits, TOP_K);
+        let theirs: HashSet<u32> = mx.iter().take(TOP_K).map(|(t, _)| *t).collect();
+        let overlap = ours.intersection(&theirs).count();
+        min_overlap = min_overlap.min(overlap);
+        eprintln!(
+            "[decode] step {step:2} rows {:4}  argmax {am} mlx {}{}  overlap {overlap}/{TOP_K}  top-1 logit {:.4} mlx {:.4}",
+            g.prompt.len() + step,
+            mx[0].0,
+            if tie { " (near tie)" } else { "" },
+            logits[mx[0].0 as usize],
+            mx[0].1,
+        );
+        if (am != mx[0].0 && !tie) || overlap < MIN_OVERLAP {
+            failed.push(step);
+        }
+    }
+    eprintln!("[decode] {} steps, lowest top-{TOP_K} overlap {min_overlap}", g.steps.len());
+    assert!(failed.is_empty(), "[decode] steps off MLX: {failed:?}");
+}
+
 #[cfg(feature = "model-qwen3-5-a17b")]
 #[test]
 #[ignore]
