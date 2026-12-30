@@ -141,6 +141,16 @@ struct Inner {
     stats: HotTierStats,
     /// Lent slots (after the tier's own `capacity`) currently usable.
     lent_active: bool,
+    /// Resident experts per layer.
+    per_layer: Vec<u32>,
+    /// Per layer, bumped when its resident set changes.
+    layer_gen: Vec<u64>,
+    /// Layers whose experts the decode chain reads through its address
+    /// table ([`HotTier::fill_chain_table`]): never chosen as victims.
+    pinned: Vec<bool>,
+    /// Bumped whenever the index changes (admission, eviction,
+    /// reclaim), so the chain table is rebuilt only then.
+    generation: u64,
 }
 
 /// See the module docs.
@@ -241,6 +251,10 @@ impl HotTier {
                     ..HotTierStats::default()
                 },
                 lent_active: false,
+                per_layer: vec![0; num_layers],
+                layer_gen: vec![0; num_layers],
+                pinned: vec![false; num_layers],
+                generation: 0,
             }),
         })
     }
@@ -312,6 +326,8 @@ impl HotTier {
             for s in l.first..l.first + l.slots {
                 if let Some(k) = g.owner[s].take() {
                     g.map.remove(&k);
+                    g.per_layer[k.0 as usize] -= 1;
+                    g.layer_gen[k.0 as usize] += 1;
                     evicted += 1;
                     if l.scrub {
                         // SAFETY: the slot lies inside `l.buffer`; no
@@ -323,6 +339,9 @@ impl HotTier {
             }
         }
         g.lent_active = false;
+        if evicted > 0 {
+            g.generation += 1;
+        }
         g.stats.capacity = self.capacity;
         g.stats.resident = g.map.len();
         evicted
@@ -503,6 +522,9 @@ impl HotTier {
                     continue;
                 }
                 let (l, e) = g.owner[s as usize].expect("full tier");
+                if g.pinned[l as usize] {
+                    continue;
+                }
                 let c = g.counts[l as usize * self.num_experts + e as usize];
                 if best.is_none_or(|(_, bc)| c < bc) {
                     best = Some((s, c));
@@ -518,6 +540,8 @@ impl HotTier {
         };
         if let Some(old) = g.owner[slot as usize].take() {
             g.map.remove(&old);
+            g.per_layer[old.0 as usize] -= 1;
+            g.layer_gen[old.0 as usize] += 1;
             g.stats.evictions += 1;
         }
         // SAFETY: slot not bound this epoch (or free), so no GPU work
@@ -525,9 +549,68 @@ impl HotTier {
         unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), self.slot_ptr(slot), src.len()) };
         g.owner[slot as usize] = Some(k);
         g.map.insert(k, slot);
+        g.per_layer[layer] += 1;
+        g.layer_gen[layer] += 1;
+        g.generation += 1;
         g.stats.admissions += 1;
         g.stats.resident = g.map.len();
         true
+    }
+
+    /// Changes on every admission, eviction and reclaim.
+    pub fn generation(&self) -> u64 {
+        self.inner.lock().unwrap().generation
+    }
+
+    /// Changes whenever `layer`'s resident set does.
+    pub fn layer_generation(&self, layer: usize) -> u64 {
+        self.inner.lock().unwrap().layer_gen.get(layer).copied().unwrap_or(0)
+    }
+
+    /// Keep `layer`'s experts from being evicted (test seeding for the
+    /// decode chain, `STREAMMOE_HOT_SEED_LAYERS`; also set by
+    /// [`Self::fill_chain_table`]).
+    pub fn pin_layer(&self, layer: usize) {
+        if let Some(p) = self.inner.lock().unwrap().pinned.get_mut(layer) {
+            *p = true;
+        }
+    }
+
+    /// For the decode chain (prototype B): when every expert of
+    /// `layer` is resident, write each one's GPU address into
+    /// `table[expert]`, pin the layer (its experts are never evicted,
+    /// so the addresses stay valid while chained work reads them) and
+    /// return `true`. Otherwise unpin it and return `false`. Only
+    /// [`Self::reclaim`] can then empty a pinned layer's slots, and it
+    /// runs between tokens.
+    pub fn fill_chain_table(&self, layer: usize, table: &mut [u64]) -> bool {
+        if layer >= self.num_layers || table.len() != self.num_experts {
+            return false;
+        }
+        let mut g = self.inner.lock().unwrap();
+        let full = g.per_layer[layer] as usize == self.num_experts;
+        g.pinned[layer] = full;
+        if full {
+            for (e, dst) in table.iter_mut().enumerate() {
+                let slot = g.map[&(layer as u16, e as u16)];
+                let (buf, off) = self.slot_location(slot);
+                *dst = buf.gpu_address() + off as u64;
+            }
+        }
+        full
+    }
+
+    /// Every buffer slots can live in (the chunks, then lent buffers),
+    /// for `useResources` on encoders that reach experts through the
+    /// chain table.
+    pub fn gpu_buffers(&self) -> Vec<&Buffer> {
+        let lent = self.lent.get().map_or(&[][..], Vec::as_slice);
+        self.chunks.iter().chain(lent.iter().map(|l| &l.buffer)).collect()
+    }
+
+    /// Count `n` hits served through the chain table (no lookup ran).
+    pub fn record_hits(&self, n: u64) {
+        self.inner.lock().unwrap().stats.hits += n;
     }
 
     /// Current counters.
@@ -760,6 +843,42 @@ mod tests {
         assert_eq!(load_profile(&p, 4, 8).unwrap(), counts);
         assert!(matches!(load_profile(&p, 4, 9), Err(HotTierError::ProfileShape { .. })));
         let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn full_layers_fill_the_chain_table_and_stay_resident() {
+        // 4 layers x 8 experts; 10 slots hold layer 1 whole plus two.
+        let t = tier(10);
+        for e in 0..8 {
+            assert!(t.offer(1, e, &blob(e as u8 + 1)));
+        }
+        assert!(t.offer(2, 0, &blob(20)));
+        let mut table = vec![0u64; 8];
+        assert!(!t.fill_chain_table(2, &mut table));
+        assert!(t.fill_chain_table(1, &mut table));
+        // Each address is the slot's: the bytes behind it are the expert's.
+        let base: Vec<(u64, *const u8)> =
+            t.gpu_buffers().iter().map(|b| (b.gpu_address(), b.contents() as *const u8)).collect();
+        for (e, &addr) in table.iter().enumerate() {
+            let &(ga, ptr) = base.iter().filter(|(ga, _)| *ga <= addr).max_by_key(|(ga, _)| *ga).unwrap();
+            let byte = unsafe { *ptr.add((addr - ga) as usize) };
+            assert_eq!(byte, e as u8 + 1);
+        }
+        // A hotter candidate can only take the free slot or layer 2's.
+        let g0 = t.generation();
+        for _ in 0..100 {
+            t.record_pick(3, 3);
+            t.record_pick(3, 4);
+        }
+        t.begin_epoch();
+        for _ in 0..50 {
+            t.offer(3, 3, &blob(9));
+            t.offer(3, 4, &blob(9));
+        }
+        assert!(t.generation() > g0);
+        assert!((0..8).all(|e| t.contains(1, e)));
+        assert!(t.contains(3, 3) && t.contains(3, 4));
+        assert!(!t.contains(2, 0));
     }
 
     #[test]
