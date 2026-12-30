@@ -251,34 +251,8 @@ def ask(port, text, max_tokens=MAX_TOKENS, ban=()):
 CANARY_KEYS = ("lm_head_decode", "layer_decode")
 
 
-def build_canary():
-    """tools/chat's gpu_canary (no model): a fixed GPU / CPU check."""
-    cmd = ["cargo", "build", "--release", "--manifest-path", str(REPO / "tools/chat/Cargo.toml"), "--bin", "gpu_canary"]
-    with common.Lock("build", "device_bench gpu_canary"):
-        env = {**os.environ, "CARGO_BUILD_JOBS": os.environ.get("CARGO_BUILD_JOBS", "4")}
-        r = subprocess.run(cmd, cwd=REPO, env=env, capture_output=True, text=True)
-        if r.returncode != 0:
-            sys.exit(f"[bench] gpu_canary build failed:\n{r.stderr[-3000:]}")
-    return REPO / "tools/chat/target/release/gpu_canary"
-
-
-def host_state(canary):
-    """The canary's line, `pmset -g therm`, and the GPU's active
-    frequency when `sudo powermetrics` runs without a password."""
-    st = {"t": time.strftime("%H:%M:%S"), "load_avg": [round(x, 2) for x in os.getloadavg()]}
-    try:
-        r = subprocess.run([str(canary)], capture_output=True, text=True, timeout=60)
-        st["canary"] = json.loads(r.stdout.strip().splitlines()[-1])
-    except Exception as e:  # noqa: BLE001 - recorded, the run goes on
-        st["canary"] = None
-        st["canary_error"] = f"{type(e).__name__}: {e}"
-    r = subprocess.run(["pmset", "-g", "therm"], capture_output=True, text=True)
-    st["therm"] = " ".join(l.strip() for l in r.stdout.splitlines() if l.strip() and "No " not in l) or "none"
-    r = subprocess.run(["sudo", "-n", "powermetrics", "--samplers", "gpu_power", "-n", "1", "-i", "500"],
-                       capture_output=True, text=True)
-    m = re.search(r"GPU HW active frequency: (\d+) MHz", r.stdout)
-    st["gpu_mhz"] = int(m.group(1)) if m else None
-    return st
+build_canary = common.build_canary
+host_state = common.host_state
 
 
 def spin_split(log):

@@ -30,7 +30,7 @@ The checks (`--checks`, comma-separated):
 | `multi` | a three-turn conversation | each turn answers and reuses the earlier turns |
 
 Each run writes every answer as JSON, the server log and a
-`summary.json` (pass / fail, speeds, the server's peak memory footprint from `/metrics`, which must stay under the cap) to
+`summary.json` (pass / fail, speeds, the server's peak memory footprint from `/metrics`, which must stay under the cap, and the host state before and after the run: `tools/chat`'s `gpu_canary`, `pmset -g therm`, power, Low Power Mode, load, free memory and swap; `--no-canary` skips the canary) to
 `tmp/model_check/<family>-<time>/` (or `--out`). `--compare DIR` reports
 which greedy answers differ from an earlier run's; after an engine
 change that should not alter the output, none should.

@@ -634,6 +634,55 @@ def compare(out, prev):
 # --- main ---------------------------------------------------------------
 
 
+def build_canary():
+    """tools/chat's gpu_canary (no model): a fixed GPU / CPU check."""
+    cmd = ["cargo", "build", "--release", "--manifest-path", str(REPO / "tools/chat/Cargo.toml"), "--bin", "gpu_canary"]
+    with Lock("build", "gpu_canary"):
+        env = {**os.environ, "CARGO_BUILD_JOBS": os.environ.get("CARGO_BUILD_JOBS", "4")}
+        r = subprocess.run(cmd, cwd=REPO, env=env, capture_output=True, text=True)
+        if r.returncode != 0:
+            sys.exit(f"gpu_canary build failed:\n{r.stderr[-3000:]}")
+    return REPO / "tools/chat/target/release/gpu_canary"
+
+
+def host_state(canary):
+    """The canary's line (`canary` from `build_canary`, or None for
+    none), `pmset -g therm`, power source and Low Power Mode, free memory
+    and swap, and the GPU's active frequency when `sudo powermetrics`
+    runs without a password."""
+    st = {"t": time.strftime("%H:%M:%S"), "load_avg": [round(x, 2) for x in os.getloadavg()]}
+    batt = subprocess.run(["pmset", "-g", "batt"], capture_output=True, text=True).stdout.splitlines()
+    st["power"] = batt[0].strip() if batt else None
+    st["low_power_mode"] = "lowpowermode 1" in subprocess.run(["pmset", "-g"], capture_output=True, text=True).stdout.replace("  ", " ")
+    st["free_inactive_gib"] = round(free_gib(), 2)
+    st["swap_used_gib"] = round(swap_used(), 2)
+    if canary is None:
+        st["canary"] = None
+    else:
+        try:
+            r = subprocess.run([str(canary)], capture_output=True, text=True, timeout=60)
+            st["canary"] = json.loads(r.stdout.strip().splitlines()[-1])
+        except Exception as e:  # noqa: BLE001 - recorded, the run goes on
+            st["canary"] = None
+            st["canary_error"] = f"{type(e).__name__}: {e}"
+    r = subprocess.run(["pmset", "-g", "therm"], capture_output=True, text=True)
+    st["therm"] = " ".join(l.strip() for l in r.stdout.splitlines() if l.strip() and "No " not in l) or "none"
+    r = subprocess.run(["sudo", "-n", "powermetrics", "--samplers", "gpu_power", "-n", "1", "-i", "500"],
+                       capture_output=True, text=True)
+    m = re.search(r"GPU HW active frequency: (\d+) MHz", r.stdout)
+    st["gpu_mhz"] = int(m.group(1)) if m else None
+    return st
+
+
+def host_line(st):
+    """One line of a `host_state` record."""
+    c = st.get("canary") or {}
+    can = " ".join(f"{k} {v:.3g}" for k, v in c.items() if isinstance(v, (int, float))) or st.get("canary_error", "none")
+    return (f"canary {can}; therm {st['therm']}; {st['power']}; low power {st['low_power_mode']}; "
+            f"load {st['load_avg']}; free + inactive {st['free_inactive_gib']} GiB, swap {st['swap_used_gib']} GiB"
+            + (f"; GPU {st['gpu_mhz']} MHz" if st.get("gpu_mhz") else ""))
+
+
 def build(feature):
     cmd = ["cargo", "build", "--release", "--manifest-path", str(REPO / "tools/serve/Cargo.toml"),
            "--no-default-features", "--features", feature]
@@ -666,6 +715,8 @@ def main(fam):
     ap.add_argument("--compare", help="an earlier run's folder: report which greedy answers changed")
     ap.add_argument("--footprint-log-ms", type=float, default=0,
                     help="log the server's footprint every this many ms to footprint.csv [off]")
+    ap.add_argument("--no-canary", action="store_true",
+                    help="skip the gpu_canary in the host state recorded before and after the run")
     ap.add_argument("--growth-limit-mib", type=float, default=256,
                     help="fail if the footprint grows more than this from open to peak: the default 320 MiB "
                          "growth reserve less a 64 MiB margin [%(default)s]")
@@ -687,6 +738,7 @@ def main(fam):
     ctx = max(fam.get("ctx", 4096), max(sizes, default=0) + 1500)
 
     binary = Path(a.bin) if a.bin else build(fam["feature"])
+    canary = None if a.no_canary else build_canary()
     extra = fam.get("serve_args", []) + a.serve_args.split()
     with Lock("model", f"model_check {fam['slug']} cap {a.cap}"):
         need = a.cap + 1.3
@@ -698,6 +750,8 @@ def main(fam):
             time.sleep(10)
         if not port_free(a.port):
             sys.exit(f"[check] port {a.port} in use")
+        host_before = host_state(canary)
+        print(f"[check] host before: {host_line(host_before)}", flush=True)
         print(f"[check] {fam['name']}, {model}, cap {a.cap} GiB, ctx {ctx}, checks {checks}, "
               f"free + inactive {free_gib():.2f} GiB, results {out}", flush=True)
         srv = Server(binary, model, a.cap, ctx, a.port, extra, out / "serve.log")
@@ -725,6 +779,8 @@ def main(fam):
             if flog:
                 flog.stop()
             srv.stop()
+        host_after = host_state(canary)
+        print(f"[check] host after: {host_line(host_after)}", flush=True)
     passed = sum(r["ok"] for r in c.rows)
     failed = [f"{r['group']}/{r['name']}" for r in c.rows if not r["ok"]]
     over = footprint is not None and footprint > a.cap
@@ -736,6 +792,7 @@ def main(fam):
         failed.append("memory/growth")
     summary = {"family": fam["name"], "feature": fam["feature"], "model": str(model), "cap_gib": a.cap, "ctx": ctx,
                "checks": checks, "rows": c.rows, "failed": failed,
+               "host_before": host_before, "host_after": host_after,
                "peak_footprint_gib": round(footprint, 3) if footprint else None, "peak_rss_gib": round(srv.peak, 2),
                "guard": srv.killed, "jsonschema": jsonschema is not None,
                "unplanned_at_open_gib": unplanned, "footprint_at_open_gib": at_open,
