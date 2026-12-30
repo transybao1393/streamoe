@@ -177,13 +177,15 @@ class Server:
 
 class FootprintLog:
     """The server's `phys_footprint` (/metrics `memory_bytes`) every
-    `ms` ms into DIR/footprint.csv: time, MiB, the check group running,
-    rows done. Finds when in a suite the memory grows."""
+    `ms` ms into DIR/footprint.csv: time, MiB, the peak so far
+    (`memory_peak_bytes`, which catches spikes shorter than `ms`), the
+    check group running, rows done. Finds when in a suite the memory
+    grows: a spike shows as a step in the peak, not in the footprint."""
 
     def __init__(self, port, path, ms):
         self.url, self.ms, self.group, self.rows = f"http://127.0.0.1:{port}/metrics", ms, "", None
         self.f = open(path, "w")
-        self.f.write("t,footprint_mib,group,rows_done\n")
+        self.f.write("t,footprint_mib,peak_mib,group,rows_done\n")
         self.stopped = False
         threading.Thread(target=self._poll, daemon=True).start()
 
@@ -192,9 +194,11 @@ class FootprintLog:
             try:
                 text = urllib.request.urlopen(self.url, timeout=2).read().decode()
                 m = re.search(r"^\S*memory_bytes\s+(\S+)", text, re.M)
+                pk = re.search(r"^\S*memory_peak_bytes\s+(\S+)", text, re.M)
                 if m:
                     done = len(self.rows) if self.rows is not None else 0
-                    self.f.write(f"{time.time():.3f},{float(m.group(1)) / 2**20:.1f},{self.group},{done}\n")
+                    peak = f"{float(pk.group(1)) / 2**20:.1f}" if pk else ""
+                    self.f.write(f"{time.time():.3f},{float(m.group(1)) / 2**20:.1f},{peak},{self.group},{done}\n")
             except (urllib.error.URLError, OSError, ValueError):
                 pass
             time.sleep(self.ms / 1000)
@@ -662,8 +666,9 @@ def main(fam):
     ap.add_argument("--compare", help="an earlier run's folder: report which greedy answers changed")
     ap.add_argument("--footprint-log-ms", type=float, default=0,
                     help="log the server's footprint every this many ms to footprint.csv [off]")
-    ap.add_argument("--growth-limit-mib", type=float, default=192,
-                    help="fail if the footprint grows more than this from open to peak [%(default)s]")
+    ap.add_argument("--growth-limit-mib", type=float, default=256,
+                    help="fail if the footprint grows more than this from open to peak: the default 320 MiB "
+                         "growth reserve less a 64 MiB margin [%(default)s]")
     a = ap.parse_args()
 
     if variants:
