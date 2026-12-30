@@ -335,6 +335,160 @@ git worktree remove ~/streamoe-871c010; git worktree remove ~/streamoe-7fec2fe
   --exclude "$D-a2/serve-new" $D-a2)
 ```
 
+## Part 1c: decode chain (prototype B), go / no-go
+
+**Start only after Part 1b has finished and its tarball has been
+sent.** Part 1b runs from `~/streamoe` on `66f7400`; that checkout
+stays there. Part 1c builds and runs everything from its own worktree,
+`~/streamoe-protob`, on branch `proto-b`.
+
+Prototype B routes decode on the GPU: a layer's router, experts and
+combine follow its attention in the same command buffer, so the
+per-layer wait for the router logits (`post_attn_tail.cmd2_3`, then
+CPU routing, then the experts commit) goes away. Linear-attention
+layers then run without the CPU; each full-attention layer still waits
+once, for its CMD1. One binary runs every arm: `STREAMMOE_CHAIN=1`
+turns it on, unset it is off. It chains only when every layer's
+experts are resident, which at 20 GiB is all of them; the first decode
+token logs the outcome, `[chain] All: chaining 40 of 40 layers`, or
+`chaining 0 of 40 layers (N of 40 layers fully resident; ...)` when it
+fell back.
+
+The Part 1 trace put 7.0 ms per token in these gaps at 20 GiB (40 ×
+0.175 ms of 21.1); step A took ~1.4 of it, which leaves ~5.6 for B.
+Go needs all three:
+
+- at least 4 ms per token less at 20 GiB on short answers (`all`
+  against `off`, paired median over 5 rounds);
+- greedy answers unchanged, or each change explained (the GPU router
+  sums its softmax in another order, so weights differ in the last
+  bits; a different answer must come from a near tie);
+- the decode check against MLX passing with the chain on.
+
+Otherwise option-c is tagged without B.
+
+| Step | What | Time |
+| --- | --- | --- |
+| 1c.0 | Setup: worktree, one build | 5 min |
+| 1c.1 | GPU router against the CPU's, on this Mac's router inputs | 3 min |
+| 1c.2 | Chained decode against unchained, token by token | 3 min |
+| 1c.3 | 20 GiB short answers, 5 rounds of 3 arms | 5 min |
+| 1c.4 | 20 GiB 1500-token answers, 3 pairs, peak per arm | 8 min |
+| 1c.5 | Decode against MLX with the chain on | 4 min |
+| 1c.6 | GPU timeline with the chain on | 2 min |
+| 1c.7 | Send | 1 min |
+
+About 35 minutes. 1c.5 uses the MLX fixture that 1b.4 wrote into
+`~/streamoe`; 1c.0 copies it into the worktree.
+
+### 1c.0 Setup
+
+Section A as in Part 1 (services stopped, Low Power Mode off, on
+power). Then:
+
+```bash
+conda activate streammoe
+cd ~/streamoe && git fetch && git log -1 --format='%h' HEAD    # still 66f7400
+git worktree add ~/streamoe-protob origin/proto-b
+cd ~/streamoe-protob
+D=m4max-studio-36; R=~/streammoe-results/$D-b; mkdir -p $R
+git log -1 --format='%h %s' | tee $R/notes.txt
+cp ~/streamoe/crates/streammoe/tests/fixtures/mlx_decode_golden_qwen3-6-35b-a3b.txt crates/streammoe/tests/fixtures/
+cargo build --release --manifest-path tools/serve/Cargo.toml --no-default-features --features a3b
+cp tools/serve/target/release/streammoe-serve $R/serve-b
+export STREAMMOE_SMOKE_ARTIFACTS=~/models/qwen3-6-35b-a3b/artifacts STREAMMOE_SMOKE_ROOT=~/models/qwen3-6-35b-a3b/root
+B="off=;lin=STREAMMOE_CHAIN=linear;all=STREAMMOE_CHAIN=1"
+B2="off=;all=STREAMMOE_CHAIN=1"
+peaks() {  # peak footprint per arm of an ab run
+  python3 -I -c 'import json,glob,os,sys
+for d in sorted(glob.glob(sys.argv[1]+"/*/sweep.jsonl")):
+    p=[json.loads(l)["metrics"]["memory_peak_bytes"]/2**30 for l in open(d)]
+    print(os.path.basename(os.path.dirname(d)), "peak GiB per round:", " ".join(f"{x:.2f}" for x in p), " max", f"{max(p):.2f}")' "$1"
+}
+```
+
+Every later step runs in `~/streamoe-protob`.
+
+### 1c.1 GPU router on recorded router inputs
+
+One round of the short answers with the CPU router writing its inputs
+to a file (about 15 MB), then the test routes every record on both:
+
+```bash
+caffeinate -i python3 -I tools/device_bench.py ab --out $R/gate-dump --bin $R/serve-b --caps 20 --precisions 4 \
+  --reps 1 --no-canary --anchor '' --arms "dump=STREAMMOE_GATE_DUMP=$R/gate.dump" 2>&1 | tee $R/gate-dump.txt
+STREAMMOE_GATE_DUMP_IN=$R/gate.dump cargo test --release -p streammoe --features model-qwen3-6-35b-a3b \
+  --test chain_route -- --include-ignored --nocapture 2>&1 | tee $R/chain-route.txt
+rm $R/gate.dump
+```
+
+### 1c.2 Chained decode against unchained
+
+Three contexts in turn (off, `linear`, `all`) at 20 GiB, a 160-token
+prompt and 24 fed tokens; every step compares the logits:
+
+```bash
+STREAMMOE_TEST_CAP_GIB=20 cargo test --release -p streammoe --features model-qwen3-6-35b-a3b \
+  --test chain_decode -- --ignored --nocapture 2>&1 | tee $R/chain-decode.txt
+```
+
+Each step line shows `chained layers 40` for `all` and `30` for
+`linear`.
+
+### 1c.3 Short answers at 20 GiB
+
+```bash
+caffeinate -i python3 -I tools/device_bench.py ab --out $R/short-20 --bin $R/serve-b --caps 20 --precisions 4 \
+  --reps 5 --arms "$B" 2>&1 | tee $R/short-20.txt
+python3 -I tools/device_bench.py ab-summary --out $R/short-20 --ref off 2>&1 | tee -a $R/short-20.txt
+grep -h "\[chain\]" $R/short-20/*/serve*.log | sort | uniq -c | tee -a $R/short-20.txt
+```
+
+The `[chain]` lines must read `chaining 40 of 40` (`all`) and
+`chaining 30 of 40` (`lin`). If the summary does not end with
+`answers identical across arms: True`, send it anyway: which answer
+changed, and where, is the explanation the go needs.
+
+### 1c.4 1500-token answers at 20 GiB
+
+```bash
+caffeinate -i python3 -I tools/device_bench.py ab --out $R/long-20 --bin $R/serve-b --caps 20 --precisions 4 \
+  --reps 3 --long-decode 1500 --arms "$B2" 2>&1 | tee $R/long-20.txt
+python3 -I tools/device_bench.py ab-summary --out $R/long-20 --ref off 2>&1 | tee -a $R/long-20.txt
+peaks $R/long-20 | tee -a $R/long-20.txt
+peaks $R/short-20 | tee -a $R/short-20.txt
+```
+
+### 1c.5 Decode against MLX, chain on
+
+```bash
+STREAMMOE_TEST_CAP_GIB=20 STREAMMOE_CHAIN=1 cargo test --release -p streammoe --features model-qwen3-6-35b-a3b \
+  --test mlx_regression mlx_decode_regression_a3b -- --ignored --nocapture 2>&1 | tee $R/mlx-decode-chain.txt
+```
+
+### 1c.6 GPU timeline, chain on
+
+```bash
+mkdir -p $R/trace
+STREAMMOE_CHAIN=1 STREAMMOE_GPU_TIMING=$R/trace/gpu-timeline.txt caffeinate -i python3 -I tools/device_bench.py sweep \
+  --out $R/trace --bin $R/serve-b --caps 20 --precisions 4 --reps 1 --anchor '' 2>&1 | tee $R/trace.txt
+python3 -I tools/gpu_timing_report.py $R/trace/gpu-timeline.txt > $R/trace/report.txt
+head -8 $R/trace/report.txt
+```
+
+The report's `by path` table must show the tokens under `chained`
+(no `post_attn_tail.cmd2_3` buffers; each chained layer is a
+`chain.layer` buffer), with their CPU waits per token (about 10
+`full_attn.cmd1`, the ring's `chain.layer` drains and the LM head)
+and GPU busy / idle.
+
+### 1c.7 Send
+
+```bash
+cd ~ && git -C ~/streamoe worktree remove --force ~/streamoe-protob   # --force: the copied fixture is untracked
+(cd ~/streammoe-results && tar czf $D-b.tgz --exclude "$D-b/serve-b" $D-b)
+```
+
 ## Part 2: at the tag
 
 The first round (commit c465776) can't go in the paper as it is:
