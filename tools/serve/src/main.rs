@@ -84,7 +84,7 @@ streammoe-serve: OpenAI-compatible server for a streammoe model (docs/serve.md)
   --fast-dir DIR       second, faster disk holding DIR/root (or root-3bit)
   --attn-threads N     CPU attention threads
   --overhead-mib N     room the plan keeps for what it doesn't itemize [512]
-  --reserve-mib N      room left above the footprint measured at open [256]
+  --reserve-mib N      room left above the footprint measured at open [320]
   --no-prompt-checkpoint  -np 1: don't checkpoint prompts (more hot tier)
   --prefix-checkpoint  -np 1: also checkpoint a prompt 64-320 tokens before its end,
                        so a prompt that changes only there reuses the rest [on for nh]

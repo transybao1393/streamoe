@@ -102,7 +102,7 @@ pub struct OpenConfig {
     /// Under a cap: room left above the footprint measured at open,
     /// once everything but the hot tier is built and touched, for what
     /// grows later. The hot tier takes `mem_cap - footprint -
-    /// growth_reserve`. Default [`DEFAULT_GROWTH_RESERVE`] (256 MiB).
+    /// growth_reserve`. Default [`DEFAULT_GROWTH_RESERVE`] (320 MiB).
     pub growth_reserve: u64,
     /// Size of the RAM hot tier for experts
     /// ([`crate::riir::io::hot_tier`]). `None`: under a cap, what the

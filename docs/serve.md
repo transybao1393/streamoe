@@ -47,7 +47,7 @@ Names follow `llama-server` where the meaning is the same.
 | `--fast-dir DIR` | none | a second, faster disk holding `DIR/root` (or `DIR/root-3bit`): whole layer files and/or a warm tier |
 | `--attn-threads N` | engine default | CPU attention threads |
 | `--overhead-mib N` | 512 | room the budget plan keeps for memory it doesn't itemize (Metal / driver state, heap), when it decides whether the other parts fit the cap |
-| `--reserve-mib N` | 256 | room left above the footprint measured at open, for what grows later; the hot tier gets the cap minus the measured footprint minus this |
+| `--reserve-mib N` | 320 | room left above the footprint measured at open, for what grows later; the hot tier gets the cap minus the measured footprint minus this |
 | `--no-prompt-checkpoint` | checkpoint on with `-np 1` | see [Prompt cache](#prompt-cache) |
 | `--prefix-checkpoint`, `--no-prefix-checkpoint` | on for `nh`, off otherwise | a second checkpoint before the prompt's end; see [Prompt cache](#prompt-cache) |
 | `--checkpoint-every N` | 4096 for `nh`, 0 (off) otherwise | `-np 1`: also checkpoint a long prompt every N tokens, as many as 1/16 of the cap holds; see [Prompt cache](#prompt-cache) |

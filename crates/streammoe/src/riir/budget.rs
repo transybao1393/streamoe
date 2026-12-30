@@ -50,9 +50,12 @@ pub const DEFAULT_RUNTIME_OVERHEAD: u64 = GIB / 2;
 /// other resource is built and touched. Measured growth from open to
 /// peak (2026-12-28): 0.02-0.12 GiB over the standard prompts at caps
 /// 3-20 GiB on M3 Pro, M4, M4 Pro and M4 Max, 0.10-0.19 GiB through a
-/// 32K-token prompt; Nemotron-H 0.04, Qwen4 0.05-0.13. Only used
+/// 32K-token prompt; Nemotron-H 0.04, Qwen4 0.05-0.13. The full
+/// model-check suite at 4 GiB on the M4 Max (2026-12-29, 5 runs) grew
+/// 146-191 MiB, in spikes shorter than 50 ms; 320 MiB keeps 64 MiB
+/// above that (38 of 1,137 hot slots at 4 GiB, 4-bit). Only used
 /// under a cap.
-pub const DEFAULT_GROWTH_RESERVE: u64 = 256 << 20;
+pub const DEFAULT_GROWTH_RESERVE: u64 = 320 << 20;
 
 /// Prefill staging slots a capped open falls back to when staging
 /// every expert of a layer does not fit the plan (and
