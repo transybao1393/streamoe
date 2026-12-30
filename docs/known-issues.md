@@ -602,6 +602,11 @@ history of `.claude/memory/`, which is no longer tracked.
 - `expert_io = Mmap` is rejected with `mem_cap` (file-backed pages
   escape the cap); a hot tier needs `Pread`.
 - `prefetch_lookahead` needs `prefetch_guess = PrevToken`.
+- **a3b at a 3 GiB cap with a 32K-token context needs compact KV**:
+  at `-c 33500` F32 KV takes 1.28 GiB and the plan (3.36 GiB 4-bit,
+  3.34 3-bit) is refused at open (Studio, 2026-12-29). `--kv turbo4`
+  fits: the full model-check suite passed at 3 GiB, 4-bit, on the M3
+  Pro (27 of 27, growth 91 MiB, peak 2.78 GiB).
 - Packed 3-bit experts need the default prefill path
   (`MoeGatherIdFuse`): it is forced for them, and the
   `STREAMMOE_MOE_GATHER_ID=0` fallbacks and the per-expert decode
@@ -737,6 +742,16 @@ history of `.claude/memory/`, which is no longer tracked.
 
 ### Measuring
 
+- **Benchmark on AC power**: on battery macOS can turn on Low Power
+  Mode (`pmset -g custom`: `lowpowermode 1` under Battery Power on the
+  M3 Pro), which slows the CPU. On 2026-12-30 the M3 Pro ran on battery
+  with it on: the canary's CPU check took 36.8–38.2 ms (25–29 on
+  2026-12-28), its GPU checks were unchanged, and short answers at
+  4 GiB took ~106–108 ms per token against ~75–81 two days before with
+  the same prompts, hot hits (69–71%) and disk reads (180–195 MiB per
+  token); the difference was in the non-I/O time. Paired arms on the
+  same power still compare; absolute numbers do not. Check
+  `pmset -g batt` before a run.
 - **macOS `F_NOCACHE` only bypasses the page cache for page-aligned
   buffers with `F_RDAHEAD` off.** Python reads into unaligned buffers
   still fill the cache. Benchmark SSD reads into an `mmap` buffer with
@@ -968,7 +983,7 @@ history of `.claude/memory/`, which is no longer tracked.
 
 ### Measured dead ends — don't retry without new evidence
 
-- Spinning on GPU command buffers instead of blocking, during decode (`STREAMMOE_SPIN_WAIT_US`, 2026-12-28, not merged): the decode thread polled each command buffer for up to 500 or 2000 µs before `wait_until_completed`. Server, a3b 4-bit, 4 GiB, M3 Pro, 5 rotated rounds per arm, idle and under 2 × `yes`: no gain (median paired gain −2.3% / +0.5% idle, +2.0% / +0.4% under load; no arm faster in every round), answers identical. The spinning took 22 / 33 ms per token and package power went 3.66 → 4.13 / 4.38 W idle (powermetrics during the prompts). P-cluster clocks were ~3.7 GHz in every arm, spin or not, while the GPU ran at ~600 MHz with 94% active residency. So this test gave no sign that the CPU clock drops in decode: the slow part is the GPU clock. Not tried on the Studio or the M4 mini: the M3 Pro already failed the accept rule (faster in every paired round, ≥ 5% at 4 GiB). Future work: keep the GPU clock up (a light GPU load helped in the cause test, 2026-12-28), not the CPU.
+- Spinning on GPU command buffers instead of blocking, during decode (`STREAMMOE_SPIN_WAIT_US`, 2026-12-28, not merged): the decode thread polled each command buffer for up to 500 or 2000 µs before `wait_until_completed`. Server, a3b 4-bit, 4 GiB, M3 Pro, 5 rotated rounds per arm, idle and under 2 × `yes`: no gain (median paired gain −2.3% / +0.5% idle, +2.0% / +0.4% under load; no arm faster in every round), answers identical. The spinning took 22 / 33 ms per token and package power went 3.66 → 4.13 / 4.38 W idle (powermetrics during the prompts). P-cluster clocks were ~3.7 GHz in every arm, spin or not, while the GPU ran at ~600 MHz with 94% active residency. So this test gave no sign that the CPU clock drops in decode. Not tried on the Studio or the M4 mini: the M3 Pro already failed the accept rule (faster in every paired round, ≥ 5% at 4 GiB). The GPU clock, on the M3 Pro only: a light GPU load (`gpu_canary --load`, 5 interleaved rounds, 2026-12-28) raised the median GPU clock 672 → 802 MHz and cut the non-I/O time 44.0 → 37.3 ms per token, the total by a paired median of −5.8 ms (−7%), 5 of 5 rounds; consistent with a low GPU clock costing time on the M3 Pro, not proven. It does not explain the gap to MLX on the M4 Max Studio (2026-12-29, 20 GiB cap, every expert in RAM, 1500-token answers): ours ran 80% of decode at the top 1578 MHz (median 1466) against MLX's 100%, yet decoded 39.3 tok/s to MLX's 114.4, with 10.0 W of GPU power to MLX's 18.1 W at the same 100% active residency, so the GPU is clocked up but not kept busy; the light GPU load gave 0–3% there (4–20 GiB, 5 pairs each). Future work: measure the GPU's busy time per token (command buffer GPU start / end) against the token's time, to tell gaps between command buffers from slow kernels.
 
 - Committing the shared expert's FFN in its own command buffer behind the router's, so the CPU waits only for the router logits and the disk reads start earlier (`STREAMMOE_SHARED_LATE`, 2026-12-27, not merged): greedy output identical (`verify_bench` token checksums, 3 prompts × 64 tokens, 3-bit and 4-bit). a3b at a 4 GiB cap, alternating arms, 3 prompts × 2 runs × 2 rounds: 4-bit 131.9 → 132.0 ms/token (the non-I/O time fell 75.4 → 70.6 ms, the I/O wait grew 56.5 → 61.5); packed 3-bit 101.6 → 98.7 in one set, 101.3 → 101.5 in a repeat. The reads start earlier but finish no sooner: the disk sets the pace.
 
@@ -1046,8 +1061,19 @@ history of `.claude/memory/`, which is no longer tracked.
   spread ±5%); greedy output identical, peak 3.60–3.65 GiB either way.
   At these context lengths (≤ ~200 rows) the CPU SDPA is a sliver of
   the token, and the GPU path still needs CMD1's round trip for the
-  host-side norms, RoPE and KV append. Default left as is; may matter
-  at long contexts — unmeasured.
+  host-side norms, RoPE and KV append. Default left as is. Longer
+  contexts, 2026-12-29: M4 Max Studio, a3b 4-bit at a 20 GiB cap (100%
+  hot hits, so no disk reads hide the difference), cpu vs gpu, 3 pairs
+  each — short answers median −0.4%, 1500-token answers (up to ~1,550
+  rows) median −0.8%, answers identical. Switching paths gives no gain
+  up to ~1,500 rows because both kernels are slow, not because
+  attention is cheap: a Studio trace (same setup) has the CPU SDPA
+  gap `full_attn.cmd1` → `cmd2_3` grow 2.04 → 8.35 ms/token from
+  tokens 0–100 to 1,200–1,500, and the GPU SDPA's `cmd2_3` 1.21 →
+  7.49 ms, about 4.9 ms per 1,000 rows over the 10 full-attention
+  layers (5.6 at 8K / 32K context at 4 GiB). That growth is what
+  makes long answers slow; the fix is a faster kernel, not the other
+  path.
 - One serial compute encoder per command buffer instead of one per
   dispatch (~1000 small dispatches per decode token, same kernels and
   order, so bit-identical): 0.398 vs 0.404 ms per 15-matvec layer

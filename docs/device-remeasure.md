@@ -63,10 +63,11 @@ At 20 GiB every expert is in RAM, so decode does not wait for the disk.
 This compares the GPU clock and the GPU state the power manager asks
 for during decode, in our engine and in MLX. On the M3 Pro our decode
 spends most of its time at the lowest clocks, and a light GPU load
-raised the clock and cut the non-I/O time in every round; the reason
-is open. If MLX runs near the top clock here and ours far below, the
-likely cause is our many small command buffers with a CPU wait per
-layer.
+raised the clock and cut the non-I/O time in every round, consistent
+with the clock costing time there. On the M4 Max Studio (2026-12-29)
+ours ran near the top clock too (median 1466 MHz, MLX 1578) and was
+still 2.9x slower than MLX, so the clock does not explain the gap
+there.
 
 Both engines answer the same two long list prompts (count to 3000;
 the multiplication tables to 30 x 30) with 1500 tokens each, greedy,
@@ -114,14 +115,20 @@ on with 1.2.
 The Studio had the most unplanned memory at open (+0.19 to +0.23 GiB,
 up to +0.32 at peak). Each check logs the unplanned memory at open, the
 footprint at open, the peak, and the growth from open to peak. It fails
-when the growth is 192 MiB or more (64 MiB of the 256 MiB reserve
-left). On the M3 Pro one full suite once grew 184 MiB and 75 MiB when
-repeated, so the suite at 4 GiB, 4-bit runs 5 times, with the
+when the growth is more than 256 MiB (64 MiB of the 320 MiB reserve
+left; it was 192 of 256 before 2026-12-29). On the M3 Pro one full
+suite once grew 184 MiB and 75 MiB when repeated, so the suite at 4 GiB, 4-bit runs 5 times, with the
 footprint logged every 50 ms (`footprint.csv` in each folder: time,
-MiB, the check group running) to show where any growth happens.
+MiB, the peak so far, the check group running) to show where any
+growth happens; a spike shorter than 50 ms shows as a step in the
+peak.
 
 The full suite 5 times at 4 GiB 4-bit, then the other precision and cap
-pairs (`bits:cap`) once each, then parallel requests (`-np 2`) at each:
+pairs (`bits:cap`) once each, then parallel requests (`-np 2`) at each.
+At 3 GiB the full suite runs with turbo4 KV: the 33,500-token context
+needs 1.28 GiB of F32 KV, and the plan (3.36 GiB) does not fit the cap
+(Studio, 2026-12-29). With turbo4 it passed on the M3 Pro (27 of 27,
+growth 91 MiB, peak 2.78 GiB).
 
 ```bash
 FULL=(--checks short,json,tools,multi,long,cancel --long 8000,32000 --footprint-log-ms 50)
@@ -129,10 +136,11 @@ for i in 1 2 3 4 5; do
   caffeinate -i python3 -I tools/model_check/qwen3_6.py --cap 4 --serve-args "--precision 4" "${FULL[@]}" \
     --out $R/check-4-bit-4-run$i 2>&1 | tee $R/check-4-bit-4-run$i.txt
 done
-for cfg in 4:3 3:4 3:3; do
-  bits=${cfg%%:*}; cap=${cfg#*:}
-  caffeinate -i python3 -I tools/model_check/qwen3_6.py --cap $cap --serve-args "--precision $bits" "${FULL[@]}" \
-    --out $R/check-$bits-bit-$cap 2>&1 | tee $R/check-$bits-bit-$cap.txt
+caffeinate -i python3 -I tools/model_check/qwen3_6.py --cap 4 --serve-args "--precision 3" "${FULL[@]}" \
+  --out $R/check-3-bit-4 2>&1 | tee $R/check-3-bit-4.txt
+for bits in 4 3; do
+  caffeinate -i python3 -I tools/model_check/qwen3_6.py --cap 3 --serve-args "--precision $bits --kv turbo4" "${FULL[@]}" \
+    --out $R/check-$bits-bit-3-turbo4 2>&1 | tee $R/check-$bits-bit-3-turbo4.txt
 done
 for cfg in 4:4 4:3 3:4 3:3; do
   bits=${cfg%%:*}; cap=${cfg#*:}
