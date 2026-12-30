@@ -335,6 +335,113 @@ git worktree remove ~/streamoe-871c010; git worktree remove ~/streamoe-7fec2fe
   --exclude "$D-a2/serve-new" $D-a2)
 ```
 
+## Part 1b, follow-up: decode against a float32 MLX fixture
+
+Run this before Part 1c; the tag waits for it. In 1b.4 the decode check
+failed at steps 14, 24, 39, 40, 41, 44 and 60, the same with both
+decode attentions. The fixture's logits were bf16, though: all 2,600
+of them sit on the bf16 grid (steps of 0.125 from 16 up), so MLX's
+rank 20 is full of ties and the old rule (19 of MLX's top 20) cannot
+tell a tie from a real difference. This session makes the fixture
+again with every floating-point array of the MLX model cast to float32
+(the quantized weights unchanged), then runs the new check on the new
+build and on `871c010`, to see whether any difference left is old or
+new.
+
+The new check, per step: our argmax's MLX logit must be within a
+tolerance of MLX's top-1, and each token of our top 20 must have an MLX
+logit within the tolerance of MLX's rank-20 logit. Each step also
+prints `need` (the tolerance that step would pass with) and the largest
+|ours − MLX| over MLX's top 40. The tolerance is provisional (0.05);
+it will be set from this session's numbers.
+
+| Step | What | Time |
+| --- | --- | --- |
+| f.0 | Setup, the `871c010` worktree | 5 min |
+| f.1 | MLX fixture, float32 | 4 min |
+| f.2 | New build: CPU and GPU decode attention | 5 min |
+| f.3 | `871c010`: one build, the same two runs | 10 min |
+| f.4 | Send | 1 min |
+
+Each step records the host state (the canary, `pmset -g therm`, power,
+load, free memory) before and after in `$R/host.jsonl`.
+
+### f.0 Setup
+
+Section A as in Part 1. Then:
+
+```bash
+conda activate streammoe
+cd ~/streamoe
+git fetch && git checkout option-c && git pull
+D=m4max-studio-36; R=~/streammoe-results/$D-f32; mkdir -p $R
+git log -1 --format='%h %s' | tee $R/notes.txt
+git worktree add ~/streamoe-871c010 871c010
+cp crates/streammoe/tests/mlx_regression.rs ~/streamoe-871c010/crates/streammoe/tests/
+export STREAMMOE_SMOKE_ARTIFACTS=~/models/qwen3-6-35b-a3b/artifacts STREAMMOE_SMOKE_ROOT=~/models/qwen3-6-35b-a3b/root
+F=crates/streammoe/tests/fixtures/mlx_decode_golden_qwen3-6-35b-a3b.txt
+[ -f $F ] && mv $F $R/mlx_decode_golden_bf16.txt
+hs() { python3 -I -c 'import json,sys; sys.path.insert(0, "tools/model_check"); import common
+print(json.dumps({"step": sys.argv[1], **common.host_state(common.build_canary())}))' "$1" | tee -a $R/host.jsonl; }
+```
+
+### f.1 MLX fixture, float32
+
+```bash
+hs f.1-before
+python3 -I tools/mlx_reference/generate_decode_goldens.py --model ~/models/qwen3-6-35b-a3b/mlx-4bit \
+  --variant qwen3-6-35b-a3b --dtype float32 --text docs/technical.md --out $F 2>&1 | tee $R/mlx-decode-golden.txt
+hs f.1-after
+head -1 $F; cp $F $R/
+```
+
+The header line must end in `dtype=float32 logits=float32
+on_bf16_grid=0/2600` (or a handful, not hundreds); the script stops
+by itself above 1%. The fed tokens can differ from the bf16 fixture's:
+that is expected.
+
+### f.2 New build
+
+```bash
+for sdpa in cpu gpu; do
+  hs f.2-$sdpa-before
+  STREAMMOE_TEST_CAP_GIB=4 STREAMMOE_DECODE_SDPA=$sdpa cargo test --release -p streammoe \
+    --features model-qwen3-6-35b-a3b --test mlx_regression mlx_decode_regression_a3b -- --ignored --nocapture \
+    2>&1 | tee $R/mlx-decode-new-$sdpa.txt
+  hs f.2-$sdpa-after
+done
+```
+
+### f.3 `871c010`
+
+The same test file and fixture, on the build of Part 1:
+
+```bash
+cp $F ~/streamoe-871c010/$F
+for sdpa in cpu gpu; do
+  hs f.3-$sdpa-before
+  (cd ~/streamoe-871c010 && STREAMMOE_TEST_CAP_GIB=4 STREAMMOE_DECODE_SDPA=$sdpa cargo test --release -p streammoe \
+    --features model-qwen3-6-35b-a3b --test mlx_regression mlx_decode_regression_a3b -- --ignored --nocapture) \
+    2>&1 | tee $R/mlx-decode-old-$sdpa.txt
+  hs f.3-$sdpa-after
+done
+```
+
+A failing step is printed with `FAIL` and doesn't stop the run; each
+file ends with `[decode] 65 steps, tolerance 0.05: largest need ...;
+max |d| over MLX's top 40: median ..., 90% ..., max ...`, then `test
+result`. Send the four files either way.
+
+### f.4 Send
+
+```bash
+git worktree remove --force ~/streamoe-871c010   # --force: the copied test file and fixture
+(cd ~/streammoe-results && tar czf $D-f32.tgz $D-f32)
+```
+
+The fixture in `$R` goes into the repository; the one under
+`crates/streammoe/tests/fixtures/` can stay, untracked, until then.
+
 ## Part 2: at the tag
 
 The first round (commit c465776) can't go in the paper as it is:

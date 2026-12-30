@@ -758,6 +758,13 @@ history of `.claude/memory/`, which is no longer tracked.
 
 ### Measuring
 
+- **Record the host state with every run**: on the Studio 8K prompt
+  reading was ~480 tok/s in most of Part 1 and ~400 in Part 1b, same
+  build, and `tools/model_check` runs recorded nothing to tell why.
+  `model_check` now writes `host_before` / `host_after` (the canary,
+  `pmset -g therm`, power, Low Power Mode, load, free memory, swap) to
+  `summary.json`, as `device_bench` does per row; `--no-canary` skips
+  the canary only.
 - **Benchmark on AC power**: on battery macOS can turn on Low Power
   Mode (`pmset -g custom`: `lowpowermode 1` under Battery Power on the
   M3 Pro), which slows the CPU. On 2026-12-30 the M3 Pro ran on battery
@@ -881,6 +888,16 @@ history of `.claude/memory/`, which is no longer tracked.
 
 ### Tests and tooling
 
+- **MLX references must be float32 to judge ranks.** An MLX model run
+  in its checkpoint's dtype gives bf16 logits: on a3b all 2,600 values
+  of the first decode fixture sat on the bf16 grid (steps of 0.125
+  from 16 up), so rank 20 was full of ties, and the old rule (19 of
+  MLX's top 20) failed 7 of 65 steps on the Studio, the same with the
+  CPU and GPU decode attention (2026-12-30). On Qwen3-0.6B 4-bit the
+  same step differs by up to 0.08 between bf16 and float32 MLX. Make
+  decode fixtures with `generate_decode_goldens.py --dtype float32`;
+  `mlx_decode_regression_a3b` refuses a bf16 one and judges ranks with
+  a logit tolerance instead of an overlap count.
 - `checkpoint_restore.rs` compiles only with `model-qwen3-6-35b-a3b`,
   `graph_diff_oracle.rs` with it or `model-qwen3-next-80b-a3b` (not the
   tiny build: its fixtures are sized for the a3b head counts); the
