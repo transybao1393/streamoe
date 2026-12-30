@@ -1088,6 +1088,65 @@ kernel void dequant_matvec_4bit_batched(
 //   stride = in_dim: expert k reads x[k*in_dim..]   (down — per-expert act)
 // ============================================================================
 
+// The per-row body is a macro so the indirect variant below
+// (`_experts_ind`) runs the very same arithmetic: it needs `blob`,
+// `expert_k`, `row` and the kernel's arguments in scope.
+#define EXPERTS_4BIT_V3_BODY \
+    uint packed_cols = in_dim / 8; \
+    uint num_groups  = in_dim / group_size; \
+ \
+    /* Cache this expert's input slice. `input_stride == 0` broadcasts */ \
+    /* one shared input across experts (gate/up); otherwise it's the */ \
+    /* per-expert row pitch (down). Index in the global expert space. */ \
+    threadgroup float x_shared[4096]; \
+    device const float* x_k = x + (expert_base + expert_k) * input_stride; \
+    for (uint i = lid; i < in_dim; i += 256) { \
+        x_shared[i] = x_k[i]; \
+    } \
+    threadgroup_barrier(mem_flags::mem_threadgroup); \
+ \
+    /* Point to this expert's weights for the requested projection */ \
+    device const uint32_t* w_row = \
+        (device const uint32_t*)(blob + w_byte_off) + row * packed_cols; \
+    device const uint16_t* s_row = \
+        (device const uint16_t*)(blob + s_byte_off) + row * num_groups; \
+    device const uint16_t* b_row = \
+        (device const uint16_t*)(blob + b_byte_off) + row * num_groups; \
+ \
+    float acc = 0.0f; \
+ \
+    for (uint col = simd_lane; col < packed_cols; col += 32) { \
+        uint g = col / (group_size / 8); \
+        float scale = bf16_to_f32(s_row[g]); \
+        float bias  = bf16_to_f32(b_row[g]); \
+ \
+        uint32_t packed = w_row[col]; \
+        uint x_base = col * 8; \
+ \
+        float sx0 = scale * x_shared[x_base + 0];  float bx0 = bias * x_shared[x_base + 0]; \
+        float sx1 = scale * x_shared[x_base + 1];  float bx1 = bias * x_shared[x_base + 1]; \
+        float sx2 = scale * x_shared[x_base + 2];  float bx2 = bias * x_shared[x_base + 2]; \
+        float sx3 = scale * x_shared[x_base + 3];  float bx3 = bias * x_shared[x_base + 3]; \
+        float sx4 = scale * x_shared[x_base + 4];  float bx4 = bias * x_shared[x_base + 4]; \
+        float sx5 = scale * x_shared[x_base + 5];  float bx5 = bias * x_shared[x_base + 5]; \
+        float sx6 = scale * x_shared[x_base + 6];  float bx6 = bias * x_shared[x_base + 6]; \
+        float sx7 = scale * x_shared[x_base + 7];  float bx7 = bias * x_shared[x_base + 7]; \
+ \
+        acc += fma(float((packed >>  0) & 0xF), sx0, bx0); \
+        acc += fma(float((packed >>  4) & 0xF), sx1, bx1); \
+        acc += fma(float((packed >>  8) & 0xF), sx2, bx2); \
+        acc += fma(float((packed >> 12) & 0xF), sx3, bx3); \
+        acc += fma(float((packed >> 16) & 0xF), sx4, bx4); \
+        acc += fma(float((packed >> 20) & 0xF), sx5, bx5); \
+        acc += fma(float((packed >> 24) & 0xF), sx6, bx6); \
+        acc += fma(float((packed >> 28) & 0xF), sx7, bx7); \
+    } \
+ \
+    float sum = simd_sum(acc); \
+    if (simd_lane == 0) { \
+        out[(expert_base + expert_k) * out_dim + row] = sum; \
+    }
+
 kernel void dequant_matvec_4bit_v3_experts(
     device const char* blob0   [[buffer(0)]],
     device const char* blob1   [[buffer(1)]],
@@ -1140,60 +1199,7 @@ kernel void dequant_matvec_4bit_v3_experts(
         default: blob = blob7; break;
     }
 
-    uint packed_cols = in_dim / 8;
-    uint num_groups  = in_dim / group_size;
-
-    // Cache this expert's input slice. `input_stride == 0` broadcasts
-    // one shared input across experts (gate/up); otherwise it's the
-    // per-expert row pitch (down). Index in the global expert space.
-    threadgroup float x_shared[4096];
-    device const float* x_k = x + (expert_base + expert_k) * input_stride;
-    for (uint i = lid; i < in_dim; i += 256) {
-        x_shared[i] = x_k[i];
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    // Point to this expert's weights for the requested projection
-    device const uint32_t* w_row =
-        (device const uint32_t*)(blob + w_byte_off) + row * packed_cols;
-    device const uint16_t* s_row =
-        (device const uint16_t*)(blob + s_byte_off) + row * num_groups;
-    device const uint16_t* b_row =
-        (device const uint16_t*)(blob + b_byte_off) + row * num_groups;
-
-    float acc = 0.0f;
-
-    for (uint col = simd_lane; col < packed_cols; col += 32) {
-        uint g = col / (group_size / 8);
-        float scale = bf16_to_f32(s_row[g]);
-        float bias  = bf16_to_f32(b_row[g]);
-
-        uint32_t packed = w_row[col];
-        uint x_base = col * 8;
-
-        float sx0 = scale * x_shared[x_base + 0];  float bx0 = bias * x_shared[x_base + 0];
-        float sx1 = scale * x_shared[x_base + 1];  float bx1 = bias * x_shared[x_base + 1];
-        float sx2 = scale * x_shared[x_base + 2];  float bx2 = bias * x_shared[x_base + 2];
-        float sx3 = scale * x_shared[x_base + 3];  float bx3 = bias * x_shared[x_base + 3];
-        float sx4 = scale * x_shared[x_base + 4];  float bx4 = bias * x_shared[x_base + 4];
-        float sx5 = scale * x_shared[x_base + 5];  float bx5 = bias * x_shared[x_base + 5];
-        float sx6 = scale * x_shared[x_base + 6];  float bx6 = bias * x_shared[x_base + 6];
-        float sx7 = scale * x_shared[x_base + 7];  float bx7 = bias * x_shared[x_base + 7];
-
-        acc += fma(float((packed >>  0) & 0xF), sx0, bx0);
-        acc += fma(float((packed >>  4) & 0xF), sx1, bx1);
-        acc += fma(float((packed >>  8) & 0xF), sx2, bx2);
-        acc += fma(float((packed >> 12) & 0xF), sx3, bx3);
-        acc += fma(float((packed >> 16) & 0xF), sx4, bx4);
-        acc += fma(float((packed >> 20) & 0xF), sx5, bx5);
-        acc += fma(float((packed >> 24) & 0xF), sx6, bx6);
-        acc += fma(float((packed >> 28) & 0xF), sx7, bx7);
-    }
-
-    float sum = simd_sum(acc);
-    if (simd_lane == 0) {
-        out[(expert_base + expert_k) * out_dim + row] = sum;
-    }
+    EXPERTS_4BIT_V3_BODY
 }
 
 
@@ -1206,6 +1212,64 @@ kernel void dequant_matvec_4bit_v3_experts(
 // same fma per weight as the 4-bit kernel, so a 3-bit expert gives
 // bit-identical output whether it is stored packed or in 4-bit nibbles.
 // ============================================================================
+
+#define EXPERTS_3BIT_V3_BODY \
+    uint packed_cols = in_dim / 8; \
+    uint num_groups  = in_dim / group_size; \
+ \
+    /* Cache this expert's input slice. `input_stride == 0` broadcasts */ \
+    /* one shared input across experts (gate/up); otherwise it's the */ \
+    /* per-expert row pitch (down). Index in the global expert space. */ \
+    threadgroup float x_shared[4096]; \
+    device const float* x_k = x + (expert_base + expert_k) * input_stride; \
+    for (uint i = lid; i < in_dim; i += 256) { \
+        x_shared[i] = x_k[i]; \
+    } \
+    threadgroup_barrier(mem_flags::mem_threadgroup); \
+ \
+    /* Point to this expert's weights for the requested projection: */ \
+    /* 3 bytes per 8-weight pack, `packed_cols * 3` bytes per row. */ \
+    device const uchar* w_row = \
+        (device const uchar*)(blob + w_byte_off) + row * packed_cols * 3; \
+    device const uint16_t* s_row = \
+        (device const uint16_t*)(blob + s_byte_off) + row * num_groups; \
+    device const uint16_t* b_row = \
+        (device const uint16_t*)(blob + b_byte_off) + row * num_groups; \
+ \
+    float acc = 0.0f; \
+ \
+    for (uint col = simd_lane; col < packed_cols; col += 32) { \
+        uint g = col / (group_size / 8); \
+        float scale = bf16_to_f32(s_row[g]); \
+        float bias  = bf16_to_f32(b_row[g]); \
+ \
+        device const uchar* p = w_row + col * 3; \
+        uint packed = uint(p[0]) | (uint(p[1]) << 8) | (uint(p[2]) << 16); \
+        uint x_base = col * 8; \
+ \
+        float sx0 = scale * x_shared[x_base + 0];  float bx0 = bias * x_shared[x_base + 0]; \
+        float sx1 = scale * x_shared[x_base + 1];  float bx1 = bias * x_shared[x_base + 1]; \
+        float sx2 = scale * x_shared[x_base + 2];  float bx2 = bias * x_shared[x_base + 2]; \
+        float sx3 = scale * x_shared[x_base + 3];  float bx3 = bias * x_shared[x_base + 3]; \
+        float sx4 = scale * x_shared[x_base + 4];  float bx4 = bias * x_shared[x_base + 4]; \
+        float sx5 = scale * x_shared[x_base + 5];  float bx5 = bias * x_shared[x_base + 5]; \
+        float sx6 = scale * x_shared[x_base + 6];  float bx6 = bias * x_shared[x_base + 6]; \
+        float sx7 = scale * x_shared[x_base + 7];  float bx7 = bias * x_shared[x_base + 7]; \
+ \
+        acc += fma(float((packed >>  0) & 0x7), sx0, bx0); \
+        acc += fma(float((packed >>  3) & 0x7), sx1, bx1); \
+        acc += fma(float((packed >>  6) & 0x7), sx2, bx2); \
+        acc += fma(float((packed >>  9) & 0x7), sx3, bx3); \
+        acc += fma(float((packed >> 12) & 0x7), sx4, bx4); \
+        acc += fma(float((packed >> 15) & 0x7), sx5, bx5); \
+        acc += fma(float((packed >> 18) & 0x7), sx6, bx6); \
+        acc += fma(float((packed >> 21) & 0x7), sx7, bx7); \
+    } \
+ \
+    float sum = simd_sum(acc); \
+    if (simd_lane == 0) { \
+        out[(expert_base + expert_k) * out_dim + row] = sum; \
+    }
 
 kernel void dequant_matvec_3bit_v3_experts(
     device const char* blob0   [[buffer(0)]],
@@ -1259,61 +1323,166 @@ kernel void dequant_matvec_3bit_v3_experts(
         default: blob = blob7; break;
     }
 
-    uint packed_cols = in_dim / 8;
-    uint num_groups  = in_dim / group_size;
+    EXPERTS_3BIT_V3_BODY
+}
 
-    // Cache this expert's input slice. `input_stride == 0` broadcasts
-    // one shared input across experts (gate/up); otherwise it's the
-    // per-expert row pitch (down). Index in the global expert space.
-    threadgroup float x_shared[4096];
-    device const float* x_k = x + (expert_base + expert_k) * input_stride;
-    for (uint i = lid; i < in_dim; i += 256) {
-        x_shared[i] = x_k[i];
+
+// ============================================================================
+// Multi-expert batched matvec, indirect (decode chain, prototype B)
+//
+// The `_experts` kernels with the blobs looked up on the GPU instead of
+// bound by the CPU: `table` holds one blob address per expert of the
+// layer (`ExpertPtr`, written from `MTLBuffer.gpuAddress`) and `ids`
+// the layer's routed experts, written by `moe_route_chain`. The caller
+// makes every buffer the table points into resident (`useResources`).
+// Same grid, arguments 8..19 and arithmetic as the direct kernels.
+// ============================================================================
+
+struct ExpertPtr {
+    device const char* p;
+};
+
+#define EXPERTS_IND_ARGS \
+    device const ExpertPtr* table [[buffer(0)]], \
+    device const int*       ids   [[buffer(1)]], \
+    device const float* x      [[buffer(8)]], \
+    device float*       out    [[buffer(9)]], \
+    constant uint& out_dim       [[buffer(10)]], \
+    constant uint& in_dim        [[buffer(11)]], \
+    constant uint& group_size    [[buffer(12)]], \
+    constant uint& w_byte_off    [[buffer(13)]], \
+    constant uint& s_byte_off    [[buffer(14)]], \
+    constant uint& b_byte_off    [[buffer(15)]], \
+    constant uint& num_row_tiles [[buffer(16)]], \
+    constant uint& k_active      [[buffer(17)]], \
+    constant uint& input_stride  [[buffer(18)]], \
+    constant uint& expert_base   [[buffer(19)]], \
+    uint tgid_flat  [[threadgroup_position_in_grid]], \
+    uint lid        [[thread_position_in_threadgroup]], \
+    uint simd_lane  [[thread_index_in_simdgroup]], \
+    uint simd_group [[simdgroup_index_in_threadgroup]]
+
+#define EXPERTS_IND_PRELUDE \
+    uint expert_k = tgid_flat / num_row_tiles; \
+    if (expert_k >= k_active) return; \
+    uint row_tile = tgid_flat % num_row_tiles; \
+    uint row = row_tile * ROWS_PER_TG + simd_group; \
+    if (row >= out_dim) return; \
+    device const char* blob = table[ids[expert_base + expert_k]].p;
+
+kernel void dequant_matvec_4bit_v3_experts_ind(EXPERTS_IND_ARGS) {
+    EXPERTS_IND_PRELUDE
+    EXPERTS_4BIT_V3_BODY
+}
+
+kernel void dequant_matvec_3bit_v3_experts_ind(EXPERTS_IND_ARGS) {
+    EXPERTS_IND_PRELUDE
+    EXPERTS_3BIT_V3_BODY
+}
+
+// ============================================================================
+// Kernel: decode-chain router (prototype B)
+// ============================================================================
+// One token: `moe_softmax_topk` + `moe_normalize_weights`, writing what
+// the CPU used to hand the expert dispatch. `ids[0..k]` gets the routed
+// experts in the CPU router's slot order; `params` gets the combine's
+// 18 floats (`moe_combine_residual_flat`): the K weights, zeros, and the
+// raw shared-gate score at [16] (when `has_shared`).
+//
+// Dispatch: one threadgroup of 64 threads.
+
+kernel void moe_route_chain(
+    device const float* logits      [[buffer(0)]],   // [n_experts]
+    device const float* shared_gate [[buffer(1)]],   // [1], pre-sigmoid
+    device int*         ids         [[buffer(2)]],   // [k]
+    device float*       params      [[buffer(3)]],   // [18]
+    constant uint&      n_experts   [[buffer(4)]],
+    constant uint&      k           [[buffer(5)]],
+    constant uint&      normalize   [[buffer(6)]],
+    constant uint&      has_shared  [[buffer(7)]],
+    uint lid      [[thread_position_in_threadgroup]],
+    uint tg_size  [[threads_per_threadgroup]]
+) {
+    constexpr uint MAX_EXPERTS = 512;
+    constexpr uint MAX_K       = 16;
+    threadgroup float probs[MAX_EXPERTS];
+
+    uint simd_lane       = lid % 32;
+    uint simd_group      = lid / 32;
+    uint num_simd_groups = (tg_size + 31) / 32;
+
+    threadgroup float shared_max[32];
+    float local_max = -1e30f;
+    for (uint i = lid; i < n_experts; i += tg_size) {
+        local_max = max(local_max, logits[i]);
+    }
+    float sm = simd_max(local_max);
+    if (simd_lane == 0) shared_max[simd_group] = sm;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float global_max = -1e30f;
+    if (simd_group == 0 && simd_lane < num_simd_groups) {
+        global_max = simd_max(shared_max[simd_lane]);
+    }
+    threadgroup float bc_max;
+    if (lid == 0) bc_max = global_max;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    global_max = bc_max;
+
+    threadgroup float shared_sum[32];
+    float local_sum = 0.0f;
+    for (uint i = lid; i < n_experts; i += tg_size) {
+        float v = exp(logits[i] - global_max);
+        probs[i] = v;
+        local_sum += v;
+    }
+    float ss = simd_sum(local_sum);
+    if (simd_lane == 0) shared_sum[simd_group] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float global_sum = 0.0f;
+    if (simd_group == 0 && simd_lane < num_simd_groups) {
+        global_sum = simd_sum(shared_sum[simd_lane]);
+    }
+    threadgroup float bc_sum;
+    if (lid == 0) bc_sum = global_sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    global_sum = bc_sum;
+
+    float inv = 1.0f / global_sum;
+    for (uint i = lid; i < n_experts; i += tg_size) {
+        probs[i] *= inv;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // Point to this expert's weights for the requested projection:
-    // 3 bytes per 8-weight pack, `packed_cols * 3` bytes per row.
-    device const uchar* w_row =
-        (device const uchar*)(blob + w_byte_off) + row * packed_cols * 3;
-    device const uint16_t* s_row =
-        (device const uint16_t*)(blob + s_byte_off) + row * num_groups;
-    device const uint16_t* b_row =
-        (device const uint16_t*)(blob + b_byte_off) + row * num_groups;
-
-    float acc = 0.0f;
-
-    for (uint col = simd_lane; col < packed_cols; col += 32) {
-        uint g = col / (group_size / 8);
-        float scale = bf16_to_f32(s_row[g]);
-        float bias  = bf16_to_f32(b_row[g]);
-
-        device const uchar* p = w_row + col * 3;
-        uint packed = uint(p[0]) | (uint(p[1]) << 8) | (uint(p[2]) << 16);
-        uint x_base = col * 8;
-
-        float sx0 = scale * x_shared[x_base + 0];  float bx0 = bias * x_shared[x_base + 0];
-        float sx1 = scale * x_shared[x_base + 1];  float bx1 = bias * x_shared[x_base + 1];
-        float sx2 = scale * x_shared[x_base + 2];  float bx2 = bias * x_shared[x_base + 2];
-        float sx3 = scale * x_shared[x_base + 3];  float bx3 = bias * x_shared[x_base + 3];
-        float sx4 = scale * x_shared[x_base + 4];  float bx4 = bias * x_shared[x_base + 4];
-        float sx5 = scale * x_shared[x_base + 5];  float bx5 = bias * x_shared[x_base + 5];
-        float sx6 = scale * x_shared[x_base + 6];  float bx6 = bias * x_shared[x_base + 6];
-        float sx7 = scale * x_shared[x_base + 7];  float bx7 = bias * x_shared[x_base + 7];
-
-        acc += fma(float((packed >>  0) & 0x7), sx0, bx0);
-        acc += fma(float((packed >>  3) & 0x7), sx1, bx1);
-        acc += fma(float((packed >>  6) & 0x7), sx2, bx2);
-        acc += fma(float((packed >>  9) & 0x7), sx3, bx3);
-        acc += fma(float((packed >> 12) & 0x7), sx4, bx4);
-        acc += fma(float((packed >> 15) & 0x7), sx5, bx5);
-        acc += fma(float((packed >> 18) & 0x7), sx6, bx6);
-        acc += fma(float((packed >> 21) & 0x7), sx7, bx7);
-    }
-
-    float sum = simd_sum(acc);
-    if (simd_lane == 0) {
-        out[(expert_base + expert_k) * out_dim + row] = sum;
+    if (lid == 0) {
+        int   sel_idx[MAX_K];
+        float sel_val[MAX_K];
+        for (uint s = 0; s < k; ++s) {
+            sel_idx[s] = 0;
+            sel_val[s] = -1e30f;
+        }
+        for (uint i = 0; i < n_experts; ++i) {
+            float v = probs[i];
+            uint min_k = 0;
+            for (uint s = 1; s < k; ++s) {
+                if (sel_val[s] < sel_val[min_k]) min_k = s;
+            }
+            if (v > sel_val[min_k]) {
+                sel_val[min_k] = v;
+                sel_idx[min_k] = int(i);
+            }
+        }
+        if (normalize != 0) {
+            float s = 0.0f;
+            for (uint i = 0; i < k; ++i) s += sel_val[i];
+            float wi = (s > 0.0f) ? (1.0f / s) : 1.0f;
+            for (uint i = 0; i < k; ++i) sel_val[i] = sel_val[i] * wi;
+        }
+        for (uint s = 0; s < 18; ++s) params[s] = 0.0f;
+        for (uint s = 0; s < k; ++s) {
+            ids[s] = sel_idx[s];
+            params[s] = sel_val[s];
+        }
+        if (has_shared != 0) params[16] = shared_gate[0];
     }
 }
 
