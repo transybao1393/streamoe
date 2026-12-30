@@ -4,12 +4,17 @@ command buffers, CPU waits, GPU busy vs idle, and what each idle gap sat between
 Format (crates/streammoe/src/riir/backend/gpu/gpu_timing.rs):
   <label> <gpu_start> <gpu_end> <cpu_resumed>     a waited (or record_later'd) command buffer
   @<label> <host_time>                            a host mark (commit:<label>, io_start, io_end, <label>=commit of a waited cmdbuf)
-Tokens are delimited by `lm_head` lines; a window counts as a decode token if it holds >= 30 cmd2_3 buffers.
+Tokens are delimited by `lm_head` lines; a window counts as a decode token if it holds >= 30 layer
+buffers: `post_attn_tail.cmd2_3` (a layer waiting for its router logits) plus `chain.layer` (a layer
+of the decode chain, STREAMMOE_CHAIN: attention, GPU routing and experts in one buffer, not waited
+for its routing). Tokens are reported by path: per-token (no chained layer), chained (every layer
+chained) and mixed.
 """
 import sys, collections
 
 path = sys.argv[1]
 skip = int(sys.argv[2]) if len(sys.argv) > 2 else 2
+LAYER_LABELS = ("post_attn_tail.cmd2_3", "chain.layer")
 cbs, marks = [], []
 for line in open(path):
     f = line.split()
@@ -28,7 +33,7 @@ toks = []
 for (a, b) in wins:
     inw = sorted([c for c in cbs if c[0] != "lm_head" and a < c[2] <= b] +
                  [c for c in cbs if c[0] == "lm_head" and a < c[3] <= b], key=lambda c: c[1])
-    if sum(1 for c in inw if c[0] == "post_attn_tail.cmd2_3") < 30 or any(c[0].startswith("graph_") for c in inw):
+    if sum(1 for c in inw if c[0] in LAYER_LABELS) < 30 or any(c[0].startswith("graph_") for c in inw):
         continue
     toks.append((a, b, inw))
 toks = toks[skip:]
@@ -47,6 +52,7 @@ gap_pairs = collections.defaultdict(float)
 gap_pair_n = collections.Counter()
 gap_io = 0.0
 gap_hist = collections.Counter()
+by_path = collections.defaultdict(list)
 for a, b, inw in toks:
     wall = b - a
     agg["wall"] += wall
@@ -77,6 +83,10 @@ for a, b, inw in toks:
         cur_s, cur_e, cur_l = s, e, l
     busy += cur_e - cur_s
     agg["busy"] += busy
+    n_chain = sum(1 for c in inw if c[0] == "chain.layer")
+    n_wait = sum(1 for c in inw if c[0] == "post_attn_tail.cmd2_3")
+    path = "chained" if n_wait == 0 else ("per-token" if n_chain == 0 else "mixed")
+    by_path[path].append((wall, busy, len(waited), n_chain))
     agg["span"] += iv[-1][1] - iv[0][0]
 
 n = len(toks)
@@ -84,6 +94,15 @@ ms = lambda x: x / n * 1e3
 print(f"{n} decode tokens (skipped first {skip})")
 print(f"wall {ms(agg['wall']):.1f} ms/tok   GPU busy {ms(agg['busy']):.1f}   GPU idle {ms(agg['wall']-agg['busy']):.1f}  (of which disk reads {ms(gap_io):.1f})")
 print(f"command buffers/tok: {cnt['all_cmdbufs']/n:.1f}  (CPU-waited {cnt['waited_cmdbufs']/n:.1f})")
+print("by path: tokens, wall ms/tok, GPU busy, GPU idle, CPU waits/tok, chained layers/tok")
+for p in ("per-token", "mixed", "chained"):
+    v = by_path.get(p)
+    if not v:
+        continue
+    k = len(v)
+    f = lambda i: sum(x[i] for x in v) / k
+    print(f"  {p:9s} {k:5d}  {f(0)*1e3:7.1f}  {f(1)*1e3:7.1f}  {(f(0)-f(1))*1e3:7.1f}  {f(2):6.1f}  {f(3):5.1f}")
+print("CPU waits/tok by label:", "  ".join(f"{l} {cnt[l]/n:.1f}" for l in sorted(cnt, key=lambda l: -cnt[l]) if l not in ("waited_cmdbufs", "all_cmdbufs", "moe.experts_early")))
 print("per label: count/tok, GPU ms/tok, ms per buffer")
 for l in sorted(gpu_by_label, key=lambda l: -gpu_by_label[l]):
     print(f"  {l:28s} {cnt[l]/n:5.1f}  {ms(gpu_by_label[l]):6.2f}  {gpu_by_label[l]/max(cnt[l],1)*1e3:.3f}")
