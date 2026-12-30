@@ -653,7 +653,8 @@ def run(a, binary, model, feature, prec, cap, rep, rows, canary=None, base=None,
 def ab(a):
     """Paired A/B with one server binary: `--arms 'off=;spin500=STREAMMOE_SPIN_WAIT_US=500'`
     (name=ENV=VALUE,…; empty for none; `ARGS=…` adds server arguments,
-    e.g. `p0=ARGS=--prefetch 0`) at one precision and cap, each arm
+    e.g. `p0=ARGS=--prefetch 0`, `BIN=…` another streammoe-serve build,
+    e.g. `old=BIN=/tmp/serve-old`) at one precision and cap, each arm
     idle and, with `--cpu-load`, under 2 × `yes`, with `--gpu-load` under
     gpu_canary's light GPU load; `--reps` rounds, the arm order rotated
     each round. Rows in DIR/<arm>-<load>/sweep.jsonl;
@@ -670,7 +671,7 @@ def ab(a):
         envs = dict(e.split("=", 1) for e in env.split(",") if e)
         for load in loads:
             arms.append((f"{name}-{load}", envs, load))
-    keys = {k for _, e, _ in arms for k in e if k != "ARGS"}
+    keys = {k for _, e, _ in arms for k in e if k not in ("ARGS", "BIN")}
     prec, cap = int(a.precisions.split(",")[0]), float(a.caps.split(",")[0])
     for r in range(1, a.reps + 1):
         k = (r - 1) % len(arms)
@@ -683,7 +684,7 @@ def ab(a):
                 continue
             for key in keys:
                 os.environ.pop(key, None)
-            os.environ.update({k: v for k, v in envs.items() if k != "ARGS"})
+            os.environ.update({k: v for k, v in envs.items() if k not in ("ARGS", "BIN")})
             hogs = [subprocess.Popen(["yes"], stdout=subprocess.DEVNULL) for _ in range(2)] if load == "cpu" else []
             if load == "gpu":
                 hogs = [subprocess.Popen([loader, "--load", "36000"], stderr=subprocess.DEVNULL)]
@@ -691,7 +692,7 @@ def ab(a):
                 print(f"[ab] round {r} of {a.reps}: {name}", flush=True)
                 ns = argparse.Namespace(**{**vars(a), "out": out,
                                            "serve_args": f"{a.serve_args} {envs.get('ARGS', '')}".strip()})
-                run(ns, binary, model, a.feature, prec, cap, r, rows, canary, base)
+                run(ns, Path(envs["BIN"]) if "BIN" in envs else binary, model, a.feature, prec, cap, r, rows, canary, base)
             finally:
                 for h in hogs:
                     h.kill()
@@ -743,7 +744,7 @@ def ab_summary(a):
 
 
 PM_FIELDS = {
-    "p_mhz": r"P-Cluster HW active frequency: ([\d.]+) MHz",
+    "p_mhz": None,  # from the P cluster(s), below
     "e_mhz": r"E-Cluster HW active frequency: ([\d.]+) MHz",
     "gpu_mhz": r"GPU HW active frequency: ([\d.]+) MHz",
     "gpu_active_pct": r"GPU HW active residency: +([\d.]+)%",
@@ -761,9 +762,16 @@ def powermetrics_samples(path):
         t = time.mktime(time.strptime(head.rsplit(" ", 1)[0], "%a %b %d %H:%M:%S %Y"))
         vals = {}
         for k, pat in PM_FIELDS.items():
-            m = re.search(pat, block, re.M)
+            m = pat and re.search(pat, block, re.M)
             if m:
                 vals[k] = float(m.group(1))
+        # P cores: one P-Cluster (M3 Pro) or P0- / P1-Cluster (M4 Max);
+        # the mean clock weighted by each cluster's active time
+        pc = [(float(f), float(r)) for f, r in re.findall(
+            r"^P\d*-Cluster HW active frequency: ([\d.]+) MHz\nP\d*-Cluster HW active residency: +([\d.]+)%",
+            block, re.M)]
+        if sum(r for _, r in pc) > 0:
+            vals["p_mhz"] = sum(f * r for f, r in pc) / sum(r for _, r in pc)
         # % of the sample's time at each GPU clock (repeated labels summed)
         # and in each state the power manager asked for
         m = re.search(r"GPU HW active residency: +[\d.]+% \((.*)\)", block)
